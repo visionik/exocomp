@@ -1,5 +1,6 @@
 /// Phase 5 Pure-Verin LLVM IR (.ll) Text Emitter for TypeScript-Guided AOT
-/// (SPEC Section 11: emits clean SSA LLVM IR verified by `opt -passes=verify` & compilable via `clang -O3`).
+/// (SPEC Section 11: emits clean SSA LLVM IR verified by `opt -passes=verify` & compilable via `clang -O3`,
+/// supporting numeric scalars, cross-function calls, Math.* intrinsics, break/continue, and Float64Array/Int32Array kernels).
 unit llvm_aot
 
 use ../lexer
@@ -8,7 +9,7 @@ use ../builtins
 use ./guard
 
 interface {
-  /// Compile all AOT-eligible typed numeric functions in `ast` to verified LLVM IR text.
+  /// Compile all AOT-eligible typed numeric / TypedArray functions in `ast` to verified LLVM IR text.
   pure fn compileModule(ast: parser.AstPool): str
 }
 
@@ -27,8 +28,11 @@ impl {
     return "%v" + builtins.formatNum(sl + 0.0)
   }
 
+  pure fn paramReg(p: int): str {
+    return "%p" + builtins.formatNum(p + 0.0)
+  }
+
   pure fn formatF64Llvm(lo: int, hi: int): str {
-    // Emit exact IEEE-754 double hex literal (`0xHHHHHHHHLLLLLLLL`) for bit-exact LLVM parity!
     hex = "0123456789ABCDEF"
     sb = str.builder(cap: 18)
     sb.push("0x")
@@ -45,7 +49,17 @@ impl {
     return sb.str()
   }
 
-  fn emitExpr(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[], usedMath: u8[]): str {
+  fn emitGep(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, arrSlot: int, idxNode: int, sb: any, st: i32[], usedMath: u8[]): str {
+    idxF = emitExpr(ast, tbl, plan, idxNode, sb, st, usedMath)
+    idxI = reg(nextId(st))
+    gep = reg(nextId(st))
+    elemTy = plan.varTypes[arrSlot] == guard.VT_F64_ARR ? "double" : "i32"
+    sb.push("  "); sb.push(idxI); sb.push(" = fptosi double "); sb.push(idxF); sb.push(" to i64\n")
+    sb.push("  "); sb.push(gep); sb.push(" = getelementptr inbounds "); sb.push(elemTy); sb.push(", ptr "); sb.push(paramReg(arrSlot)); sb.push(", i64 "); sb.push(idxI); sb.push("\n")
+    return gep
+  }
+
+  fn emitExpr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[], usedMath: u8[]): str {
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
     b = ast.b[nodeId]
@@ -62,8 +76,22 @@ impl {
       sb.push("  "); sb.push(r); sb.push(" = load double, ptr "); sb.push(slotPtr(sl)); sb.push("\n")
       return r
     }
+    if k == parser.NK_MEMBER {
+      arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
+      gep = emitGep(ast, tbl, plan, arrSl, b, sb, st, usedMath)
+      if plan.varTypes[arrSl] == guard.VT_F64_ARR {
+        r = reg(nextId(st))
+        sb.push("  "); sb.push(r); sb.push(" = load double, ptr "); sb.push(gep); sb.push("\n")
+        return r
+      }
+      iv = reg(nextId(st))
+      rv = reg(nextId(st))
+      sb.push("  "); sb.push(iv); sb.push(" = load i32, ptr "); sb.push(gep); sb.push("\n")
+      sb.push("  "); sb.push(rv); sb.push(" = sitofp i32 "); sb.push(iv); sb.push(" to double\n")
+      return rv
+    }
     if k == parser.NK_UNARY {
-      v = emitExpr(ast, plan, b, sb, st, usedMath)
+      v = emitExpr(ast, tbl, plan, b, sb, st, usedMath)
       if a == lexer.TK_MINUS {
         r = reg(nextId(st))
         sb.push("  "); sb.push(r); sb.push(" = fneg double "); sb.push(v); sb.push("\n")
@@ -98,8 +126,37 @@ impl {
       return c == 1 ? newV : oldV
     }
     if k == parser.NK_ASSIGN {
+      if ast.kind[b] == parser.NK_MEMBER {
+        arrSl = guard.resolveVarSlot(ast, plan, ast.a[ast.a[b]])
+        gep = emitGep(ast, tbl, plan, arrSl, ast.b[b], sb, st, usedMath)
+        rhs = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
+        res = rhs
+        if a != lexer.TK_ASSIGN {
+          oldV = ""
+          if plan.varTypes[arrSl] == guard.VT_F64_ARR {
+            oldV = reg(nextId(st))
+            sb.push("  "); sb.push(oldV); sb.push(" = load double, ptr "); sb.push(gep); sb.push("\n")
+          } else {
+            oi = reg(nextId(st))
+            oldV = reg(nextId(st))
+            sb.push("  "); sb.push(oi); sb.push(" = load i32, ptr "); sb.push(gep); sb.push("\n")
+            sb.push("  "); sb.push(oldV); sb.push(" = sitofp i32 "); sb.push(oi); sb.push(" to double\n")
+          }
+          res = reg(nextId(st))
+          opS = a == lexer.TK_PLUSEQ ? "fadd" : (a == lexer.TK_MINUSEQ ? "fsub" : (a == lexer.TK_STAREQ ? "fmul" : "fdiv"))
+          sb.push("  "); sb.push(res); sb.push(" = "); sb.push(opS); sb.push(" double "); sb.push(oldV); sb.push(", "); sb.push(rhs); sb.push("\n")
+        }
+        if plan.varTypes[arrSl] == guard.VT_F64_ARR {
+          sb.push("  store double "); sb.push(res); sb.push(", ptr "); sb.push(gep); sb.push("\n")
+        } else {
+          si = reg(nextId(st))
+          sb.push("  "); sb.push(si); sb.push(" = fptosi double "); sb.push(res); sb.push(" to i32\n")
+          sb.push("  store i32 "); sb.push(si); sb.push(", ptr "); sb.push(gep); sb.push("\n")
+        }
+        return res
+      }
       sl = guard.resolveVarSlot(ast, plan, ast.a[b])
-      rhs = emitExpr(ast, plan, c, sb, st, usedMath)
+      rhs = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
       res = rhs
       if a != lexer.TK_ASSIGN {
         oldV = reg(nextId(st))
@@ -112,21 +169,20 @@ impl {
       return res
     }
     if k == parser.NK_COND {
-      condV = emitExpr(ast, plan, a, sb, st, usedMath)
+      condV = emitExpr(ast, tbl, plan, a, sb, st, usedMath)
       cBit = reg(nextId(st))
       sb.push("  "); sb.push(cBit); sb.push(" = fcmp one double "); sb.push(condV); sb.push(", 0.000000e+00\n")
-      tV = emitExpr(ast, plan, b, sb, st, usedMath)
-      eV = emitExpr(ast, plan, c, sb, st, usedMath)
+      tV = emitExpr(ast, tbl, plan, b, sb, st, usedMath)
+      eV = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
       res = reg(nextId(st))
       sb.push("  "); sb.push(res); sb.push(" = select i1 "); sb.push(cBit); sb.push(", double "); sb.push(tV); sb.push(", double "); sb.push(eV); sb.push("\n")
       return res
     }
     if k == parser.NK_CALL {
-      // Native LLVM hardware Math.* intrinsics
       mathOp = guard.matchMathIntrinsic(ast, a, c, plan.varNameIds)
       if mathOp != guard.MATH_NONE {
         usedMath[mathOp] = 1
-        a0 = emitExpr(ast, plan, ast.children[b], sb, st, usedMath)
+        a0 = emitExpr(ast, tbl, plan, ast.children[b], sb, st, usedMath)
         res = reg(nextId(st))
         if mathOp == guard.MATH_ABS {
           sb.push("  "); sb.push(res); sb.push(" = call double @llvm.fabs.f64(double "); sb.push(a0); sb.push(")\n")
@@ -139,30 +195,39 @@ impl {
         } else if mathOp == guard.MATH_TRUNC {
           sb.push("  "); sb.push(res); sb.push(" = call double @llvm.trunc.f64(double "); sb.push(a0); sb.push(")\n")
         } else if mathOp == guard.MATH_MIN {
-          a1 = emitExpr(ast, plan, ast.children[b + 1], sb, st, usedMath)
+          a1 = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
           sb.push("  "); sb.push(res); sb.push(" = call double @llvm.minimum.f64(double "); sb.push(a0); sb.push(", double "); sb.push(a1); sb.push(")\n")
         } else {
-          a1 = emitExpr(ast, plan, ast.children[b + 1], sb, st, usedMath)
+          a1 = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
           sb.push("  "); sb.push(res); sb.push(" = call double @llvm.maximum.f64(double "); sb.push(a0); sb.push(", double "); sb.push(a1); sb.push(")\n")
         }
         return res
       }
-      // Cross-function or self-recursive direct call
       calleeName = ast.getName(ast.a[a])
+      row = guard.resolveCalleeRow(ast, tbl, ast.a[a])
+      pOff = row >= 0 ? tbl.fnParamOff[row] : 0
       argsStr = str.builder(cap: 64)
       for i in 0..c {
-        av = emitExpr(ast, plan, ast.children[b + i], sb, st, usedMath)
+        argN = ast.children[b + i]
+        wantTy = row >= 0 ? tbl.fnParamTypes[pOff + i] : guard.VT_F64
         if i > 0 { argsStr.push(", ") }
-        argsStr.push("double ")
-        argsStr.push(av)
+        if wantTy != guard.VT_F64 {
+          asl = guard.resolveVarSlot(ast, plan, ast.a[argN])
+          argsStr.push("ptr ")
+          argsStr.push(paramReg(asl))
+        } else {
+          av = emitExpr(ast, tbl, plan, argN, sb, st, usedMath)
+          argsStr.push("double ")
+          argsStr.push(av)
+        }
       }
       res = reg(nextId(st))
       sb.push("  "); sb.push(res); sb.push(" = call double @exo_aot_"); sb.push(calleeName); sb.push("("); sb.push(argsStr.str()); sb.push(")\n")
       return res
     }
     if k == parser.NK_BINARY {
-      lv = emitExpr(ast, plan, b, sb, st, usedMath)
-      rv = emitExpr(ast, plan, c, sb, st, usedMath)
+      lv = emitExpr(ast, tbl, plan, b, sb, st, usedMath)
+      rv = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
       if a == lexer.TK_PLUS || a == lexer.TK_MINUS || a == lexer.TK_STAR || a == lexer.TK_SLASH || a == lexer.TK_PERCENT {
         opS = a == lexer.TK_PLUS ? "fadd" : (a == lexer.TK_MINUS ? "fsub" : (a == lexer.TK_STAR ? "fmul" : (a == lexer.TK_SLASH ? "fdiv" : "frem")))
         res = reg(nextId(st))
@@ -179,7 +244,6 @@ impl {
         sb.push("  "); sb.push(res); sb.push(" = "); sb.push(conv); sb.push(" i32 "); sb.push(i3); sb.push(" to double\n")
         return res
       }
-      // Comparisons -> fcmp + uitofp
       pred = a == lexer.TK_LT ? "olt" : (a == lexer.TK_LE ? "ole" : (a == lexer.TK_GT ? "ogt" : (a == lexer.TK_GE ? "oge" : (a == lexer.TK_EQEQ ? "oeq" : "one"))))
       cv = reg(nextId(st)); res = reg(nextId(st))
       sb.push("  "); sb.push(cv); sb.push(" = fcmp "); sb.push(pred); sb.push(" double "); sb.push(lv); sb.push(", "); sb.push(rv); sb.push("\n")
@@ -189,25 +253,25 @@ impl {
     return "0.000000e+00"
   }
 
-  fn emitCond(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[], usedMath: u8[]): str {
+  fn emitCond(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[], usedMath: u8[]): str {
     if ast.kind[nodeId] == parser.NK_BINARY {
       op = ast.a[nodeId]
       if op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE || op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ {
-        lv = emitExpr(ast, plan, ast.b[nodeId], sb, st, usedMath)
-        rv = emitExpr(ast, plan, ast.c[nodeId], sb, st, usedMath)
+        lv = emitExpr(ast, tbl, plan, ast.b[nodeId], sb, st, usedMath)
+        rv = emitExpr(ast, tbl, plan, ast.c[nodeId], sb, st, usedMath)
         pred = op == lexer.TK_LT ? "olt" : (op == lexer.TK_LE ? "ole" : (op == lexer.TK_GT ? "ogt" : (op == lexer.TK_GE ? "oge" : (op == lexer.TK_EQEQ ? "oeq" : "one"))))
         cv = reg(nextId(st))
         sb.push("  "); sb.push(cv); sb.push(" = fcmp "); sb.push(pred); sb.push(" double "); sb.push(lv); sb.push(", "); sb.push(rv); sb.push("\n")
         return cv
       }
     }
-    v = emitExpr(ast, plan, nodeId, sb, st, usedMath)
+    v = emitExpr(ast, tbl, plan, nodeId, sb, st, usedMath)
     cv = reg(nextId(st))
     sb.push("  "); sb.push(cv); sb.push(" = fcmp one double "); sb.push(v); sb.push(", 0.000000e+00\n")
     return cv
   }
 
-  fn emitStmt(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[], usedMath: u8[], brkLbl: str, cntLbl: str): bool {
+  fn emitStmt(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[], usedMath: u8[], brkLbl: str, cntLbl: str): bool {
     if nodeId == parser.NO_NODE { return false }
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
@@ -216,7 +280,7 @@ impl {
     d = ast.d[nodeId]
     if k == parser.NK_BLOCK {
       for i in 0..b {
-        if emitStmt(ast, plan, ast.children[a + i], sb, st, usedMath, brkLbl, cntLbl) { return true }
+        if emitStmt(ast, tbl, plan, ast.children[a + i], sb, st, usedMath, brkLbl, cntLbl) { return true }
       }
       return false
     }
@@ -230,32 +294,32 @@ impl {
     }
     if k == parser.NK_VAR_DECL {
       sl = guard.resolveVarSlot(ast, plan, b)
-      v = c != parser.NO_NODE ? emitExpr(ast, plan, c, sb, st, usedMath) : "0.000000e+00"
+      v = c != parser.NO_NODE ? emitExpr(ast, tbl, plan, c, sb, st, usedMath) : "0.000000e+00"
       sb.push("  store double "); sb.push(v); sb.push(", ptr "); sb.push(slotPtr(sl)); sb.push("\n")
       return false
     }
     if k == parser.NK_EXPR_STMT {
-      emitExpr(ast, plan, a, sb, st, usedMath)
+      emitExpr(ast, tbl, plan, a, sb, st, usedMath)
       return false
     }
     if k == parser.NK_RETURN {
-      v = a != parser.NO_NODE ? emitExpr(ast, plan, a, sb, st, usedMath) : "0.000000e+00"
+      v = a != parser.NO_NODE ? emitExpr(ast, tbl, plan, a, sb, st, usedMath) : "0.000000e+00"
       sb.push("  ret double "); sb.push(v); sb.push("\n")
       return true
     }
     if k == parser.NK_IF {
-      cv = emitCond(ast, plan, a, sb, st, usedMath)
+      cv = emitCond(ast, tbl, plan, a, sb, st, usedMath)
       lblT = "L" + builtins.formatNum(nextId(st) + 0.0)
       lblE = "L" + builtins.formatNum(nextId(st) + 0.0)
       lblM = "L" + builtins.formatNum(nextId(st) + 0.0)
       sb.push("  br i1 "); sb.push(cv); sb.push(", label %"); sb.push(lblT); sb.push(", label %"); sb.push(c != parser.NO_NODE ? lblE : lblM); sb.push("\n")
       sb.push(lblT); sb.push(":\n")
-      termT = emitStmt(ast, plan, b, sb, st, usedMath, brkLbl, cntLbl)
+      termT = emitStmt(ast, tbl, plan, b, sb, st, usedMath, brkLbl, cntLbl)
       if !termT { sb.push("  br label %"); sb.push(lblM); sb.push("\n") }
       termE = false
       if c != parser.NO_NODE {
         sb.push(lblE); sb.push(":\n")
-        termE = emitStmt(ast, plan, c, sb, st, usedMath, brkLbl, cntLbl)
+        termE = emitStmt(ast, tbl, plan, c, sb, st, usedMath, brkLbl, cntLbl)
         if !termE { sb.push("  br label %"); sb.push(lblM); sb.push("\n") }
       }
       if !(termT && termE && c != parser.NO_NODE) {
@@ -270,10 +334,10 @@ impl {
       lblX = "L" + builtins.formatNum(nextId(st) + 0.0)
       sb.push("  br label %"); sb.push(lblH); sb.push("\n")
       sb.push(lblH); sb.push(":\n")
-      cv = emitCond(ast, plan, a, sb, st, usedMath)
+      cv = emitCond(ast, tbl, plan, a, sb, st, usedMath)
       sb.push("  br i1 "); sb.push(cv); sb.push(", label %"); sb.push(lblB); sb.push(", label %"); sb.push(lblX); sb.push("\n")
       sb.push(lblB); sb.push(":\n")
-      if !emitStmt(ast, plan, b, sb, st, usedMath, lblX, lblH) {
+      if !emitStmt(ast, tbl, plan, b, sb, st, usedMath, lblX, lblH) {
         sb.push("  br label %"); sb.push(lblH); sb.push("\n")
       }
       sb.push(lblX); sb.push(":\n")
@@ -281,8 +345,8 @@ impl {
     }
     if k == parser.NK_FOR {
       if a != parser.NO_NODE {
-        if ast.kind[a] == parser.NK_VAR_DECL { emitStmt(ast, plan, a, sb, st, usedMath, brkLbl, cntLbl) }
-        else { emitExpr(ast, plan, a, sb, st, usedMath) }
+        if ast.kind[a] == parser.NK_VAR_DECL { emitStmt(ast, tbl, plan, a, sb, st, usedMath, brkLbl, cntLbl) }
+        else { emitExpr(ast, tbl, plan, a, sb, st, usedMath) }
       }
       lblH = "L" + builtins.formatNum(nextId(st) + 0.0)
       lblB = "L" + builtins.formatNum(nextId(st) + 0.0)
@@ -291,17 +355,17 @@ impl {
       sb.push("  br label %"); sb.push(lblH); sb.push("\n")
       sb.push(lblH); sb.push(":\n")
       if b != parser.NO_NODE {
-        cv = emitCond(ast, plan, b, sb, st, usedMath)
+        cv = emitCond(ast, tbl, plan, b, sb, st, usedMath)
         sb.push("  br i1 "); sb.push(cv); sb.push(", label %"); sb.push(lblB); sb.push(", label %"); sb.push(lblX); sb.push("\n")
       } else {
         sb.push("  br label %"); sb.push(lblB); sb.push("\n")
       }
       sb.push(lblB); sb.push(":\n")
-      if !emitStmt(ast, plan, d, sb, st, usedMath, lblX, lblU) {
+      if !emitStmt(ast, tbl, plan, d, sb, st, usedMath, lblX, lblU) {
         sb.push("  br label %"); sb.push(lblU); sb.push("\n")
       }
       sb.push(lblU); sb.push(":\n")
-      if c != parser.NO_NODE { emitExpr(ast, plan, c, sb, st, usedMath) }
+      if c != parser.NO_NODE { emitExpr(ast, tbl, plan, c, sb, st, usedMath) }
       sb.push("  br label %"); sb.push(lblH); sb.push("\n")
       sb.push(lblX); sb.push(":\n")
       return false
@@ -342,17 +406,19 @@ impl {
       bodyLl.push("(")
       for p in 0..plan.paramCount {
         if p > 0 { bodyLl.push(", ") }
-        bodyLl.push("double %p")
-        bodyLl.push(builtins.formatNum(p + 0.0))
+        bodyLl.push(plan.varTypes[p] == guard.VT_F64 ? "double " : "ptr ")
+        bodyLl.push(paramReg(p))
       }
       bodyLl.push(") {\nentry:\n")
       for v in 0..plan.localCount {
+        if (v < plan.paramCount && plan.varTypes[v] != guard.VT_F64) { continue }
         bodyLl.push("  "); bodyLl.push(slotPtr(v)); bodyLl.push(" = alloca double\n")
       }
       for p in 0..plan.paramCount {
-        bodyLl.push("  store double %p"); bodyLl.push(builtins.formatNum(p + 0.0)); bodyLl.push(", ptr "); bodyLl.push(slotPtr(p)); bodyLl.push("\n")
+        if (plan.varTypes[p] != guard.VT_F64) { continue }
+        bodyLl.push("  store double "); bodyLl.push(paramReg(p)); bodyLl.push(", ptr "); bodyLl.push(slotPtr(p)); bodyLl.push("\n")
       }
-      if !emitStmt(ast, plan, ast.d[stmt], bodyLl, st, usedMath, "", "") {
+      if !emitStmt(ast, tbl, plan, ast.d[stmt], bodyLl, st, usedMath, "", "") {
         bodyLl.push("  ret double 0.000000e+00\n")
       }
       bodyLl.push("}\n\n")
@@ -364,6 +430,8 @@ impl {
       exportedJson.push(builtins.jsonQuote("exo_aot_" + plan.fnName))
       exportedJson.push(",\"params\":")
       exportedJson.push(builtins.formatNum(plan.paramCount + 0.0))
+      exportedJson.push(",\"usesMemory\":")
+      exportedJson.push(plan.usesMemory ? "true" : "false")
       exportedJson.push("}")
       expCount += 1
     }

@@ -1,5 +1,5 @@
 /// Phase 5 Pure-Verin Standalone WebAssembly 1.0 Binary Emitter for TypeScript-Guided AOT
-/// (SPEC Section 11: lowers Type Sidecar numeric TS functions directly to zero-dependency `.wasm`).
+/// (SPEC Section 11: lowers Type Sidecar numeric & Float64Array/Int32Array TS kernels directly to `.wasm`).
 unit wasm_aot
 
 use ../lexer
@@ -8,13 +8,14 @@ use ../builtins
 use ./guard
 
 interface {
-  /// Compile all AOT-eligible typed numeric functions in `ast` into a standalone WebAssembly 1.0 module.
-  /// Returns a JSON envelope with `wasmHex`, `wasmBytes`, `exportedFunctions`, and `skippedFunctions`.
+  /// Compile all AOT-eligible typed numeric / TypedArray functions in `ast` into a standalone WebAssembly 1.0 module.
+  /// Returns a JSON envelope with `wasmHex`, `wasmBytes`, `usesMemory`, `exported`, and `skipped`.
   pure fn compileModule(ast: parser.AstPool): str
 }
 
 impl {
-  // WebAssembly value types & opcodes
+  // WebAssembly value types
+  const VAL_I32: int = 127 // 0x7f
   const VAL_F64: int = 124 // 0x7c
 
   pure fn pushUleb(buf: u8[], valIn: int) {
@@ -66,12 +67,24 @@ impl {
   }
 
   pure fn emitF64ToBool(buf: u8[]) {
-    // (val != 0.0) as i32
     pushF64Const(buf, 0, 0)
     buf.push(98) // 0x62 f64.ne
   }
 
-  fn emitExpr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int) {
+  /// Emit i32 byte address `baseOffset + (i32(idx) << shift)` onto the WASM stack.
+  fn emitElemAddr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, arrSlot: int, idxNode: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int): int {
+    vt = plan.varTypes[arrSlot]
+    shift = vt == guard.VT_F64_ARR ? 3 : 2
+    buf.push(32); pushUleb(buf, arrSlot) // local.get $arr (i32 byte offset)
+    emitExpr(ast, tbl, plan, fnIdx, idxNode, buf, tmpSlot, tmpAddrSlot)
+    emitToI32(buf)
+    buf.push(65); buf.push(shift) // i32.const 3 or 2
+    buf.push(116)                 // 0x74 i32.shl
+    buf.push(106)                 // 0x6A i32.add
+    return vt
+  }
+
+  fn emitExpr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int) {
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
     b = ast.b[nodeId]
@@ -90,13 +103,24 @@ impl {
       pushUleb(buf, sl)
       return
     }
+    if k == parser.NK_MEMBER {
+      arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
+      vt = emitElemAddr(ast, tbl, plan, fnIdx, arrSl, b, buf, tmpSlot, tmpAddrSlot)
+      if vt == guard.VT_F64_ARR {
+        buf.push(43); buf.push(3); buf.push(0) // 0x2B f64.load align=3 offset=0
+      } else {
+        buf.push(40); buf.push(2); buf.push(0) // 0x28 i32.load align=2 offset=0
+        emitBoolToF64(buf)                     // 0xB7 f64.convert_i32_s
+      }
+      return
+    }
     if k == parser.NK_UNARY {
-      emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot)
+      emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
       if a == lexer.TK_MINUS {
         buf.push(154) // 0x9A f64.neg
       } else if a == lexer.TK_TILDE {
         emitToI32(buf)
-        buf.push(65); buf.push(127) // i32.const -1 (sleb128 0x7f)
+        buf.push(65); buf.push(127) // i32.const -1
         buf.push(115) // 0x73 i32.xor
         emitBoolToF64(buf)
       } else if a == lexer.TK_BANG {
@@ -110,64 +134,102 @@ impl {
       sl = guard.resolveVarSlot(ast, plan, ast.a[b])
       isPre = c == 1
       isInc = a == lexer.TK_PLUSPLUS
-      buf.push(32); pushUleb(buf, sl) // local.get sl
+      buf.push(32); pushUleb(buf, sl)
       if !isPre {
-        buf.push(34); pushUleb(buf, tmpSlot) // local.tee tmp (save old)
+        buf.push(34); pushUleb(buf, tmpSlot)
       }
       pushF64Const(buf, 0, 1072693248) // 1.0
-      buf.push(isInc ? 160 : 161) // f64.add / f64.sub
+      buf.push(isInc ? 160 : 161)
       if isPre {
-        buf.push(34); pushUleb(buf, sl) // local.tee sl
+        buf.push(34); pushUleb(buf, sl)
       } else {
-        buf.push(33); pushUleb(buf, sl) // local.set sl
-        buf.push(32); pushUleb(buf, tmpSlot) // local.get old
+        buf.push(33); pushUleb(buf, sl)
+        buf.push(32); pushUleb(buf, tmpSlot)
       }
       return
     }
     if k == parser.NK_ASSIGN {
+      if ast.kind[b] == parser.NK_MEMBER {
+        arrSl = guard.resolveVarSlot(ast, plan, ast.a[ast.a[b]])
+        vt = emitElemAddr(ast, tbl, plan, fnIdx, arrSl, ast.b[b], buf, tmpSlot, tmpAddrSlot)
+        buf.push(33); pushUleb(buf, tmpAddrSlot) // local.set $tmpAddr
+        buf.push(32); pushUleb(buf, tmpAddrSlot) // local.get $tmpAddr (dest for store)
+        if a == lexer.TK_ASSIGN {
+          emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
+        } else {
+          buf.push(32); pushUleb(buf, tmpAddrSlot)
+          if vt == guard.VT_F64_ARR {
+            buf.push(43); buf.push(3); buf.push(0) // f64.load
+          } else {
+            buf.push(40); buf.push(2); buf.push(0) // i32.load
+            emitBoolToF64(buf)
+          }
+          emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
+          if a == lexer.TK_PLUSEQ { buf.push(160) }
+          else if a == lexer.TK_MINUSEQ { buf.push(161) }
+          else if a == lexer.TK_STAREQ { buf.push(162) }
+          else { buf.push(163) }
+        }
+        buf.push(34); pushUleb(buf, tmpSlot) // local.tee $tmpSlot (save expression result)
+        if vt == guard.VT_F64_ARR {
+          buf.push(57); buf.push(3); buf.push(0) // 0x39 f64.store align=3 offset=0
+        } else {
+          emitToI32(buf)
+          buf.push(54); buf.push(2); buf.push(0) // 0x36 i32.store align=2 offset=0
+        }
+        buf.push(32); pushUleb(buf, tmpSlot) // return stored f64 value
+        return
+      }
       sl = guard.resolveVarSlot(ast, plan, ast.a[b])
       if a == lexer.TK_ASSIGN {
-        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot)
+        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
       } else {
         buf.push(32); pushUleb(buf, sl)
-        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot)
+        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
         if a == lexer.TK_PLUSEQ { buf.push(160) }
         else if a == lexer.TK_MINUSEQ { buf.push(161) }
         else if a == lexer.TK_STAREQ { buf.push(162) }
         else { buf.push(163) }
       }
-      buf.push(34); pushUleb(buf, sl) // local.tee sl
+      buf.push(34); pushUleb(buf, sl)
       return
     }
     if k == parser.NK_COND {
-      emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot)
+      emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
       emitF64ToBool(buf)
-      buf.push(4); buf.push(VAL_F64) // if (result f64)
-      emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot)
-      buf.push(5) // else
-      emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot)
-      buf.push(11) // end
+      buf.push(4); buf.push(VAL_F64)
+      emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
+      buf.push(5)
+      emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
+      buf.push(11)
       return
     }
     if k == parser.NK_CALL {
-      // Native WebAssembly f64 Math.* intrinsics (1-byte opcodes!)
       mathOp = guard.matchMathIntrinsic(ast, a, c, plan.varNameIds)
       if mathOp != guard.MATH_NONE {
         for i in 0..c {
-          emitExpr(ast, tbl, plan, fnIdx, ast.children[b + i], buf, tmpSlot)
+          emitExpr(ast, tbl, plan, fnIdx, ast.children[b + i], buf, tmpSlot, tmpAddrSlot)
         }
-        if mathOp == guard.MATH_ABS { buf.push(153) }        // 0x99 f64.abs
-        else if mathOp == guard.MATH_SQRT { buf.push(159) }  // 0x9F f64.sqrt
-        else if mathOp == guard.MATH_CEIL { buf.push(155) }  // 0x9B f64.ceil
-        else if mathOp == guard.MATH_FLOOR { buf.push(156) } // 0x9C f64.floor
-        else if mathOp == guard.MATH_TRUNC { buf.push(157) } // 0x9D f64.trunc
-        else if mathOp == guard.MATH_MIN { buf.push(164) }   // 0xA4 f64.min
-        else if mathOp == guard.MATH_MAX { buf.push(165) }   // 0xA5 f64.max
+        if mathOp == guard.MATH_ABS { buf.push(153) }
+        else if mathOp == guard.MATH_SQRT { buf.push(159) }
+        else if mathOp == guard.MATH_CEIL { buf.push(155) }
+        else if mathOp == guard.MATH_FLOOR { buf.push(156) }
+        else if mathOp == guard.MATH_TRUNC { buf.push(157) }
+        else if mathOp == guard.MATH_MIN { buf.push(164) }
+        else if mathOp == guard.MATH_MAX { buf.push(165) }
         return
       }
-      // Cross-function or self-recursive direct WASM call
+      row = guard.resolveCalleeRow(ast, tbl, ast.a[a])
+      pOff = row >= 0 ? tbl.fnParamOff[row] : 0
       for i in 0..c {
-        emitExpr(ast, tbl, plan, fnIdx, ast.children[b + i], buf, tmpSlot)
+        argN = ast.children[b + i]
+        wantTy = row >= 0 ? tbl.fnParamTypes[pOff + i] : guard.VT_F64
+        if wantTy != guard.VT_F64 {
+          asl = guard.resolveVarSlot(ast, plan, ast.a[argN])
+          buf.push(32); pushUleb(buf, asl) // local.get i32 ptr
+        } else {
+          emitExpr(ast, tbl, plan, fnIdx, argN, buf, tmpSlot, tmpAddrSlot)
+        }
       }
       targetIdx = guard.resolveCalleeExportIdx(ast, tbl, ast.a[a])
       buf.push(16) // 0x10 call
@@ -176,35 +238,34 @@ impl {
     }
     if k == parser.NK_BINARY {
       if a == lexer.TK_PERCENT {
-        // a - trunc(a / b) * b
-        emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot)
-        buf.push(34); pushUleb(buf, tmpSlot)     // tmp = a
-        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot + 1)
-        buf.push(34); pushUleb(buf, tmpSlot + 1) // tmp+1 = b
-        buf.push(163)                            // a / b
-        buf.push(157)                            // 0x9D f64.trunc
-        buf.push(32); pushUleb(buf, tmpSlot + 1) // b
-        buf.push(162)                            // trunc(a/b) * b
-        buf.push(33); pushUleb(buf, tmpSlot + 1) // save
-        buf.push(32); pushUleb(buf, tmpSlot)     // a
+        emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
+        buf.push(34); pushUleb(buf, tmpSlot)
+        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot + 1, tmpAddrSlot)
+        buf.push(34); pushUleb(buf, tmpSlot + 1)
+        buf.push(163)
+        buf.push(157)
         buf.push(32); pushUleb(buf, tmpSlot + 1)
-        buf.push(161)                            // a - trunc(a/b)*b
+        buf.push(162)
+        buf.push(33); pushUleb(buf, tmpSlot + 1)
+        buf.push(32); pushUleb(buf, tmpSlot)
+        buf.push(32); pushUleb(buf, tmpSlot + 1)
+        buf.push(161)
         return
       }
-      emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot)
+      emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
       if a == lexer.TK_AMP || a == lexer.TK_PIPE || a == lexer.TK_CARET || a == lexer.TK_SHL || a == lexer.TK_SHR || a == lexer.TK_USHR {
         emitToI32(buf)
-        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot)
+        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
         emitToI32(buf)
-        if a == lexer.TK_AMP { buf.push(113); emitBoolToF64(buf) }      // i32.and
-        else if a == lexer.TK_PIPE { buf.push(114); emitBoolToF64(buf) } // i32.or
-        else if a == lexer.TK_CARET { buf.push(115); emitBoolToF64(buf) } // i32.xor
-        else if a == lexer.TK_SHL { buf.push(116); emitBoolToF64(buf) }  // i32.shl
-        else if a == lexer.TK_SHR { buf.push(117); emitBoolToF64(buf) }  // i32.shr_s
-        else { buf.push(118); buf.push(184) }                            // i32.shr_u + f64.convert_i32_u
+        if a == lexer.TK_AMP { buf.push(113); emitBoolToF64(buf) }
+        else if a == lexer.TK_PIPE { buf.push(114); emitBoolToF64(buf) }
+        else if a == lexer.TK_CARET { buf.push(115); emitBoolToF64(buf) }
+        else if a == lexer.TK_SHL { buf.push(116); emitBoolToF64(buf) }
+        else if a == lexer.TK_SHR { buf.push(117); emitBoolToF64(buf) }
+        else { buf.push(118); buf.push(184) }
         return
       }
-      emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot)
+      emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
       if a == lexer.TK_PLUS { buf.push(160) }
       else if a == lexer.TK_MINUS { buf.push(161) }
       else if a == lexer.TK_STAR { buf.push(162) }
@@ -218,12 +279,12 @@ impl {
     }
   }
 
-  fn emitCondI32(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int) {
+  fn emitCondI32(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int) {
     if ast.kind[nodeId] == parser.NK_BINARY {
       op = ast.a[nodeId]
       if op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE || op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ {
-        emitExpr(ast, tbl, plan, fnIdx, ast.b[nodeId], buf, tmpSlot)
-        emitExpr(ast, tbl, plan, fnIdx, ast.c[nodeId], buf, tmpSlot)
+        emitExpr(ast, tbl, plan, fnIdx, ast.b[nodeId], buf, tmpSlot, tmpAddrSlot)
+        emitExpr(ast, tbl, plan, fnIdx, ast.c[nodeId], buf, tmpSlot, tmpAddrSlot)
         if op == lexer.TK_EQEQ { buf.push(97) }
         else if op == lexer.TK_NEQEQ { buf.push(98) }
         else if op == lexer.TK_LT { buf.push(99) }
@@ -233,11 +294,11 @@ impl {
         return
       }
     }
-    emitExpr(ast, tbl, plan, fnIdx, nodeId, buf, tmpSlot)
+    emitExpr(ast, tbl, plan, fnIdx, nodeId, buf, tmpSlot, tmpAddrSlot)
     emitF64ToBool(buf)
   }
 
-  fn emitStmt(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int, brkDepth: int, cntDepth: int) {
+  fn emitStmt(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int, brkDepth: int, cntDepth: int) {
     if (nodeId == parser.NO_NODE) { return }
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
@@ -246,93 +307,91 @@ impl {
     d = ast.d[nodeId]
     if k == parser.NK_BLOCK {
       for i in 0..b {
-        emitStmt(ast, tbl, plan, fnIdx, ast.children[a + i], buf, tmpSlot, brkDepth, cntDepth)
+        emitStmt(ast, tbl, plan, fnIdx, ast.children[a + i], buf, tmpSlot, tmpAddrSlot, brkDepth, cntDepth)
       }
       return
     }
     if k == parser.NK_BREAK {
-      buf.push(12) // 0x0C br
-      pushUleb(buf, brkDepth)
+      buf.push(12); pushUleb(buf, brkDepth)
       return
     }
     if k == parser.NK_CONTINUE {
-      buf.push(12) // 0x0C br
-      pushUleb(buf, cntDepth)
+      buf.push(12); pushUleb(buf, cntDepth)
       return
     }
     if k == parser.NK_VAR_DECL {
       sl = guard.resolveVarSlot(ast, plan, b)
       if c != parser.NO_NODE {
-        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot)
+        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
       } else {
         pushF64Const(buf, 0, 0)
       }
-      buf.push(33); pushUleb(buf, sl) // local.set
+      buf.push(33); pushUleb(buf, sl)
       return
     }
     if k == parser.NK_EXPR_STMT {
-      emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot)
-      buf.push(26) // 0x1A drop
+      emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
+      buf.push(26) // drop
       return
     }
     if k == parser.NK_RETURN {
       if a != parser.NO_NODE {
-        emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot)
+        emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
       } else {
         pushF64Const(buf, 0, 0)
       }
-      buf.push(15) // 0x0F return
+      buf.push(15) // return
       return
     }
     if k == parser.NK_IF {
-      emitCondI32(ast, tbl, plan, fnIdx, a, buf, tmpSlot)
-      buf.push(4); buf.push(64) // if void (0x40) — opens 1 label frame
-      emitStmt(ast, tbl, plan, fnIdx, b, buf, tmpSlot, brkDepth + 1, cntDepth + 1)
+      emitCondI32(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
+      buf.push(4); buf.push(64)
+      emitStmt(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot, brkDepth + 1, cntDepth + 1)
       if c != parser.NO_NODE {
-        buf.push(5) // else
-        emitStmt(ast, tbl, plan, fnIdx, c, buf, tmpSlot, brkDepth + 1, cntDepth + 1)
+        buf.push(5)
+        emitStmt(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot, brkDepth + 1, cntDepth + 1)
       }
-      buf.push(11) // end
+      buf.push(11)
       return
     }
     if k == parser.NK_WHILE {
-      buf.push(2); buf.push(64) // block void (break target = 1)
-      buf.push(3); buf.push(64) // loop void (continue target = 0)
-      emitCondI32(ast, tbl, plan, fnIdx, a, buf, tmpSlot)
-      buf.push(69) // 0x45 i32.eqz
-      buf.push(13); buf.push(1) // br_if 1 (exit block)
-      emitStmt(ast, tbl, plan, fnIdx, b, buf, tmpSlot, 1, 0)
-      buf.push(12); buf.push(0) // br 0 (loop)
-      buf.push(11) // end loop
-      buf.push(11) // end block
+      buf.push(2); buf.push(64)
+      buf.push(3); buf.push(64)
+      emitCondI32(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
+      buf.push(69)
+      buf.push(13); buf.push(1)
+      emitStmt(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot, 1, 0)
+      buf.push(12); buf.push(0)
+      buf.push(11)
+      buf.push(11)
       return
     }
     if k == parser.NK_FOR {
       if a != parser.NO_NODE {
         if ast.kind[a] == parser.NK_VAR_DECL {
-          emitStmt(ast, tbl, plan, fnIdx, a, buf, tmpSlot, brkDepth, cntDepth)
+          emitStmt(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot, brkDepth, cntDepth)
         } else {
-          emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot)
-          buf.push(26) // drop
+          emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
+          buf.push(26)
         }
       }
-      buf.push(2); buf.push(64) // outer block (break target = 2 inside body)
-      buf.push(3); buf.push(64) // loop (back-edge)
+      buf.push(2); buf.push(64)
+      buf.push(3); buf.push(64)
       if b != parser.NO_NODE {
-        emitCondI32(ast, tbl, plan, fnIdx, b, buf, tmpSlot)
-        buf.push(69) // i32.eqz
-        buf.push(13); buf.push(1) // br_if 1 (exit outer block)
+        emitCondI32(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
+        buf.push(69)
+        buf.push(13); buf.push(1)
       }
-      buf.push(2); buf.push(64) // inner block (continue target = 0 inside body, falls through to update!)
-      emitStmt(ast, tbl, plan, fnIdx, d, buf, tmpSlot, 2, 0)
-      buf.push(11) // end inner continue block
+      buf.push(2); buf.push(64)
+      emitStmt(ast, tbl, plan, fnIdx, d, buf, tmpSlot, tmpAddrSlot, 2, 0)
+      buf.push(11)
       if c != parser.NO_NODE {
-        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot)
-        buf.push(26) // drop
+        emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
+        buf.push(26)
       }
-      buf.push(12); buf.push(0) // br 0 (loop)
-      buf.push(11) // end loop
-      buf.push(11) // end outer block
+      buf.push(12); buf.push(0)
+      buf.push(11)
+      buf.push(11)
     }
   }
 
@@ -355,6 +414,7 @@ impl {
 
     typeSec = u8[](cap: 64)
     funcSec = u8[](cap: 32)
+    memSec = u8[](cap: 8)
     expSec = u8[](cap: 64)
     codeSec = u8[](cap: 512)
 
@@ -366,6 +426,7 @@ impl {
     skippedJson = str.builder(cap: 128)
     expCount = 0
     skipCount = 0
+    anyMemory = false
 
     for i in 0..rootLen {
       stmt = ast.children[rootOff + i]
@@ -382,34 +443,41 @@ impl {
         continue
       }
 
+      if plan.usesMemory { anyMemory = true }
       fnIdx = expCount
-      // Type entry: 0x60 <nParams> [f64...] 0x01 f64
+      // Type entry: 0x60 <nParams> [i32 for TypedArray | f64 for number] 0x01 f64
       typeBodies.push(96) // 0x60 func
       pushUleb(typeBodies, plan.paramCount)
-      for p in 0..plan.paramCount { typeBodies.push(VAL_F64) }
+      for p in 0..plan.paramCount {
+        typeBodies.push(plan.varTypes[p] == guard.VT_F64 ? VAL_F64 : VAL_I32)
+      }
       typeBodies.push(1)
       typeBodies.push(VAL_F64)
 
       // Export entry: <name> 0x00 <fnIdx>
       pushStr(expBodies, plan.fnName)
-      expBodies.push(0) // export kind: func
+      expBodies.push(0)
       pushUleb(expBodies, fnIdx)
 
-      // Function body: extra locals (non-param locals + 2 scratch f64 tmps)
-      extraLocals = (plan.localCount - plan.paramCount) + 2
+      // Function body: extra f64 locals (non-param locals + 2 scratch f64 tmps) + optional 1 i32 scratch addr local
+      extraF64 = (plan.localCount - plan.paramCount) + 2
       tmpSlot = plan.localCount
+      tmpAddrSlot = plan.localCount + 2
       fnBody = u8[](cap: 128)
-      if extraLocals > 0 {
-        fnBody.push(1) // 1 local declaration group
-        pushUleb(fnBody, extraLocals)
+      if plan.usesMemory {
+        fnBody.push(2) // 2 local declaration groups: f64s then 1 i32
+        pushUleb(fnBody, extraF64)
         fnBody.push(VAL_F64)
+        fnBody.push(1)
+        fnBody.push(VAL_I32)
       } else {
-        fnBody.push(0)
+        fnBody.push(1)
+        pushUleb(fnBody, extraF64)
+        fnBody.push(VAL_F64)
       }
-      emitStmt(ast, tbl, plan, fnIdx, ast.d[stmt], fnBody, tmpSlot, 0, 0)
-      // Fallback default return 0.0
+      emitStmt(ast, tbl, plan, fnIdx, ast.d[stmt], fnBody, tmpSlot, tmpAddrSlot, 0, 0)
       pushF64Const(fnBody, 0, 0)
-      fnBody.push(11) // 0x0B end function
+      fnBody.push(11) // end function
 
       pushUleb(codeBodies, fnBody.len)
       for bi in 0..fnBody.len { codeBodies.push(fnBody[bi]) }
@@ -421,13 +489,14 @@ impl {
       exportedJson.push(builtins.formatNum(plan.paramCount + 0.0))
       exportedJson.push(",\"locals\":")
       exportedJson.push(builtins.formatNum(plan.localCount + 0.0))
+      exportedJson.push(",\"usesMemory\":")
+      exportedJson.push(plan.usesMemory ? "true" : "false")
       exportedJson.push("}")
       expCount += 1
     }
 
     // Assemble final WebAssembly 1.0 binary
-    wasm = u8[](cap: 64 + typeBodies.len + expBodies.len + codeBodies.len)
-    // Magic \0asm + version 1
+    wasm = u8[](cap: 96 + typeBodies.len + expBodies.len + codeBodies.len)
     wasm.push(0); wasm.push(97); wasm.push(115); wasm.push(109)
     wasm.push(1); wasm.push(0); wasm.push(0); wasm.push(0)
 
@@ -440,7 +509,18 @@ impl {
       for i in 0..expCount { pushUleb(funcSec, i) }
       pushSection(wasm, 3, funcSec)
 
-      pushUleb(expSec, expCount)
+      totalExports = expCount
+      if anyMemory {
+        // Section 5: 1 linear memory with initial 1 page (64KB), unbounded max
+        memSec.push(1); memSec.push(0); memSec.push(1)
+        pushSection(wasm, 5, memSec)
+        pushStr(expBodies, "memory")
+        expBodies.push(2) // export kind: memory
+        expBodies.push(0) // memIdx 0
+        totalExports += 1
+      }
+
+      pushUleb(expSec, totalExports)
       for i in 0..expBodies.len { expSec.push(expBodies[i]) }
       pushSection(wasm, 7, expSec)
 
@@ -451,7 +531,9 @@ impl {
 
     hexOut = bytesToHex(wasm)
     sb = str.builder(cap: 256 + hexOut.len)
-    sb.push("{\"status\":\"completed\",\"target\":\"wasm\",\"exported\":[")
+    sb.push("{\"status\":\"completed\",\"target\":\"wasm\",\"usesMemory\":")
+    sb.push(anyMemory ? "true" : "false")
+    sb.push(",\"exported\":[")
     sb.push(exportedJson.str())
     sb.push("],\"skipped\":[")
     sb.push(skippedJson.str())

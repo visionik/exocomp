@@ -1,11 +1,17 @@
 /// Phase 5 TypeScript-Guided AOT Eligibility Analyzer & Entry Guard Generator
-/// (SPEC Section 11.2: sound static analysis over AstPool + Type Sidecar with Tier 0 fallback).
+/// (SPEC Sections 11.1 & 11.2: sound static analysis over AstPool + Type Sidecar with Tier 0 fallback,
+/// supporting numeric scalars, cross-function calls, Math.* intrinsics, break/continue, and Float64Array/Int32Array kernels).
 unit guard
 
 use ../lexer
 use ../parser
 
 interface {
+  // Supported AOT variable / parameter types
+  const VT_F64: int = 0
+  const VT_F64_ARR: int = 1
+  const VT_I32_ARR: int = 2
+
   // Supported native hardware Math.* intrinsics (lowered to WASM f64.* & LLVM intrinsics)
   const MATH_NONE: int = 0
   const MATH_ABS: int = 1
@@ -21,6 +27,8 @@ interface {
     fnNodeIds: u32[]
     fnNameIds: u32[]
     fnParams: u32[]
+    fnParamOff: u32[]
+    fnParamTypes: u8[]
     fnEligible: u8[]
     fnExportIdx: i32[]
     count: int
@@ -34,26 +42,34 @@ interface {
     fnName: str
     paramCount: int
     localCount: int
-    // Parallel nameId lists for params (0..paramCount-1) and locals (paramCount..localCount-1)
+    usesMemory: bool
+    // Parallel nameId & VT_* lists for params (0..paramCount-1) and locals (paramCount..localCount-1)
     varNameIds: u32[]
+    varTypes: u8[]
   }
 
   /// Look up a node's Type Sidecar kind (`parser.TY_*`), returning TY_ANY if unannotated.
   pure fn lookupNodeType(ast: parser.AstPool, nodeId: int): int
 
-  /// Resolve a variable identifier nodeId to its flat AOT f64 slot index, or -1 if not found.
+  /// Look up a parameter node's AOT variable type (`VT_F64`, `VT_F64_ARR`, `VT_I32_ARR`, or -1 if unsupported).
+  pure fn lookupParamAotType(ast: parser.AstPool, nodeId: int): int
+
+  /// Resolve a variable identifier nodeId to its flat AOT slot index, or -1 if not found.
   pure fn resolveVarSlot(ast: parser.AstPool, plan: AotFnPlan, nameId: int): int
 
   /// Match a supported `Math.<op>(...)` call (returns MATH_* or MATH_NONE).
   pure fn matchMathIntrinsic(ast: parser.AstPool, calleeNode: int, argCount: int, vars: u32[]): int
 
-  /// Build module-wide fixed-point AOT eligibility table for cross-function numeric calls.
+  /// Build module-wide fixed-point AOT eligibility table for cross-function calls.
   pure fn buildModTable(ast: parser.AstPool): AotModTable
 
   /// Resolve a callee identifier nameId to its dense exported AOT function index, or -1.
   pure fn resolveCalleeExportIdx(ast: parser.AstPool, tbl: AotModTable, nameId: int): int
 
-  /// Analyze whether a top-level NK_FUNC_DECL is eligible for pure numeric Tier 1 AOT compilation.
+  /// Resolve a callee identifier nameId to its table row index in AotModTable, or -1.
+  pure fn resolveCalleeRow(ast: parser.AstPool, tbl: AotModTable, nameId: int): int
+
+  /// Analyze whether a top-level NK_FUNC_DECL is eligible for Tier 1 AOT compilation.
   pure fn analyzeNumericFnWithTable(ast: parser.AstPool, tbl: AotModTable, fnNodeId: int): AotFnPlan
 
   /// Single-function eligibility analyzer (backwards-compatible helper).
@@ -61,15 +77,6 @@ interface {
 }
 
 impl {
-  fn lookupNodeType {
-    for i in 0..ast.typeCount {
-      if ast.typeOwner[i] == nodeId {
-        return ast.typeKind[i]
-      }
-    }
-    return parser.TY_ANY
-  }
-
   pure fn astNamesEq(ast: parser.AstPool, id1: int, id2: int): bool {
     if id1 == id2 { return true }
     n1 = ast.nameLen[id1]
@@ -90,6 +97,33 @@ impl {
       if ast.nameBytes[o + i] != s.byte(i) { return false }
     }
     return true
+  }
+
+  fn lookupNodeType {
+    for i in 0..ast.typeCount {
+      if ast.typeOwner[i] == nodeId {
+        return ast.typeKind[i]
+      }
+    }
+    return parser.TY_ANY
+  }
+
+  fn lookupParamAotType {
+    for i in 0..ast.typeCount {
+      if ast.typeOwner[i] == nodeId {
+        tk = ast.typeKind[i]
+        if tk == parser.TY_NUMBER { return VT_F64 }
+        if tk == parser.TY_NAMED {
+          tn = ast.typeName[i]
+          if tn != parser.NO_NODE {
+            if astNameEqStr(ast, tn, "Float64Array") { return VT_F64_ARR }
+            if astNameEqStr(ast, tn, "Int32Array") { return VT_I32_ARR }
+          }
+        }
+        return -1
+      }
+    }
+    return -1
   }
 
   fn resolveVarSlot {
@@ -115,7 +149,6 @@ impl {
     if ast.kind[objN] != parser.NK_IDENT { return MATH_NONE }
     objNameId = ast.a[objN]
     if !astNameEqStr(ast, objNameId, "Math") { return MATH_NONE }
-    // Ensure local variable does not shadow global `Math`
     if resolveSlotList(ast, vars, objNameId) >= 0 { return MATH_NONE }
     propId = ast.b[calleeNode]
     if argCount == 1 {
@@ -156,7 +189,27 @@ impl {
     return -1
   }
 
-  pure fn checkExpr(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], depth: int): bool {
+  fn resolveCalleeRow {
+    for i in 0..tbl.count {
+      if tbl.fnEligible[i] == 1 && astNamesEq(ast, tbl.fnNameIds[i], nameId) {
+        return i
+      }
+    }
+    return -1
+  }
+
+  pure fn checkTypedArrElem(ast: parser.AstPool, tbl: AotModTable, memNode: int, vars: u32[], vTypes: u8[], depth: int): bool {
+    if ast.kind[memNode] != parser.NK_MEMBER || ast.c[memNode] != 1 || ast.d[memNode] != 0 { return false }
+    objN = ast.a[memNode]
+    if ast.kind[objN] != parser.NK_IDENT { return false }
+    sl = resolveSlotList(ast, vars, ast.a[objN])
+    if sl < 0 { return false }
+    vt = vTypes[sl]
+    if vt != VT_F64_ARR && vt != VT_I32_ARR { return false }
+    return checkExpr(ast, tbl, ast.b[memNode], vars, vTypes, depth + 1)
+  }
+
+  pure fn checkExpr(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], vTypes: u8[], depth: int): bool {
     if nodeId == parser.NO_NODE || depth > 32 { return false }
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
@@ -165,50 +218,70 @@ impl {
     if k == parser.NK_NUM_LIT { return true }
     if k == parser.NK_BOOL_LIT { return true }
     if k == parser.NK_IDENT {
-      return resolveSlotList(ast, vars, a) >= 0
+      sl = resolveSlotList(ast, vars, a)
+      return sl >= 0 && vTypes[sl] == VT_F64
+    }
+    if k == parser.NK_MEMBER {
+      return checkTypedArrElem(ast, tbl, nodeId, vars, vTypes, depth)
     }
     if k == parser.NK_UNARY {
       if a != lexer.TK_MINUS && a != lexer.TK_PLUS && a != lexer.TK_TILDE && a != lexer.TK_BANG { return false }
-      return checkExpr(ast, tbl, b, vars, depth + 1)
+      return checkExpr(ast, tbl, b, vars, vTypes, depth + 1)
     }
     if k == parser.NK_UPDATE {
       if ast.kind[b] != parser.NK_IDENT { return false }
-      return resolveSlotList(ast, vars, ast.a[b]) >= 0
+      sl = resolveSlotList(ast, vars, ast.a[b])
+      return sl >= 0 && vTypes[sl] == VT_F64
     }
     if k == parser.NK_BINARY {
       if !isSupportedBinOp(a) { return false }
-      return checkExpr(ast, tbl, b, vars, depth + 1) && checkExpr(ast, tbl, c, vars, depth + 1)
+      return checkExpr(ast, tbl, b, vars, vTypes, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
     }
     if k == parser.NK_COND {
-      return checkExpr(ast, tbl, a, vars, depth + 1) && checkExpr(ast, tbl, b, vars, depth + 1) && checkExpr(ast, tbl, c, vars, depth + 1)
+      return checkExpr(ast, tbl, a, vars, vTypes, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
     }
     if k == parser.NK_ASSIGN {
-      if ast.kind[b] != parser.NK_IDENT { return false }
-      if resolveSlotList(ast, vars, ast.a[b]) < 0 { return false }
       if a != lexer.TK_ASSIGN && a != lexer.TK_PLUSEQ && a != lexer.TK_MINUSEQ && a != lexer.TK_STAREQ && a != lexer.TK_SLASHEQ { return false }
-      return checkExpr(ast, tbl, c, vars, depth + 1)
+      if ast.kind[b] == parser.NK_IDENT {
+        sl = resolveSlotList(ast, vars, ast.a[b])
+        if sl < 0 || vTypes[sl] != VT_F64 { return false }
+      } else if ast.kind[b] == parser.NK_MEMBER {
+        if !checkTypedArrElem(ast, tbl, b, vars, vTypes, depth + 1) { return false }
+      } else {
+        return false
+      }
+      return checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
     }
     if k == parser.NK_CALL {
-      // Allow native Math.* intrinsics (abs/sqrt/ceil/floor/trunc/min/max)
       if matchMathIntrinsic(ast, a, c, vars) != MATH_NONE {
         for i in 0..c {
-          if !checkExpr(ast, tbl, ast.children[b + i], vars, depth + 1) { return false }
+          if !checkExpr(ast, tbl, ast.children[b + i], vars, vTypes, depth + 1) { return false }
         }
         return true
       }
-      // Allow direct self-recursion AND cross-function calls to any AOT-eligible module function
       if ast.kind[a] != parser.NK_IDENT { return false }
-      if resolveSlotList(ast, vars, ast.a[a]) >= 0 { return false } // local shadows function name
-      if findEligibleCallee(ast, tbl, ast.a[a], c) < 0 { return false }
+      if resolveSlotList(ast, vars, ast.a[a]) >= 0 { return false }
+      row = findEligibleCallee(ast, tbl, ast.a[a], c)
+      if row < 0 { return false }
+      pOff = tbl.fnParamOff[row]
       for i in 0..c {
-        if !checkExpr(ast, tbl, ast.children[b + i], vars, depth + 1) { return false }
+        argN = ast.children[b + i]
+        wantTy = tbl.fnParamTypes[pOff + i]
+        if wantTy == VT_F64 {
+          if !checkExpr(ast, tbl, argN, vars, vTypes, depth + 1) { return false }
+        } else {
+          // TypedArray argument must pass an identifier of matching TypedArray type
+          if ast.kind[argN] != parser.NK_IDENT { return false }
+          asl = resolveSlotList(ast, vars, ast.a[argN])
+          if asl < 0 || vTypes[asl] != wantTy { return false }
+        }
       }
       return true
     }
     return false
   }
 
-  fn checkStmt(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], loopDepth: int, depth: int): bool {
+  fn checkStmt(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], vTypes: u8[], loopDepth: int, depth: int): bool {
     if nodeId == parser.NO_NODE { return true }
     if depth > 32 { return false }
     k = ast.kind[nodeId]
@@ -222,45 +295,46 @@ impl {
     }
     if k == parser.NK_BLOCK {
       for i in 0..b {
-        if !checkStmt(ast, tbl, ast.children[a + i], vars, loopDepth, depth + 1) { return false }
+        if !checkStmt(ast, tbl, ast.children[a + i], vars, vTypes, loopDepth, depth + 1) { return false }
       }
       return true
     }
     if k == parser.NK_VAR_DECL {
-      if d != parser.NO_NODE { return false } // no destructuring in Tier 1 numeric kernel
-      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, depth + 1) { return false }
+      if d != parser.NO_NODE { return false }
+      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, vTypes, depth + 1) { return false }
       if resolveSlotList(ast, vars, b) < 0 {
         vars.push(b)
+        vTypes.push(VT_F64)
       }
       return true
     }
     if k == parser.NK_EXPR_STMT {
-      return checkExpr(ast, tbl, a, vars, depth + 1)
+      return checkExpr(ast, tbl, a, vars, vTypes, depth + 1)
     }
     if k == parser.NK_RETURN {
       if a == parser.NO_NODE { return true }
-      return checkExpr(ast, tbl, a, vars, depth + 1)
+      return checkExpr(ast, tbl, a, vars, vTypes, depth + 1)
     }
     if k == parser.NK_IF {
-      if !checkExpr(ast, tbl, a, vars, depth + 1) { return false }
-      if !checkStmt(ast, tbl, b, vars, loopDepth, depth + 1) { return false }
-      if c != parser.NO_NODE && !checkStmt(ast, tbl, c, vars, loopDepth, depth + 1) { return false }
+      if !checkExpr(ast, tbl, a, vars, vTypes, depth + 1) { return false }
+      if !checkStmt(ast, tbl, b, vars, vTypes, loopDepth, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkStmt(ast, tbl, c, vars, vTypes, loopDepth, depth + 1) { return false }
       return true
     }
     if k == parser.NK_WHILE {
-      return checkExpr(ast, tbl, a, vars, depth + 1) && checkStmt(ast, tbl, b, vars, loopDepth + 1, depth + 1)
+      return checkExpr(ast, tbl, a, vars, vTypes, depth + 1) && checkStmt(ast, tbl, b, vars, vTypes, loopDepth + 1, depth + 1)
     }
     if k == parser.NK_FOR {
       if a != parser.NO_NODE {
         if ast.kind[a] == parser.NK_VAR_DECL {
-          if !checkStmt(ast, tbl, a, vars, loopDepth, depth + 1) { return false }
+          if !checkStmt(ast, tbl, a, vars, vTypes, loopDepth, depth + 1) { return false }
         } else {
-          if !checkExpr(ast, tbl, a, vars, depth + 1) { return false }
+          if !checkExpr(ast, tbl, a, vars, vTypes, depth + 1) { return false }
         }
       }
-      if b != parser.NO_NODE && !checkExpr(ast, tbl, b, vars, depth + 1) { return false }
-      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, depth + 1) { return false }
-      return checkStmt(ast, tbl, d, vars, loopDepth + 1, depth + 1)
+      if b != parser.NO_NODE && !checkExpr(ast, tbl, b, vars, vTypes, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, vTypes, depth + 1) { return false }
+      return checkStmt(ast, tbl, d, vars, vTypes, loopDepth + 1, depth + 1)
     }
     return false
   }
@@ -276,7 +350,7 @@ impl {
     for i in 0..pLen {
       pNode = ast.children[pOff + i]
       if ast.b[pNode] != parser.NO_NODE || ast.c[pNode] == 1 { return false }
-      if lookupNodeType(ast, pNode) != parser.TY_NUMBER { return false }
+      if lookupParamAotType(ast, pNode) < 0 { return false }
     }
     return true
   }
@@ -287,19 +361,27 @@ impl {
     fnNodeIds = u32[](cap: 16)
     fnNameIds = u32[](cap: 16)
     fnParams = u32[](cap: 16)
+    fnParamOff = u32[](cap: 16)
+    fnParamTypes = u8[](cap: 32)
     fnEligible = u8[](cap: 16)
     fnExportIdx = i32[](cap: 16)
     cnt = 0
 
-    // Pass 1: seed all signature-valid top-level numeric functions as tentatively eligible
     for i in 0..rootLen {
       stmt = ast.children[rootOff + i]
       if (ast.kind[stmt] != parser.NK_FUNC_DECL) { continue }
       nid = ast.a[stmt]
       if (nid == parser.NO_NODE) { continue }
+      pOff = ast.b[stmt]
+      pLen = ast.c[stmt]
       fnNodeIds.push(stmt)
       fnNameIds.push(nid)
-      fnParams.push(ast.c[stmt])
+      fnParams.push(pLen)
+      fnParamOff.push(fnParamTypes.len)
+      for p in 0..pLen {
+        pt = lookupParamAotType(ast, ast.children[pOff + p])
+        fnParamTypes.push(pt >= 0 ? pt : VT_F64)
+      }
       fnEligible.push(checkSignature(ast, stmt) ? 1 : 0)
       fnExportIdx.push(-1)
       cnt += 1
@@ -309,12 +391,14 @@ impl {
       fnNodeIds: fnNodeIds,
       fnNameIds: fnNameIds,
       fnParams: fnParams,
+      fnParamOff: fnParamOff,
+      fnParamTypes: fnParamTypes,
       fnEligible: fnEligible,
       fnExportIdx: fnExportIdx,
       count: cnt,
     }
 
-    // Pass 2: monotone fixed-point pruning — if callee drops out, callers drop out too!
+    // Monotone fixed-point pruning
     changed = true
     rounds = 0
     while changed && rounds < 16 {
@@ -325,18 +409,20 @@ impl {
         fnN = tbl.fnNodeIds[i]
         pOff = ast.b[fnN]
         pLen = ast.c[fnN]
+        tpOff = tbl.fnParamOff[i]
         vars = u32[](cap: pLen + 8)
+        vTypes = u8[](cap: pLen + 8)
         for p in 0..pLen {
           vars.push(ast.a[ast.children[pOff + p]])
+          vTypes.push(tbl.fnParamTypes[tpOff + p])
         }
-        if !checkStmt(ast, tbl, ast.d[fnN], vars, 0, 0) {
+        if !checkStmt(ast, tbl, ast.d[fnN], vars, vTypes, 0, 0) {
           tbl.fnEligible[i] = 0
           changed = true
         }
       }
     }
 
-    // Assign dense exported function indices (0..expCount-1)
     nextExp = 0
     for i in 0..cnt {
       if tbl.fnEligible[i] == 1 {
@@ -349,40 +435,46 @@ impl {
 
   fn analyzeNumericFnWithTable {
     empty = u32[](cap: 0)
+    emptyT = u8[](cap: 0)
     if ast.kind[fnNodeId] != parser.NK_FUNC_DECL {
-      return AotFnPlan { eligible: false, reason: "not a function declaration", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, varNameIds: empty }
+      return AotFnPlan { eligible: false, reason: "not a function declaration", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
     }
     fl = ast.flags[fnNodeId]
     if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 {
-      return AotFnPlan { eligible: false, reason: "async/generator requires Tier 0 state machine", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, varNameIds: empty }
+      return AotFnPlan { eligible: false, reason: "async/generator requires Tier 0 state machine", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
     }
     nameId = ast.a[fnNodeId]
     if nameId == parser.NO_NODE {
-      return AotFnPlan { eligible: false, reason: "anonymous function", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, varNameIds: empty }
+      return AotFnPlan { eligible: false, reason: "anonymous function", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
     }
     fnName = ast.getName(nameId)
     retTy = lookupNodeType(ast, fnNodeId)
     if retTy != parser.TY_NUMBER {
-      return AotFnPlan { eligible: false, reason: "return type is not annotated 'number'", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, varNameIds: empty }
+      return AotFnPlan { eligible: false, reason: "return type is not annotated 'number'", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
     }
 
     pOff = ast.b[fnNodeId]
     pLen = ast.c[fnNodeId]
     bodyNode = ast.d[fnNodeId]
     vars = u32[](cap: pLen + 8)
+    vTypes = u8[](cap: pLen + 8)
+    usesMem = false
     for i in 0..pLen {
       pNode = ast.children[pOff + i]
       if ast.b[pNode] != parser.NO_NODE || ast.c[pNode] == 1 {
-        return AotFnPlan { eligible: false, reason: "default/rest parameters require Tier 0", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, varNameIds: empty }
+        return AotFnPlan { eligible: false, reason: "default/rest parameters require Tier 0", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
       }
-      if lookupNodeType(ast, pNode) != parser.TY_NUMBER {
-        return AotFnPlan { eligible: false, reason: "parameter missing 'number' Type Sidecar annotation", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, varNameIds: empty }
+      pt = lookupParamAotType(ast, pNode)
+      if pt < 0 {
+        return AotFnPlan { eligible: false, reason: "parameter missing 'number'|'Float64Array'|'Int32Array' Type Sidecar annotation", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
       }
+      if pt != VT_F64 { usesMem = true }
       vars.push(ast.a[pNode])
+      vTypes.push(pt)
     }
 
-    if !checkStmt(ast, tbl, bodyNode, vars, 0, 0) {
-      return AotFnPlan { eligible: false, reason: "body contains dynamic/heap/Proxy operations (falling back to Tier 0)", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: vars.len, varNameIds: empty }
+    if !checkStmt(ast, tbl, bodyNode, vars, vTypes, 0, 0) {
+      return AotFnPlan { eligible: false, reason: "body contains dynamic/heap/Proxy operations (falling back to Tier 0)", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: vars.len, usesMemory: false, varNameIds: empty, varTypes: emptyT }
     }
 
     return AotFnPlan {
@@ -392,7 +484,9 @@ impl {
       fnName: fnName,
       paramCount: pLen,
       localCount: vars.len,
+      usesMemory: usesMem,
       varNameIds: vars,
+      varTypes: vTypes,
     }
   }
 
