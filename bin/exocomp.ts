@@ -9,6 +9,7 @@
  *   exocomp --stdio        (persistent NDJSON protocol for AI Agent Code Mode)
  *   exocomp --help | --version
  */
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
@@ -197,6 +198,8 @@ Usage:
   exocomp diff <file.ts|-e 'code'>         Differential parity check: Exocomp vs Node.js V8 oracle
   exocomp repl [options]                   Interactive strict-TS/JS REPL (:inspect, :check, :aot, :fuel)
   exocomp test <dir|file.ts> [--diff]      Run .ts/.js scripts in zero-cap isolates (optional V8 diff)
+  exocomp trace <file.ts|-e 'code'>        Execution telemetry + Type Sidecar & Tier 1 AOT advisor
+  exocomp doctor [--json]                  Verify runtime, toolchain, security gate, NFA & WASM AOT
   exocomp --stdio [options]                Persistent CORE-style NDJSON Code Mode protocol
 
 Options:
@@ -820,6 +823,136 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       console.log(`\nEXOCOMP TEST: ${passed}/${files.length} passed (${totalMs}ms${checkDiff ? ", V8 diff verified" : ""})`);
     }
     process.exit(passed === files.length ? 0 : 1);
+  } else if (cmd === "trace") {
+    const inlineIdx = args.indexOf("-e");
+    const code =
+      inlineIdx >= 0 && inlineIdx + 1 < args.length
+        ? args[inlineIdx + 1]
+        : args[1] && !args[1].startsWith("-")
+          ? readFileSync(resolve(args[1]), "utf8")
+          : null;
+    if (code == null) {
+      console.error("Error: missing file or -e '<code>'. Usage: exocomp trace <file.ts|-e 'code'> [--json]");
+      process.exit(2);
+    }
+    const eng = await loadExocompEngine(mode);
+    const tInsp0 = performance.now();
+    const inspect = eng.inspectJs(code);
+    const compileMs = Number((performance.now() - tInsp0).toFixed(3));
+    const aot = eng.aotCompileJs(code, "wasm");
+    const tRun0 = performance.now();
+    const runEnv = eng.evalJs(code, fuel, maxMem);
+    const runMs = Number((performance.now() - tRun0).toFixed(3));
+    eng.close();
+
+    const report = {
+      status: runEnv.status,
+      engine: mode,
+      caps: "none",
+      compileMs,
+      runMs,
+      bytecode:
+        inspect.status === "completed"
+          ? {
+              verified: true,
+              fnCount: inspect.fnCount,
+              codeCount: inspect.codeCount,
+              constCount: inspect.constCount,
+              icCount: inspect.icCount,
+              typeAnnotations: inspect.typeAnnotations,
+              tools: inspect.tools ?? [],
+            }
+          : { verified: false, error: inspect.message },
+      aotAdvisor:
+        aot.status === "completed"
+          ? {
+              eligible: (aot.exported ?? []).map((e: any) => e.name),
+              fallback: aot.skipped ?? [],
+              wasmBytes: aot.wasmBytes,
+            }
+          : { eligible: [], fallback: [] },
+      execution: runEnv,
+    };
+    if (jsonOut) {
+      console.log(JSON.stringify(report));
+    } else {
+      console.log(
+        `TRACE (${mode}, caps: none) · status=${report.status} · compile=${compileMs}ms · run=${runMs}ms · fuel=${runEnv.fuelUsed ?? 0} · mem=${runEnv.memBytes ?? 0}B`,
+      );
+      if (report.bytecode.verified) {
+        console.log(
+          `  bytecode: fns=${report.bytecode.fnCount} insts=${report.bytecode.codeCount} pics=${report.bytecode.icCount} tsTypes=${report.bytecode.typeAnnotations} tools=[${(report.bytecode.tools as string[]).join(", ") || "none"}]`,
+        );
+      }
+      console.log(
+        `  aotAdvisor: tier1Eligible=[${(report.aotAdvisor.eligible as string[]).join(", ") || "none"}] · tier0Fallback=${(report.aotAdvisor.fallback as any[]).length}`,
+      );
+      console.log(`  result: ${runEnv.status === "completed" ? JSON.stringify(runEnv.value) : `${runEnv.kind}: ${runEnv.message}`}`);
+    }
+    process.exit(runEnv.status === "completed" ? 0 : 1);
+  } else if (cmd === "doctor") {
+    const t0 = performance.now();
+    const eng = await loadExocompEngine(mode);
+    const loadMs = Number((performance.now() - t0).toFixed(1));
+    const checks: Array<{ name: string; ok: boolean; detail: string }> = [];
+
+    checks.push({
+      name: "engine",
+      ok: true,
+      detail: `${eng.mode} WASM (${(eng.wasmBytes / 1024).toFixed(0)}KB, cacheHit=${eng.cacheHit}, loadMs=${loadMs}ms, caps=none)`,
+    });
+
+    const pTs = eng.evalJs("const add = (a: number, b: number): number => a + b; return add(20, 22);", 50_000, maxMem);
+    checks.push({ name: "strictTsEval", ok: pTs.status === "completed" && pTs.value === 42, detail: `value=${JSON.stringify(pTs.value)}` });
+
+    const pSec = eng.evalJs("eval('1+1')", 50_000, maxMem);
+    checks.push({
+      name: "securityGate",
+      ok: pSec.status === "rejected" && pSec.kind === "ForbiddenConstruct",
+      detail: `${pSec.status}:${pSec.kind}`,
+    });
+
+    const tRe0 = performance.now();
+    const pRe = eng.evalJs('return /^(a+)+b$/.test("a".repeat(32) + "c");', 200_000, maxMem);
+    const reMs = Number((performance.now() - tRe0).toFixed(2));
+    checks.push({
+      name: "linearNfaRegExp",
+      ok: pRe.status === "completed" && pRe.value === false && reMs < 1000,
+      detail: `value=${pRe.value}, ${reMs}ms`,
+    });
+
+    const pAot = eng.aotCompileJs("function sq(x: number): number { return x * x; }", "wasm");
+    let aotOk = false;
+    if (pAot.status === "completed" && typeof pAot.wasmHex === "string") {
+      const { instance } = await WebAssembly.instantiate(Buffer.from(pAot.wasmHex, "hex"));
+      aotOk = (instance.exports.sq as (x: number) => number)(7) === 49;
+    }
+    checks.push({
+      name: "phase5WasmAot",
+      ok: aotOk,
+      detail: aotOk ? `sq(7)=49 (${pAot.wasmBytes}B .wasm)` : "failed",
+    });
+
+    let clangVer = "not found";
+    try {
+      clangVer = execFileSync("clang", ["--version"], { encoding: "utf8" }).split("\n")[0]!.trim();
+    } catch {
+      // optional for WASM-only usage
+    }
+    checks.push({ name: "nativeToolchain", ok: true, detail: clangVer });
+
+    eng.close();
+    const allOk = checks.every((c) => c.ok);
+    const report = { ok: allOk, version: VERSION, caps: "none", checks };
+    if (jsonOut) {
+      console.log(JSON.stringify(report));
+    } else {
+      console.log(`EXOCOMP DOCTOR v${VERSION} (${allOk ? "HEALTHY" : "ISSUES FOUND"})`);
+      for (const c of checks) {
+        console.log(`  [${c.ok ? "OK" : "FAIL"}] ${c.name}: ${c.detail}`);
+      }
+    }
+    process.exit(allOk ? 0 : 1);
   } else {
     console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);
     process.exit(2);

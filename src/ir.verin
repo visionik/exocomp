@@ -776,9 +776,20 @@ impl {
           }
         }
       }
-      42 => { // NK_BINARY (with Phase 4 direct-local operands & Smi immediate superinstructions)
+      42 => { // NK_BINARY (with Phase 4 direct-local operands, Smi immediate superinstructions & int32 `| 0` peephole)
         s8 = smallSmi8(ctx, c)
-        if s8 != 999 && (a == lexer.TK_PLUS || (a == lexer.TK_MINUS && s8 >= -127) || a == lexer.TK_STAR || a == lexer.TK_LT || a == lexer.TK_LE || (a == lexer.TK_SHR && s8 >= 0 && s8 <= 31) || a == lexer.TK_PIPE || (a == lexer.TK_AMP && s8 >= 0)) {
+        // Peephole: `(bitwiseExpr | 0)` is a no-op because bitwise ops already produce signed int32!
+        if a == lexer.TK_PIPE && s8 == 0 && b != parser.NO_NODE {
+          bk = ctx.ast.kind[b]
+          bop = ctx.ast.a[b]
+          if (bk == parser.NK_BINARY && (bop == lexer.TK_AMP || bop == lexer.TK_PIPE || bop == lexer.TK_CARET || bop == lexer.TK_SHL || bop == lexer.TK_SHR)) || (bk == parser.NK_UNARY && bop == lexer.TK_TILDE) {
+            emitExpr(ctx, b, dst)
+          } else {
+            rL = localReg(ctx, b)
+            if rL < 0 { rL = allocReg(ctx); emitExpr(ctx, b, rL) }
+            emitABC(ctx, bytecode.OP_BOR_SMI, dst, rL, 0, ln)
+          }
+        } else if s8 != 999 && (a == lexer.TK_PLUS || (a == lexer.TK_MINUS && s8 >= -127) || a == lexer.TK_STAR || a == lexer.TK_LT || a == lexer.TK_LE || (a == lexer.TK_SHR && s8 >= 0 && s8 <= 31) || a == lexer.TK_PIPE || (a == lexer.TK_AMP && s8 >= 0)) {
           rL = localReg(ctx, b)
           if rL < 0 {
             rL = allocReg(ctx)
@@ -1159,9 +1170,11 @@ impl {
       return
     }
 
+    canReuseDst = dst >= ctx.sc.fnLocalCount[ctx.st[ST_CUR_FN]] && dst == ctx.st[ST_REG_TOP] - 1
     if ctx.ast.kind[callee] == parser.NK_MEMBER {
       // Method call: R[base] = fn, R[base+1] = this, R[base+2..base+1+argsLen] = args
-      base = allocRegBlock(ctx, 2 + argsLen)
+      base = canReuseDst ? dst : allocRegBlock(ctx, 2 + argsLen)
+      if canReuseDst { allocRegBlock(ctx, 1 + argsLen) }
       emitExpr(ctx, ctx.ast.a[callee], base + 1)
       isMemOpt = ctx.ast.d[callee] == 1
       nullJ1 = NO_PATCH
@@ -1194,7 +1207,8 @@ impl {
       }
     } else {
       // Regular call: R[base] = fn, R[base+1..base+argsLen] = args
-      base = allocRegBlock(ctx, 1 + argsLen)
+      base = canReuseDst ? dst : allocRegBlock(ctx, 1 + argsLen)
+      if canReuseDst && argsLen > 0 { allocRegBlock(ctx, argsLen) }
       emitExpr(ctx, callee, base)
       nullJ = NO_PATCH
       if isOpt == 1 {
@@ -1377,7 +1391,7 @@ impl {
         patchList(ctx, ctx.loopBreakHead[ld], endPc)
         ctx.st[ST_LOOP_DEPTH] = ld
       }
-      9 => { // NK_FOR
+      9 => { // NK_FOR (hoists immutable >127 numeric literal upper bounds outside loop!)
         if a != parser.NO_NODE {
           if ctx.ast.kind[a] == parser.NK_VAR_DECL || ctx.ast.kind[a] == parser.NK_BLOCK {
             emitStmt(ctx, a)
@@ -1386,19 +1400,41 @@ impl {
             ctx.st[ST_REG_TOP] = savedTop
           }
         }
+        hoistLimR = -1
+        hoistLSlot = -1
+        hoistBinOp = 0
+        if b != parser.NO_NODE && ctx.ast.kind[b] == parser.NK_BINARY && (ctx.ast.a[b] == lexer.TK_LT || ctx.ast.a[b] == lexer.TK_LE) {
+          lSlot = localReg(ctx, ctx.ast.b[b])
+          rhsN = ctx.ast.c[b]
+          if lSlot >= 0 && ctx.ast.kind[rhsN] == parser.NK_NUM_LIT && smallSmi8(ctx, rhsN) == 999 {
+            hoistLimR = allocReg(ctx)
+            emitExpr(ctx, rhsN, hoistLimR)
+            hoistLSlot = lSlot
+            hoistBinOp = ctx.ast.a[b]
+          }
+        }
+        loopSavedTop = ctx.st[ST_REG_TOP]
         ld = pushLoop(ctx, 0)
         condPc = curPc(ctx)
         exitJ = NO_PATCH
         if b != parser.NO_NODE {
-          condR = localReg(ctx, b)
-          if condR < 0 {
+          if hoistLimR >= 0 {
             condR = allocReg(ctx)
-            emitExpr(ctx, b, condR)
+            emitBinOp(ctx, hoistBinOp, condR, hoistLSlot, hoistLimR, ln)
+            exitJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
+            ctx.st[ST_REG_TOP] = loopSavedTop
+          } else {
+            condR = localReg(ctx, b)
+            if condR < 0 {
+              condR = allocReg(ctx)
+              emitExpr(ctx, b, condR)
+            }
+            exitJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
+            ctx.st[ST_REG_TOP] = loopSavedTop
           }
-          exitJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
-          ctx.st[ST_REG_TOP] = savedTop
         }
         emitStmt(ctx, d)
+        ctx.st[ST_REG_TOP] = loopSavedTop
         updPc = curPc(ctx)
         patchList(ctx, ctx.loopContHead[ld], updPc)
         // ES6 per-iteration lexical binding for `for (let x = ...)` and body `let`/`const` when closure captures exist
@@ -1408,7 +1444,7 @@ impl {
         emitCloseLoopLocals(ctx, d, ln)
         if c != parser.NO_NODE {
           emitExprVoid(ctx, c)
-          ctx.st[ST_REG_TOP] = savedTop
+          ctx.st[ST_REG_TOP] = loopSavedTop
         }
         backJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
         patchJump(ctx, backJ, condPc)
@@ -1416,6 +1452,7 @@ impl {
         if exitJ != NO_PATCH { patchJump(ctx, exitJ, endPc) }
         patchList(ctx, ctx.loopBreakHead[ld], endPc)
         ctx.st[ST_LOOP_DEPTH] = ld
+        ctx.st[ST_REG_TOP] = savedTop
       }
       10 | 11 => { // NK_FOR_OF / NK_FOR_IN
         isForIn = k == parser.NK_FOR_IN

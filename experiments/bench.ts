@@ -224,10 +224,12 @@ export async function runArmBenchmark(arm: string, iters = 15, engine: "fast" | 
     }
     const parityPassRate = (passed / WORKLOADS.length) * 100;
 
-    // 2. Discarded warmup rep (Accretive rule 4: prevent cold JIT/cache confounding)
-    for (const w of WORKLOADS) {
-      if (engine !== "native") runner.evalFast(w.src, w.fuel ?? 200000);
-      if (engine !== "fast") await runner.evalNative(w.src, w.fuel ?? 200000);
+    // 2. Discarded warmup reps (3x to complete V8 TurboFan WASM tier-up & native cache warmup)
+    for (let wu = 0; wu < 3; wu++) {
+      for (const w of WORKLOADS) {
+        if (engine !== "native") runner.evalFast(w.src, w.fuel ?? 200000);
+        if (engine !== "fast") await runner.evalNative(w.src, w.fuel ?? 200000);
+      }
     }
 
     // 3. Fixed-n measured repetitions
