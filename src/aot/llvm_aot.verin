@@ -267,6 +267,10 @@ impl {
           sb.push("  "); sb.push(i0); sb.push(" = trunc i64 "); sb.push(l0); sb.push(" to i32\n")
           sb.push("  "); sb.push(cz); sb.push(" = call i32 @llvm.ctlz.i32(i32 "); sb.push(i0); sb.push(", i1 false)\n")
           sb.push("  "); sb.push(res); sb.push(" = uitofp i32 "); sb.push(cz); sb.push(" to double\n")
+        } else if mathOp == guard.MATH_FROUND {
+          sf = reg(nextId(st))
+          sb.push("  "); sb.push(sf); sb.push(" = fptrunc double "); sb.push(a0); sb.push(" to float\n")
+          sb.push("  "); sb.push(res); sb.push(" = fpext float "); sb.push(sf); sb.push(" to double\n")
         } else {
           // MATH_SIGN: >0 -> 1, <0 -> -1, else x (+0/-0/NaN)
           gt = reg(nextId(st)); lt = reg(nextId(st)); s1 = reg(nextId(st))
@@ -469,7 +473,7 @@ impl {
     rootOff = ast.a[ast.rootNode]
     rootLen = ast.b[ast.rootNode]
     bodyLl = str.builder(cap: 512)
-    usedMath = u8[12]
+    usedMath = u8[16]
     exportedJson = str.builder(cap: 128)
     skippedJson = str.builder(cap: 128)
     expCount = 0

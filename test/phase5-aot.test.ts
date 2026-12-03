@@ -1942,3 +1942,114 @@ function replaceByte(buf: Uint8Array, from: number, to: number, n: number): numb
   exp.replaceByte(0, 321, 90, 256); // 321 === 65 mod 256, MUST NOT replace!
   assert.equal(buf[0], 65);
 });
+
+test("Phase 5V: Native 8-Float/Iter (32B/Iter) f32x4 ReLU/abs/neg/max/min, f64x2 abs/neg & Math.fround (WASM + LLVM -O3)", async () => {
+  const F32_NATIVE_TS = `
+function froundAdd(a: number, b: number): number {
+  return Math.fround(a) + Math.fround(b);
+}
+function reluF32Native(y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (y[i] < 0) y[i] = 0;
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+function absF32(y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.abs(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function negF32(y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = -y[i];
+  return n > 0 ? y[n - 1] : 0;
+}
+function maxF32Native(a: Float32Array, init: number, n: number): number {
+  let best: number = init;
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] > best) best = a[i];
+  }
+  return best;
+}
+function minF32Math(a: Float32Array, init: number, n: number): number {
+  let best: number = init;
+  for (let i: number = 0; i < n; i++) best = Math.min(best, a[i]);
+  return best;
+}
+function absF64(y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.abs(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function negF64(y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = -y[i];
+  return n > 0 ? y[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", F32_NATIVE_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", F32_NATIVE_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 8);
+  for (let i = 1; i < 8; i++) assert.equal(safeOut.exported[i].simd, true, `Expected ${safeOut.exported[i].name} SIMD`);
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  mem.grow(1);
+
+  assert.equal(exp.froundAdd(0.1, 0.2), Math.fround(0.1) + Math.fround(0.2));
+
+  const N = 4096;
+  const off32 = 0, off64 = 32768;
+  const f32 = new Float32Array(mem.buffer, off32, N);
+  const f64 = new Float64Array(mem.buffer, off64, N);
+  const ref32 = new Float32Array(N);
+  const ref64 = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    ref32[i] = ((i % 23) - 11) * 0.375;
+    ref64[i] = ((i % 29) - 14) * 0.25;
+  }
+
+  // Test maxF32Native with NaN at index 0 (must skip NaN!) and minF32Math with NaN (must propagate NaN!)
+  f32.set(ref32);
+  f32[0] = NaN;
+  let wantMax = -Infinity;
+  for (let i = 0; i < N; i++) if (f32[i] > wantMax) wantMax = f32[i];
+  assert.equal(exp.maxF32Native(off32, -Infinity, N), wantMax);
+  assert.ok(Number.isNaN(exp.minF32Math(off32, Infinity, N)));
+
+  // Non-f32-exact initializer (0.1) must fall back cleanly to scalar loop and match exact f64 comparison!
+  f32.set(ref32);
+  assert.equal(exp.maxF32Native(off32, 100.1, N), 100.1);
+
+  // reluF32Native preserves NaN & clamps negatives to 0
+  f32.set(ref32);
+  f32[5] = NaN;
+  exp.reluF32Native(off32, N);
+  assert.equal(f32[0], 0);
+  assert.ok(Number.isNaN(f32[5]));
+  assert.equal(f32[15], ref32[15]);
+
+  // absF32 / negF32 / absF64 / negF64
+  f32.set(ref32);
+  exp.absF32(off32, N);
+  assert.equal(f32[0], Math.abs(ref32[0]));
+  f32.set(ref32);
+  exp.negF32(off32, N);
+  assert.equal(f32[0], -ref32[0]);
+  f64.set(ref64);
+  exp.absF64(off64, N);
+  assert.equal(f64[0], Math.abs(ref64[0]));
+  f64.set(ref64);
+  exp.negF64(off64, N);
+  assert.equal(f64[0], -ref64[0]);
+
+  // LLVM IR verification + clang -O3 native execution for Math.fround
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", F32_NATIVE_TS, "llvm")));
+  const llPath = join(tmpDir, "c29_fround.ll");
+  const drvPath = join(tmpDir, "c29_fround.c");
+  const binPath = join(tmpDir, "c29_fround.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot_froundAdd(double,double);\nint main(void){printf("%.17g\\n",exo_aot_froundAdd(0.1,0.2));return 0;}\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  assert.equal(Number(execFileSync(binPath, { encoding: "utf8" }).trim()), Math.fround(0.1) + Math.fround(0.2));
+});
