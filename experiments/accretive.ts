@@ -686,24 +686,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `sandbox.compileKernel()` & MCP `exocomp_batch` verified in CI.",
   },
   phase5WasmSimd3ArrayOutOfPlaceAndCopyKernels: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 3-array out-of-place WASM 128-bit SIMD vector kernels (`out[i] = a[i] + b[i]`, `out[i] = a[i] - b[i]`, `out[i] = a[i] * b[i]` on Float64Array/Float32Array and 8-elem/iter `+`, `-`, `^`, `Math.imul` on Int32Array, plus 32B/iter bitwise copy `out[i] = a[i]` across Float64Array/Float32Array/Int32Array, all guarded by sound non-aliasing checks) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >3x-10x on 4096-element arrays with 100% parity and zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5Q, 17/17 PASS): WASM v128 SIMD (2,658B .wasm for all 7 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096, 32-bit wraparound & partial-alias fallback) runs n=4096 medians: copyF32=0.675us (12.30x FASTER than V8 JIT 8.302us, 24.3 GB/s), sub3F32=3.333us (7.21x vs V8 24.043us), add3I32=1.087us (6.97x vs V8 7.576us, 15.1 GB/s), imul3I32=1.059us (6.70x vs V8 7.091us, 15.5 GB/s), copyF64=1.478us (5.74x vs V8 8.479us, 22.2 GB/s), add3F64=2.459us (3.65x vs V8 8.980us, 13.3 GB/s), mul3F64=2.182us (3.35x vs V8 7.315us, 15.0 GB/s); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 3-array out-of-place & 32B/iter copy SIMD kernels (copyF32 12.30x, sub3F32 7.21x, add3I32 6.97x, copyF64 5.74x vs V8 JIT).",
   },
   exocompExplainCliAndServerMetrics: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `exocomp explain <file.ts> [--json]` (showing security/tool manifest, per-function Tier 1 WASM AOT + 128-bit SIMD vs Tier 0 VM fallback reasons with actionable optimization hints) and `GET /metrics` (Prometheus text & `?format=json` telemetry) on `exocomp serve` improves developer/agent DX and production observability with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp explain` reporting Tier 1 SIMD vs Tier 0 fallback with actionable hints and `exocomp serve` `GET /metrics` in both Prometheus text and `?format=json` formats.",
+      "BANKED (proven across 7 cycles): `exocomp explain` & `GET /metrics` verified in CI.",
   },
   phase5AotModuleNumericConstsAndMathConstants: {
     status: "accretive",
@@ -824,6 +824,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp init` creating 4 working starter files (safe non-overwrite on repeat, `run` & `explain` confirming all 3 starter kernels compile to Tier 1 SIMD) and `exocomp bench --compare-v8 --json` reporting Tier 0, Tier 1 AOT (>10x speedup), and Node.js V8 with 100% parity.",
+  },
+  phase5AotSwitchStatementAndSmallIntPow: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Supporting TypeScript `switch (expr) { case ...: ... default: ... }` (including fall-through, `default`-first, loop-nested `break`/`continue`, and adaptive O(1) WASM `br_table` for >=8 dense integer cases) plus 0-ULP-exact small-integer exponentiation (`x ** 0|1|2|-1`, `Math.pow(x, 0|1|2|-1)`) across src/aot/guard.verin, src/aot/wasm_aot.verin, and src/aot/llvm_aot.verin eliminates Tier 0 VM fallbacks on state machines, parsers, and polynomial math, delivering >500x speedups over Tier 0 VM with 0-ULP parity.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5X, 24/24 PASS): verified switch fall-through, default-first fall-through, loop break/continue, NaN/-0/fractional/OOB guards, O(1) WASM `br_table` (0x0e 0x08 for >=8 dense int cases), 0-ULP-exact pow(0/1/2/-1) with sound Tier 0 fallback for x**3, Safe==Fast byte-identical `.wasm`, and LLVM `opt -passes=verify` + `clang -O3` native execution parity. Benchmark (n=15) on `fsmDispatch(4000)`: Tier 0 VM 18.058ms -> Tier 1 WASM AOT 19.764us (**913.7x** speedup over Tier 0 VM, 447B .wasm); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompSdkRunAgentHooksAndAbortSignal: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding structured lifecycle hooks (`onToolCall`, `onTurn`) and cooperative cancellation (`signal?: AbortSignal`, `timeoutMs?: number` returning `status: 'aborted'`) to `sandbox.runAgent()` in src/sdk.ts makes Exocomp directly production-ready for streaming AI agent observability and timeout enforcement with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts PASS: verified `onToolCall` & `onTurn` firing accurately across multi-turn parallel tool batches, pre-aborted `AbortSignal` returning `status: 'aborted'` (0 turns), and `timeoutMs: 40` promptly aborting a 2s stalled tool handler cleanly.",
   },
 });
 

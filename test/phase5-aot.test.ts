@@ -2202,3 +2202,164 @@ function negOutF32(out: Float32Array, a: Float32Array, n: number): number {
   const v8Us = ((performance.now() - tV0) / 500) * 1000;
   assert.ok(wasmUs < v8Us, `Expected WASM SIMD sqrtOutF32 (${wasmUs.toFixed(2)}us) < V8 (${v8Us.toFixed(2)}us)`);
 });
+
+test("Phase 5X: TypeScript switch (fall-through, default-first, loop break/continue) & Exact Small-Int Pow (0/1/2/-1) across WASM + LLVM -O3", async () => {
+  const SWITCH_POW_TS = `
+function fsmDispatch(steps: number): number {
+  let state: number = 0;
+  let acc: number = 0;
+  for (let i: number = 0; i < steps; i++) {
+    switch (state) {
+      case 0:
+        acc += (i + 1) ** 2;
+        state = 1;
+        break;
+      case 1:
+      case 2:
+        // Fall-through case 1 -> case 2
+        acc += state === 1 ? 3 : 7;
+        state = state + 1;
+        break;
+      case 3:
+        state = 4;
+        continue; // skips acc += 1 below!
+      default:
+        acc += Math.pow(2, 0) + Math.pow(4, -1);
+        state = 0;
+        break;
+    }
+    acc += 1;
+  }
+  return acc;
+}
+function defaultFirstFallthrough(x: number): number {
+  let out: number = 0;
+  switch (x) {
+    default:
+      out += 100;
+    case 2:
+      out += 20;
+      break;
+    case 0:
+      out += 5;
+      break;
+  }
+  return out;
+}
+function powExact(x: number): number {
+  return (x ** 0) + (x ** 1) + (x ** 2) + Math.pow(x, -1);
+}
+function denseTable8(k: number): number {
+  switch (k) {
+    case 0: return 10;
+    case 1: return 20;
+    case 2: return 30;
+    case 3: return 40;
+    case 4: return 50;
+    case 5: return 60;
+    case 6: return 70;
+    case 7: return 80;
+    default: return -1;
+  }
+}
+function powUnsupportedFallback(x: number): number {
+  return x ** 3;
+}
+return fsmDispatch(200);
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", SWITCH_POW_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", SWITCH_POW_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.equal(safeOut.exported.length, 4); // fsmDispatch, defaultFirstFallthrough, powExact, denseTable8
+  assert.ok(safeOut.wasmHex.includes("0e08"), "denseTable8 should emit O(1) WASM br_table (0x0e 0x08)");
+  assert.equal(safeOut.skipped.length, 1);  // powUnsupportedFallback (x ** 3 must NOT lose 1 ULP!)
+  assert.equal(safeOut.skipped[0].name, "powUnsupportedFallback");
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+
+  // 1. Compare against V8 oracle across all cases (including NaN, -0, fall-through, default-first, continue)
+  const v8Fsm = (steps: number) => {
+    let state = 0, acc = 0;
+    for (let i = 0; i < steps; i++) {
+      switch (state) {
+        case 0: acc += (i + 1) ** 2; state = 1; break;
+        case 1:
+        case 2: acc += state === 1 ? 3 : 7; state = state + 1; break;
+        case 3: state = 4; continue;
+        default: acc += Math.pow(2, 0) + Math.pow(4, -1); state = 0; break;
+      }
+      acc += 1;
+    }
+    return acc;
+  };
+  const v8DefFirst = (x: number) => {
+    let out = 0;
+    switch (x) {
+      default: out += 100;
+      case 2: out += 20; break;
+      case 0: out += 5; break;
+    }
+    return out;
+  };
+  const v8Pow = (x: number) => (x ** 0) + (x ** 1) + (x ** 2) + Math.pow(x, -1);
+
+  assert.equal(exp.__exo_main(), v8Fsm(200));
+  assert.equal(exp.fsmDispatch(4000), v8Fsm(4000));
+  for (const x of [0, -0, 2, 99, NaN]) {
+    assert.equal(exp.defaultFirstFallthrough(x), v8DefFirst(x), `defaultFirstFallthrough(${x}) mismatch`);
+  }
+  for (const x of [0.5, -2.25, 1.375, 10]) {
+    assert.equal(exp.powExact(x), v8Pow(x), `powExact(${x}) mismatch`);
+  }
+  assert.ok(Number.isNaN(exp.powExact(NaN)));
+  // Dense 8-case br_table jump-table guard edge cases (-0, 0..7, fractional 2.5, negative -1, NaN, OOB 99)
+  assert.equal(exp.denseTable8(-0), 10);
+  for (let k = 0; k < 8; k++) assert.equal(exp.denseTable8(k), (k + 1) * 10);
+  for (const bad of [-1, 2.5, 8, 99, Infinity, -Infinity, NaN]) {
+    assert.equal(exp.denseTable8(bad), -1, `denseTable8(${bad}) should hit default`);
+  }
+
+  // Compare Tier 0 VM parity on __exo_main()
+  const vmEnv = JSON.parse(String(fastM.view("evalJs", SWITCH_POW_TS, 500000, 4 * 1024 * 1024)));
+  assert.equal(vmEnv.status, "completed");
+  assert.equal(vmEnv.value, v8Fsm(200));
+
+  // 2. LLVM IR verification (opt -passes=verify) + clang -O3 native execution parity!
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", SWITCH_POW_TS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  assert.equal(llOut.exported.length, 4);
+  const llPath = join(tmpDir, "c31_switch.ll");
+  const drvPath = join(tmpDir, "c31_switch.c");
+  const binPath = join(tmpDir, "c31_switch.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(
+    drvPath,
+    `#include <stdio.h>
+#include <math.h>
+extern double exo_aot_fsmDispatch(double);
+extern double exo_aot_defaultFirstFallthrough(double);
+extern double exo_aot_powExact(double);
+int main(void) {
+  printf("%.17g %.0f %.0f %.0f %.17g\\n",
+    exo_aot_fsmDispatch(4000.0),
+    exo_aot_defaultFirstFallthrough(-0.0),
+    exo_aot_defaultFirstFallthrough(2.0),
+    exo_aot_defaultFirstFallthrough(NAN),
+    exo_aot_powExact(1.375));
+  return 0;
+}
+`,
+    "utf8",
+  );
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  const parts = execFileSync(binPath, { encoding: "utf8" }).trim().split(" ").map(Number);
+  assert.equal(parts[0], v8Fsm(4000));
+  assert.equal(parts[1], 5);
+  assert.equal(parts[2], 20);
+  assert.equal(parts[3], 120);
+  assert.equal(parts[4], v8Pow(1.375));
+});

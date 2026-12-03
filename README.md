@@ -129,7 +129,7 @@ sandbox.close();
 ## Testing & Distribution Packaging
 
 ```bash
-# Run all 41 test suites (4-way differential, 50-file TS corpus, 210-program fuzzer, ASAN/UBSAN, Phase 2/3/5, CLI, SDK, C11/TS examples, dist FFI)
+# Run all 42 test suites (4-way differential, 50-file TS corpus, 210-program fuzzer, ASAN/UBSAN, Phase 2/3/5, CLI, SDK, C11/TS examples, dist FFI)
 npm test
 
 # Build self-contained SPEC 13.1 artifacts (dist/exocomp.wasm, dist/libexocomp.a, dist/exocomp.h)

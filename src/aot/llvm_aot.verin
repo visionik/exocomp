@@ -271,6 +271,15 @@ impl {
           sf = reg(nextId(st))
           sb.push("  "); sb.push(sf); sb.push(" = fptrunc double "); sb.push(a0); sb.push(" to float\n")
           sb.push("  "); sb.push(res); sb.push(" = fpext float "); sb.push(sf); sb.push(" to double\n")
+        } else if (mathOp == guard.MATH_POW) {
+          pExp = guard.matchExactIntPowExp(ast, ast.children[b + 1])
+          if (pExp == 0) { return "1.000000e+00" }
+          if (pExp == 1) { return a0 }
+          if (pExp == 2) {
+            sb.push("  "); sb.push(res); sb.push(" = fmul double "); sb.push(a0); sb.push(", "); sb.push(a0); sb.push("\n")
+          } else {
+            sb.push("  "); sb.push(res); sb.push(" = fdiv double 1.000000e+00, "); sb.push(a0); sb.push("\n")
+          }
         } else {
           // MATH_SIGN: >0 -> 1, <0 -> -1, else x (+0/-0/NaN)
           gt = reg(nextId(st)); lt = reg(nextId(st)); s1 = reg(nextId(st))
@@ -304,6 +313,19 @@ impl {
       return res
     }
     if k == parser.NK_BINARY {
+      if (a == lexer.TK_STARSTAR) {
+        lvP = emitExpr(ast, tbl, plan, b, sb, st, usedMath)
+        pExp = guard.matchExactIntPowExp(ast, c)
+        if (pExp == 0) { return "1.000000e+00" }
+        if (pExp == 1) { return lvP }
+        resP = reg(nextId(st))
+        if (pExp == 2) {
+          sb.push("  "); sb.push(resP); sb.push(" = fmul double "); sb.push(lvP); sb.push(", "); sb.push(lvP); sb.push("\n")
+        } else {
+          sb.push("  "); sb.push(resP); sb.push(" = fdiv double 1.000000e+00, "); sb.push(lvP); sb.push("\n")
+        }
+        return resP
+      }
       lv = emitExpr(ast, tbl, plan, b, sb, st, usedMath)
       rv = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
       if a == lexer.TK_PLUS || a == lexer.TK_MINUS || a == lexer.TK_STAR || a == lexer.TK_SLASH || a == lexer.TK_PERCENT {
@@ -407,6 +429,54 @@ impl {
         return false
       }
       return true
+    }
+    if (k == parser.NK_SWITCH) {
+      disc = emitExpr(ast, tbl, plan, a, sb, st, usedMath)
+      if (c == 0) { return false }
+      lblEnd = "L" + builtins.formatNum(nextId(st) + 0.0)
+      caseIds = i32[](cap: c)
+      for i in 0..c { caseIds.push(nextId(st)) }
+      defIdx = -1
+      for i in 0..c {
+        cs = ast.children[b + i]
+        if (ast.a[cs] == parser.NO_NODE) {
+          defIdx = i
+        } else {
+          tv = emitExpr(ast, tbl, plan, ast.a[cs], sb, st, usedMath)
+          cmp = reg(nextId(st))
+          lblNext = "L" + builtins.formatNum(nextId(st) + 0.0)
+          sb.push("  "); sb.push(cmp); sb.push(" = fcmp oeq double "); sb.push(disc); sb.push(", "); sb.push(tv); sb.push("\n")
+          sb.push("  br i1 "); sb.push(cmp); sb.push(", label %L"); sb.push(builtins.formatNum(caseIds[i] + 0.0)); sb.push(", label %"); sb.push(lblNext); sb.push("\n")
+          sb.push(lblNext); sb.push(":\n")
+        }
+      }
+      if defIdx >= 0 {
+        sb.push("  br label %L"); sb.push(builtins.formatNum(caseIds[defIdx] + 0.0)); sb.push("\n")
+      } else {
+        sb.push("  br label %"); sb.push(lblEnd); sb.push("\n")
+      }
+      for i in 0..c {
+        sb.push("L"); sb.push(builtins.formatNum(caseIds[i] + 0.0)); sb.push(":\n")
+        cs = ast.children[b + i]
+        sOff = ast.b[cs]
+        sLen = ast.c[cs]
+        termC = false
+        for j in 0..sLen {
+          if emitStmt(ast, tbl, plan, ast.children[sOff + j], sb, st, usedMath, lblEnd, cntLbl) {
+            termC = true
+            break
+          }
+        }
+        if !termC {
+          if i + 1 < c {
+            sb.push("  br label %L"); sb.push(builtins.formatNum(caseIds[i + 1] + 0.0)); sb.push("\n")
+          } else {
+            sb.push("  br label %"); sb.push(lblEnd); sb.push("\n")
+          }
+        }
+      }
+      sb.push(lblEnd); sb.push(":\n")
+      return false
     }
     if k == parser.NK_WHILE {
       lblH = "L" + builtins.formatNum(nextId(st) + 0.0)
