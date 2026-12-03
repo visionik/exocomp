@@ -2053,3 +2053,152 @@ function negF64(y: Float64Array, n: number): number {
   execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
   assert.equal(Number(execFileSync(binPath, { encoding: "utf8" }).trim()), Math.fround(0.1) + Math.fround(0.2));
 });
+
+test("Phase 5W: Hardware 128-bit WASM SIMD Math.sqrt/floor/ceil/trunc (f32x4 + f64x2, in-place & out-of-place) + Native 8-Wide f32x4 Clamp", async () => {
+  const MATH_SIMD_TS = `
+function sqrtF32(y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.sqrt(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function sqrtOutF32(out: Float32Array, a: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.sqrt(a[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+function floorF32(y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.floor(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function ceilF32(y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.ceil(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function truncF32(y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.trunc(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function clampF32(y: Float32Array, lo: number, hi: number, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.min(hi, Math.max(lo, y[i]));
+  return n > 0 ? y[n - 1] : 0;
+}
+function sqrtF64(y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.sqrt(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function floorF64(y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.floor(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function ceilF64(y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.ceil(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function truncF64(y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.trunc(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function absOutF64(out: Float64Array, a: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.abs(a[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+function negOutF32(out: Float32Array, a: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = -a[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", MATH_SIMD_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", MATH_SIMD_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 12);
+  for (const fn of safeOut.exported) {
+    assert.equal(fn.simd, true, `${fn.name} should emit WASM 128-bit SIMD`);
+  }
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  mem.grow(3);
+
+  const edgeVals = [-0.0, 0.0, -1.5, 1.5, -2.1, 2.9, NaN, Infinity, -Infinity, -4.0, 9.0, 16777216.0, -0.25, 0.25, 6.5, -7.75, 100.125];
+  const offA32 = 0, offB32 = 32768, offA64 = 65536, offB64 = 131072;
+  const f32A = new Float32Array(mem.buffer, offA32, 4096);
+  const f32B = new Float32Array(mem.buffer, offB32, 4096);
+  const f64A = new Float64Array(mem.buffer, offA64, 4096);
+  const f64B = new Float64Array(mem.buffer, offB64, 4096);
+
+  const assertFloatExact = (got: number, want: number, msg: string) => {
+    if (Number.isNaN(want)) assert.ok(Number.isNaN(got), `${msg}: expected NaN, got ${got}`);
+    else assert.ok(Object.is(got, want), `${msg}: expected ${want}, got ${got}`);
+  };
+
+  for (const len of [0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 65]) {
+    for (let i = 0; i < len; i++) {
+      const v = edgeVals[i % edgeVals.length];
+      f32A[i] = v;
+      f64A[i] = v;
+    }
+    const orig32 = new Float32Array(f32A.subarray(0, len));
+    const orig64 = new Float64Array(f64A.subarray(0, len));
+
+    // f32 sqrt (in-place & out-of-place), floor, ceil, trunc, negOut
+    exp.sqrtOutF32(offB32, offA32, len);
+    for (let i = 0; i < len; i++) assertFloatExact(f32B[i], Math.fround(Math.sqrt(orig32[i])), `sqrtOutF32[${len}][${i}]`);
+    exp.sqrtF32(offA32, len);
+    for (let i = 0; i < len; i++) assertFloatExact(f32A[i], Math.fround(Math.sqrt(orig32[i])), `sqrtF32[${len}][${i}]`);
+
+    for (const [name, fn] of [["floorF32", Math.floor], ["ceilF32", Math.ceil], ["truncF32", Math.trunc]] as const) {
+      f32A.set(orig32, 0);
+      exp[name](offA32, len);
+      for (let i = 0; i < len; i++) assertFloatExact(f32A[i], Math.fround(fn(orig32[i])), `${name}[${len}][${i}]`);
+    }
+
+    f32A.set(orig32, 0);
+    exp.negOutF32(offB32, offA32, len);
+    for (let i = 0; i < len; i++) assertFloatExact(f32B[i], Math.fround(-orig32[i]), `negOutF32[${len}][${i}]`);
+
+    // clampF32: both f32-exact [-1.5, 6.0] (hits 8-wide f32x4!) AND non-f32-exact [0.1, 0.9] (scalar fallback!)
+    for (const [lo, hi] of [[-1.5, 6.0], [0.1, 0.9]] as const) {
+      f32A.set(orig32, 0);
+      exp.clampF32(offA32, lo, hi, len);
+      for (let i = 0; i < len; i++) {
+        assertFloatExact(f32A[i], Math.fround(Math.min(hi, Math.max(lo, orig32[i]))), `clampF32(${lo},${hi})[${len}][${i}]`);
+      }
+    }
+
+    // f64 sqrt, floor, ceil, trunc, absOut
+    for (const [name, fn] of [["sqrtF64", Math.sqrt], ["floorF64", Math.floor], ["ceilF64", Math.ceil], ["truncF64", Math.trunc]] as const) {
+      f64A.set(orig64, 0);
+      exp[name](offA64, len);
+      for (let i = 0; i < len; i++) assertFloatExact(f64A[i], fn(orig64[i]), `${name}[${len}][${i}]`);
+    }
+    f64A.set(orig64, 0);
+    exp.absOutF64(offB64, offA64, len);
+    for (let i = 0; i < len; i++) assertFloatExact(f64B[i], Math.abs(orig64[i]), `absOutF64[${len}][${i}]`);
+  }
+
+  // Partial-overlap aliasing test (out = a shifted by +1 element -> must match sequential JS!)
+  const aliasLen = 20;
+  const seq32 = new Float32Array(aliasLen + 1);
+  for (let i = 0; i <= aliasLen; i++) seq32[i] = i + 1;
+  f32A.set(seq32, 0);
+  exp.negOutF32(offA32 + 4, offA32, aliasLen);
+  for (let i = 0; i < aliasLen; i++) seq32[i + 1] = -seq32[i];
+  for (let i = 0; i <= aliasLen; i++) assertFloatExact(f32A[i], seq32[i], `negOutF32 partial-alias[${i}]`);
+
+  // Verify speed vs V8 JIT on n=4096
+  const N = 4096;
+  const v8F32 = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    f32A[i] = (i % 64) + 1.25;
+    v8F32[i] = f32A[i];
+  }
+  const v8Sqrt = (y: Float32Array, n: number) => { for (let i = 0; i < n; i++) y[i] = Math.sqrt(y[i]); return y[n - 1]; };
+  for (let w = 0; w < 5; w++) { exp.sqrtOutF32(offB32, offA32, N); v8Sqrt(v8F32, N); }
+  const tW0 = performance.now();
+  for (let r = 0; r < 500; r++) exp.sqrtOutF32(offB32, offA32, N);
+  const wasmUs = ((performance.now() - tW0) / 500) * 1000;
+  const tV0 = performance.now();
+  for (let r = 0; r < 500; r++) v8Sqrt(v8F32, N);
+  const v8Us = ((performance.now() - tV0) / 500) * 1000;
+  assert.ok(wasmUs < v8Us, `Expected WASM SIMD sqrtOutF32 (${wasmUs.toFixed(2)}us) < V8 (${v8Us.toFixed(2)}us)`);
+});

@@ -194,7 +194,7 @@ Usage:
   exocomp run <file.ts> [options]          Execute a .ts or .js file directly
   exocomp check <file.ts> [--json]         Static syntax, security, verifier & tool manifest check
   exocomp inspect <file.ts|-e 'code'>      Inspect verified bytecode, Type Sidecar & tool manifest
-  exocomp bench <file.ts|-e 'code'>        Run warmup + N-iter microbenchmark (min/p50/p95/mean)
+  exocomp bench <file.ts|-e 'code'>        Run warmup + N-iter microbenchmark (--compare-v8 for V8/AOT)
   exocomp aot <file.ts|-e 'code'>          Phase 5 TS-guided AOT compile to .wasm/.ll (--bench for speedup)
   exocomp diff <file.ts|-e 'code'>         Differential parity check: Exocomp vs Node.js V8 oracle
   exocomp repl [options]                   Interactive strict-TS/JS REPL (:inspect, :check, :aot, :fuel)
@@ -205,6 +205,7 @@ Usage:
   exocomp snapshot <file.ts|-e 'code'>     Run to tool suspension & write SPEC 12 EXOC .exoc snapshot
   exocomp resume <snap.exoc> [options]     Verify SHA-256 & resume a suspended .exoc snapshot
   exocomp dts <file.ts|-e 'code'>          Generate TypeScript ambient tools .d.ts from SPEC 5.2 manifest
+  exocomp init [dir] [--force] [--json]    Scaffold a zero-dep TypeScript Code Mode + SIMD starter project
   exocomp serve [--port 8787] [options]    Local HTTP JSON Code Mode sandbox server (caps: none)
   exocomp doctor [--json]                  Verify runtime, toolchain, security gate, NFA & WASM AOT
   exocomp --stdio [options]                Persistent CORE-style NDJSON Code Mode protocol
@@ -214,6 +215,8 @@ Options:
   --fuel <n>          Deterministic fuel budget (default: 100000)
   --max-mem <bytes>   Hard isolate memory cap in bytes (default: 4194304)
   --iters <n>         Benchmark iterations for 'bench' / 'aot --bench' (default: 20)
+  --compare-v8        Compare Exocomp Tier 0 & Tier 1 WASM AOT against Node.js V8 on 'bench'
+  --force             Overwrite existing starter files on 'init'
   --target wasm|llvm  AOT output target for 'aot' command (default: wasm)
   --bench             Run Tier 0 VM vs Tier 1 WASM AOT vs V8 speedup benchmark on 'aot'
   --results <json>    JSON array of host tool results for 'snapshot' / 'resume'
@@ -984,6 +987,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       process.exit(2);
     }
     const iters = parseFlagNum(args, "--iters", 20);
+    const compareV8 = args.includes("--compare-v8");
     const eng = await loadExocompEngine(mode);
     const warm = eng.evalJs(code, fuel, maxMem);
     if (warm.status !== "completed") {
@@ -997,6 +1001,67 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       eng.evalJs(code, fuel, maxMem);
       samples.push(performance.now() - t0);
     }
+
+    let v8Report: { minMs: number; p50Ms: number; meanMs: number; parity: boolean } | undefined;
+    let tier1Report:
+      | { minMs: number; p50Ms: number; meanMs: number; wasmBytes: number; speedupVsTier0: number; speedupVsV8?: number }
+      | undefined;
+
+    if (compareV8) {
+      try {
+        const bodyOnly = stripTypeScriptTypes(`function __exo_v8() {\n${code}\n}`, { mode: "transform" });
+        const v8Fn = new Function(`"use strict";\n${bodyOnly}\nreturn __exo_v8;`)() as () => unknown;
+        let v8Val: unknown;
+        for (let w = 0; w < 3; w++) v8Val = v8Fn();
+        const v8Norm = v8Val === undefined ? { __exo: "undefined" } : JSON.parse(JSON.stringify(v8Val));
+        const v8Samples: number[] = [];
+        const v8Reps = Math.max(iters * 20, 100);
+        for (let i = 0; i < iters; i++) {
+          const t0 = performance.now();
+          for (let r = 0; r < v8Reps; r++) v8Fn();
+          v8Samples.push((performance.now() - t0) / v8Reps);
+        }
+        v8Samples.sort((a, b) => a - b);
+        const v8Mean = v8Samples.reduce((s, x) => s + x, 0) / v8Samples.length;
+        v8Report = {
+          minMs: Number(v8Samples[0].toFixed(6)),
+          p50Ms: Number(v8Samples[Math.floor(v8Samples.length * 0.5)].toFixed(6)),
+          meanMs: Number(v8Mean.toFixed(6)),
+          parity: JSON.stringify(v8Norm) === JSON.stringify(warm.value),
+        };
+      } catch {
+        v8Report = undefined;
+      }
+
+      const aotRes = eng.aotCompileJs(code, "wasm");
+      if (aotRes.status === "completed" && aotRes.hasMain && typeof aotRes.wasmHex === "string") {
+        const wasmBuf = Buffer.from(aotRes.wasmHex, "hex");
+        const { instance } = await WebAssembly.instantiate(wasmBuf);
+        const mainFn = (instance.exports as Record<string, () => number>).__exo_main;
+        for (let w = 0; w < 5; w++) mainFn();
+        const t1Samples: number[] = [];
+        const t1Reps = Math.max(iters * 20, 100);
+        for (let i = 0; i < iters; i++) {
+          const t0 = performance.now();
+          for (let r = 0; r < t1Reps; r++) mainFn();
+          t1Samples.push((performance.now() - t0) / t1Reps);
+        }
+        t1Samples.sort((a, b) => a - b);
+        const t1Mean = t1Samples.reduce((s, x) => s + x, 0) / t1Samples.length;
+        const t1P50 = t1Samples[Math.floor(t1Samples.length * 0.5)];
+        const sortedT0 = [...samples].sort((a, b) => a - b);
+        const t0P50 = sortedT0[Math.floor(sortedT0.length * 0.5)];
+        tier1Report = {
+          minMs: Number(t1Samples[0].toFixed(6)),
+          p50Ms: Number(t1P50.toFixed(6)),
+          meanMs: Number(t1Mean.toFixed(6)),
+          wasmBytes: Number(aotRes.wasmBytes ?? wasmBuf.length),
+          speedupVsTier0: Number((t0P50 / Math.max(t1P50, 0.000001)).toFixed(1)),
+          ...(v8Report ? { speedupVsV8: Number((v8Report.p50Ms / Math.max(t1P50, 0.000001)).toFixed(2)) } : {}),
+        };
+      }
+    }
+
     eng.close();
     const sorted = [...samples].sort((a, b) => a - b);
     const meanMs = samples.reduce((s, x) => s + x, 0) / samples.length;
@@ -1015,6 +1080,8 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       fuelUsed: warm.fuelUsed ?? 0,
       memBytes: warm.memBytes ?? 0,
       value: warm.value,
+      ...(v8Report ? { v8: v8Report } : {}),
+      ...(tier1Report ? { tier1: tier1Report } : {}),
     };
     if (jsonOut) {
       console.log(JSON.stringify(report));
@@ -1022,6 +1089,17 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       console.log(
         `BENCH (${mode}, n=${iters}) · min=${report.minMs}ms · p50=${report.p50Ms}ms · p95=${report.p95Ms}ms · mean=${report.meanMs}ms · ${report.opsPerSec} ops/s · ${report.fuelUsed} fuel · ${report.memBytes}B`,
       );
+      if (v8Report) {
+        console.log(
+          `  V8 JIT   · min=${v8Report.minMs}ms · p50=${v8Report.p50Ms}ms · mean=${v8Report.meanMs}ms · parity=${v8Report.parity ? "OK" : "DIFF"}`,
+        );
+      }
+      if (tier1Report) {
+        const vsV8 = tier1Report.speedupVsV8 != null ? ` · ${tier1Report.speedupVsV8}x vs V8` : "";
+        console.log(
+          `  Tier1 AOT · min=${tier1Report.minMs}ms · p50=${tier1Report.p50Ms}ms · ${tier1Report.wasmBytes}B .wasm · ${tier1Report.speedupVsTier0}x vs Tier0${vsV8}`,
+        );
+      }
     }
     process.exit(0);
   } else if (cmd === "aot") {
@@ -1931,6 +2009,98 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
     await new Promise(() => {});
+  } else if (cmd === "init") {
+    const dirArg = args[1] && !args[1].startsWith("-") ? args[1] : "exocomp-starter";
+    const targetDir = resolve(dirArg);
+    const force = args.includes("--force");
+    mkdirSync(targetDir, { recursive: true });
+    const files: Record<string, string> = {
+      "agent.ts": `// Strict TypeScript AI Agent Code Mode script (zero ambient capabilities)
+interface MetricRow {
+  service: string;
+  latencyMs: number;
+}
+
+const rows: MetricRow[] = [
+  { service: "search", latencyMs: 12 },
+  { service: "embed", latencyMs: 8 },
+  { service: "rank", latencyMs: 15 },
+];
+
+const totalMs = rows.reduce((acc: number, r: MetricRow): number => acc + r.latencyMs, 0);
+const avgMs = Math.round((totalMs / rows.length) * 100) / 100;
+return { services: rows.length, totalMs, avgMs };
+`,
+      "kernel.ts": `// Native TypeScript SIMD kernels (compiled to 128-bit WASM SIMD by Exocomp Tier 1 AOT)
+function dotF32(a: Float32Array, b: Float32Array, n: number): number {
+  let acc: number = 0.0;
+  for (let i: number = 0; i < n; i++) {
+    acc += a[i] * b[i];
+  }
+  return acc;
+}
+
+function reluF32(y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (y[i] < 0) y[i] = 0;
+  }
+  return n;
+}
+
+function isAscii(buf: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (buf[i] > 127) return 0;
+  }
+  return 1;
+}
+`,
+      "tools.d.ts": `// Ambient host tool declarations for Exocomp Code Mode (SPEC Section 5.2)
+declare function fetchMetrics(service: string): Promise<{ latencyMs: number; ok: boolean }>;
+declare function logSummary(message: string): Promise<boolean>;
+`,
+      "README.md": `# Exocomp Starter Project
+
+Zero-capability native TypeScript sandbox & 128-bit WASM SIMD kernel starter.
+
+## Quick Commands
+
+\`\`\`bash
+# 1. Static syntax, security & SPEC 5.2 tool manifest check
+exocomp check agent.ts
+
+# 2. Run in a zero-capability isolate (caps: none)
+exocomp run agent.ts
+
+# 3. Inspect Tier 1 WASM SIMD eligibility for vector kernels
+exocomp explain kernel.ts
+
+# 4. Compile TypeScript kernels directly to standalone 128-bit WASM SIMD
+exocomp aot kernel.ts --out kernel.wasm
+
+# 5. Benchmark Exocomp vs Node.js V8
+exocomp bench agent.ts --compare-v8
+\`\`\`
+`,
+    };
+    const created: string[] = [];
+    const skipped: string[] = [];
+    for (const [name, content] of Object.entries(files)) {
+      const outPath = join(targetDir, name);
+      if (existsSync(outPath) && !force) {
+        skipped.push(name);
+      } else {
+        writeFileSync(outPath, content, "utf8");
+        created.push(name);
+      }
+    }
+    const payload = { status: "completed", dir: targetDir, created, skipped };
+    if (jsonOut) {
+      console.log(JSON.stringify(payload));
+    } else {
+      console.log(`INIT ${targetDir} · created=[${created.join(", ")}]${skipped.length ? ` · skipped=[${skipped.join(", ")}]` : ""}`);
+      console.log(`  next: exocomp run ${join(dirArg, "agent.ts")}  &&  exocomp explain ${join(dirArg, "kernel.ts")}`);
+    }
+    process.exit(0);
   } else {
     console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);
     process.exit(2);

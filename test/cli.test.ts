@@ -713,6 +713,57 @@ return u.name.toUpperCase() + ":" + u.score;`,
       authSrv.kill("SIGTERM");
     }
 
+    // 23. `exocomp init <dir>` starter scaffold + `exocomp bench --compare-v8`
+    const initDir = join(dir, "starter-app");
+    const initRes1 = JSON.parse(
+      execFileSync(process.execPath, [CLI, "init", initDir, "--json"], { encoding: "utf8" }),
+    );
+    assert.equal(initRes1.status, "completed");
+    assert.deepEqual(initRes1.created.sort(), ["README.md", "agent.ts", "kernel.ts", "tools.d.ts"]);
+    assert.equal(initRes1.skipped.length, 0);
+    // Second run without --force skips existing files
+    const initRes2 = JSON.parse(
+      execFileSync(process.execPath, [CLI, "init", initDir, "--json"], { encoding: "utf8" }),
+    );
+    assert.equal(initRes2.created.length, 0);
+    assert.equal(initRes2.skipped.length, 4);
+    // Generated starter files work cleanly with check, run, and explain!
+    const starterRun = JSON.parse(
+      execFileSync(process.execPath, [CLI, "run", join(initDir, "agent.ts"), "--json"], { encoding: "utf8" }),
+    );
+    assert.equal(starterRun.status, "completed");
+    assert.equal(starterRun.value.services, 3);
+    assert.equal(starterRun.value.totalMs, 35);
+    const starterExplain = JSON.parse(
+      execFileSync(process.execPath, [CLI, "explain", join(initDir, "kernel.ts"), "--json"], { encoding: "utf8" }),
+    );
+    assert.equal(starterExplain.status, "completed");
+    assert.equal(starterExplain.tier1Functions.length, 3);
+    assert.ok(starterExplain.tier1Functions.every((f: any) => f.simd === true));
+
+    // `exocomp bench --compare-v8 --json` reports Tier 0, Tier 1 AOT & Node.js V8 with parity
+    const benchV8 = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          CLI,
+          "bench",
+          "-e",
+          "let s: number = 0; for (let i: number = 0; i < 400; i++) s += i; return s;",
+          "--iters",
+          "5",
+          "--compare-v8",
+          "--json",
+        ],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(benchV8.status, "completed");
+    assert.equal(benchV8.value, 79800);
+    assert.equal(benchV8.v8.parity, true);
+    assert.ok(benchV8.v8.p50Ms >= 0);
+    assert.ok(benchV8.tier1 && benchV8.tier1.speedupVsTier0 > 10, `Expected Tier1 speedup >10x, got ${benchV8.tier1?.speedupVsTier0}`);
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {
