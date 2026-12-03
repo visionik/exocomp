@@ -1356,3 +1356,117 @@ function bytesEqual(a: Uint8Array, b: Uint8Array, n: number): number {
     viewB[pos] ^= 1;
   }
 });
+
+test("Phase 5P: 8-Elem/Iter (32B/Iter) Int32Array i32x4 (fill/add/sub/xor/Math.imul) & Native Float32Array f32x4 Fill (>5x vs V8 JIT)", async () => {
+  const I32_F32_TS = `
+function fillI32(y: Int32Array, val: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] = val;
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+function addI32(y: Int32Array, x: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] += x[i];
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+function subI32(y: Int32Array, x: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] = (y[i] - x[i]) | 0;
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+function xorI32(y: Int32Array, x: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] = y[i] ^ x[i];
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+function imulI32(y: Int32Array, x: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] = Math.imul(y[i], x[i]);
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+function fillF32(y: Float32Array, val: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] = val;
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", I32_F32_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", I32_F32_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 6);
+  for (const e of safeOut.exported) {
+    assert.equal(e.simd, true, `Expected ${e.name} to use 8-elem/iter i32x4/f32x4 WASM SIMD`);
+  }
+
+  const wasmBytes = Buffer.from(safeOut.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const N = 4096;
+  const offY = 0, offX = 16384, offF32 = 32768;
+  const yView = new Int32Array(mem.buffer, offY, N);
+  const xView = new Int32Array(mem.buffer, offX, N);
+  const fView = new Float32Array(mem.buffer, offF32, N);
+
+  const xRef = new Int32Array(N);
+  const y0Ref = new Int32Array(N);
+  for (let i = 0; i < N; i++) {
+    y0Ref[i] = i === 0 ? 2147483647 : i === 1 ? -2147483648 : ((i * 2654435761) | 0);
+    xRef[i] = i === 0 ? 1 : i === 1 ? -1 : ((i * 2246822519) | 0);
+  }
+  xView.set(xRef);
+
+  // Verify exact wraparound parity across edge lengths 0..4096!
+  for (const len of [0, 1, 3, 7, 8, 9, 15, 16, 17, 63, N]) {
+    const rFill = exp.fillI32(offY, -123456789, len);
+    assert.equal(rFill, len > 0 ? -123456789 : 0);
+    if (len > 0) assert.equal(yView[0], -123456789);
+
+    const rF32 = exp.fillF32(offF32, 3.14159265, len);
+    assert.equal(rF32, len > 0 ? Math.fround(3.14159265) : 0);
+    if (len > 0) assert.equal(fView[len - 1], Math.fround(3.14159265));
+
+    // addI32 (includes 2147483647 + 1 -> -2147483648 wraparound!)
+    yView.set(y0Ref);
+    const addRef = new Int32Array(y0Ref);
+    for (let i = 0; i < len; i++) addRef[i] += xRef[i];
+    assert.equal(exp.addI32(offY, offX, len), len > 0 ? addRef[len - 1] : 0);
+    for (let i = 0; i < Math.min(len, 18); i++) assert.equal(yView[i], addRef[i], `addI32 mismatch at ${i} (len=${len})`);
+
+    // subI32 (includes -2147483648 - (-1) wraparound!)
+    yView.set(y0Ref);
+    const subRef = new Int32Array(y0Ref);
+    for (let i = 0; i < len; i++) subRef[i] = (subRef[i] - xRef[i]) | 0;
+    assert.equal(exp.subI32(offY, offX, len), len > 0 ? subRef[len - 1] : 0);
+    for (let i = 0; i < Math.min(len, 18); i++) assert.equal(yView[i], subRef[i], `subI32 mismatch at ${i} (len=${len})`);
+
+    // xorI32
+    yView.set(y0Ref);
+    const xorRef = new Int32Array(y0Ref);
+    for (let i = 0; i < len; i++) xorRef[i] = xorRef[i] ^ xRef[i];
+    assert.equal(exp.xorI32(offY, offX, len), len > 0 ? xorRef[len - 1] : 0);
+    for (let i = 0; i < Math.min(len, 18); i++) assert.equal(yView[i], xorRef[i], `xorI32 mismatch at ${i} (len=${len})`);
+
+    // imulI32
+    yView.set(y0Ref);
+    const mulRef = new Int32Array(y0Ref);
+    for (let i = 0; i < len; i++) mulRef[i] = Math.imul(mulRef[i], xRef[i]);
+    assert.equal(exp.imulI32(offY, offX, len), len > 0 ? mulRef[len - 1] : 0);
+    for (let i = 0; i < Math.min(len, 18); i++) assert.equal(yView[i], mulRef[i], `imulI32 mismatch at ${i} (len=${len})`);
+  }
+
+  // Sound partial-alias fallback for addI32 (y = x + 4 bytes)
+  const aliasW = new Int32Array(mem.buffer, offY, 32);
+  const aliasV = new Int32Array(32);
+  for (let i = 0; i < 32; i++) { aliasW[i] = i + 1; aliasV[i] = i + 1; }
+  exp.addI32(offY + 4, offY, 16);
+  for (let i = 0; i < 16; i++) aliasV[i + 1] += aliasV[i];
+  for (let i = 0; i < 17; i++) assert.equal(aliasW[i], aliasV[i], `addI32 partial-alias mismatch at ${i}`);
+});

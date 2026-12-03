@@ -43,6 +43,12 @@ impl {
   const SIMD_U8_XOR_BUF: int = 20
   const SIMD_U8_MEMCHR: int = 21
   const SIMD_U8_MEMCMP_EQ: int = 22
+  const SIMD_I32_FILL: int = 23
+  const SIMD_I32_ADD: int = 24
+  const SIMD_I32_SUB: int = 25
+  const SIMD_I32_XOR: int = 26
+  const SIMD_I32_MUL: int = 27
+  const SIMD_F32_FILL: int = 28
 
   struct SimdLoopPlan {
     kind: int
@@ -647,8 +653,69 @@ impl {
       ySl = matchArrElem(ast, plan, accLhs, idxSlot)
       if (ySl < 0) { return none }
       yTy = plan.varTypes[ySl]
-      if (yTy != guard.VT_F64_ARR && yTy != guard.VT_F32_ARR) { return none }
       opA = ast.a[asgn]
+
+      // Patterns 23-27: 8-element/iter (32-byte) native i32x4 Int32Array transforms:
+      //   fill (y[i] = val), add (y[i] += x[i]), sub (y[i] -= x[i]), xor (y[i] = y[i] ^ x[i]), mul (y[i] = Math.imul(y[i], x[i]))
+      if yTy == guard.VT_I32_ARR {
+        if opA == lexer.TK_PLUSEQ {
+          xAdd = matchArrElem(ast, plan, ast.c[asgn], idxSlot)
+          if xAdd >= 0 && plan.varTypes[xAdd] == guard.VT_I32_ARR {
+            return SimdLoopPlan { kind: SIMD_I32_ADD, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: xAdd, boundNode: boundNode, valNode: parser.NO_NODE }
+          }
+          return none
+        }
+        if opA == lexer.TK_MINUSEQ {
+          xSub = matchArrElem(ast, plan, ast.c[asgn], idxSlot)
+          if xSub >= 0 && plan.varTypes[xSub] == guard.VT_I32_ARR {
+            return SimdLoopPlan { kind: SIMD_I32_SUB, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: xSub, boundNode: boundNode, valNode: parser.NO_NODE }
+          }
+          return none
+        }
+        if opA == lexer.TK_ASSIGN && ast.c[asgn] != parser.NO_NODE {
+          rhsI = ast.c[asgn]
+          // Unwrap idiomatic `(... | 0)` on Int32Array writes (store already applies exact JS ToInt32)
+          if ast.kind[rhsI] == parser.NK_BINARY && ast.a[rhsI] == lexer.TK_PIPE && isNumLitZero(ast, ast.c[rhsI]) {
+            rhsI = ast.b[rhsI]
+          }
+          if isInvariantScalar(ast, plan, rhsI, idxSlot) {
+            return SimdLoopPlan { kind: SIMD_I32_FILL, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: rhsI }
+          }
+          if ast.kind[rhsI] == parser.NK_CALL && ast.c[rhsI] == 2 && guard.matchMathIntrinsic(ast, ast.a[rhsI], 2, plan.varNameIds) == guard.MATH_IMUL {
+            mcOff = ast.b[rhsI]
+            ma0 = ast.children[mcOff]
+            ma1 = ast.children[mcOff + 1]
+            xMul = -1
+            if matchArrElem(ast, plan, ma0, idxSlot) == ySl { xMul = matchArrElem(ast, plan, ma1, idxSlot) }
+            else if matchArrElem(ast, plan, ma1, idxSlot) == ySl { xMul = matchArrElem(ast, plan, ma0, idxSlot) }
+            if xMul >= 0 && plan.varTypes[xMul] == guard.VT_I32_ARR {
+              return SimdLoopPlan { kind: SIMD_I32_MUL, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: xMul, boundNode: boundNode, valNode: parser.NO_NODE }
+            }
+          }
+          if ast.kind[rhsI] == parser.NK_BINARY {
+            bop = ast.a[rhsI]
+            bL = ast.b[rhsI]
+            bR = ast.c[rhsI]
+            if bop == lexer.TK_PLUS || bop == lexer.TK_CARET {
+              xOth = -1
+              if matchArrElem(ast, plan, bL, idxSlot) == ySl { xOth = matchArrElem(ast, plan, bR, idxSlot) }
+              else if matchArrElem(ast, plan, bR, idxSlot) == ySl { xOth = matchArrElem(ast, plan, bL, idxSlot) }
+              if xOth >= 0 && plan.varTypes[xOth] == guard.VT_I32_ARR {
+                return SimdLoopPlan { kind: bop == lexer.TK_PLUS ? SIMD_I32_ADD : SIMD_I32_XOR, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: xOth, boundNode: boundNode, valNode: parser.NO_NODE }
+              }
+            }
+            if bop == lexer.TK_MINUS && matchArrElem(ast, plan, bL, idxSlot) == ySl {
+              xSub2 = matchArrElem(ast, plan, bR, idxSlot)
+              if xSub2 >= 0 && plan.varTypes[xSub2] == guard.VT_I32_ARR {
+                return SimdLoopPlan { kind: SIMD_I32_SUB, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: xSub2, boundNode: boundNode, valNode: parser.NO_NODE }
+              }
+            }
+          }
+        }
+        return none
+      }
+
+      if (yTy != guard.VT_F64_ARR && yTy != guard.VT_F32_ARR) { return none }
 
       // Pattern 14: y[i] = Math.max(0, y[i]) / Math.max(y[i], 0)
       if opA == lexer.TK_ASSIGN && ast.c[asgn] != parser.NO_NODE && ast.kind[ast.c[asgn]] == parser.NK_CALL {
@@ -683,19 +750,12 @@ impl {
         return none
       }
 
-      // Pattern 8: y[i] = val (constant literal or loop-invariant scalar ident fill)
+      // Pattern 8/28: y[i] = val (constant literal or loop-invariant scalar ident fill; f32 uses 8-wide f32x4.splat!)
       if opA == lexer.TK_ASSIGN {
         rhsF = ast.c[asgn]
-        if rhsF != parser.NO_NODE {
-          if ast.kind[rhsF] == parser.NK_NUM_LIT {
-            return SimdLoopPlan { kind: SIMD_FILL, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: rhsF }
-          }
-          if ast.kind[rhsF] == parser.NK_IDENT {
-            fSl = guard.resolveVarSlot(ast, plan, ast.a[rhsF])
-            if fSl >= 0 && fSl != idxSlot && plan.varTypes[fSl] == guard.VT_F64 {
-              return SimdLoopPlan { kind: SIMD_FILL, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: rhsF }
-            }
-          }
+        if isInvariantScalar(ast, plan, rhsF, idxSlot) {
+          fillK = yTy == guard.VT_F32_ARR ? SIMD_F32_FILL : SIMD_FILL
+          return SimdLoopPlan { kind: fillK, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: rhsF }
         }
       }
 
@@ -1085,6 +1145,87 @@ impl {
         buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(13); buf.push(0)
         buf.push(11) // end loop
       }
+
+      buf.push(32); pushUleb(buf, kI32); emitBoolToF64(buf)
+      buf.push(33); pushUleb(buf, sp.idxSlot)
+      buf.push(11) // end if
+      return
+    }
+
+    // Dedicated 8-element/iteration (32-byte/iter) 4x-wide i32x4 / f32x4 SIMD path
+    // Covers Int32Array fill/add/sub/xor/Math.imul and native Float32Array fill (f32.demote_f64 + f32x4.splat).
+    if sp.kind >= SIMD_I32_FILL && sp.kind <= SIMD_F32_FILL {
+      isFill4 = sp.kind == SIMD_I32_FILL || sp.kind == SIMD_F32_FILL
+      buf.push(32); pushUleb(buf, sp.idxSlot); emitToI32(buf); buf.push(33); pushUleb(buf, kI32)
+      emitExpr(ast, tbl, plan, fnIdx, sp.boundNode, buf, tmpSlot, tmpAddrSlot)
+      buf.push(34); pushUleb(buf, tmpSlot); emitToI32(buf); buf.push(33); pushUleb(buf, nI32)
+
+      // Guard: f64(kI32) == idx && kI32 >= 0 && f64(nI32) == bound && nI32 >= 8 && kI32 <= (nEnd = nI32 - 8)
+      buf.push(32); pushUleb(buf, kI32); emitBoolToF64(buf)
+      buf.push(32); pushUleb(buf, sp.idxSlot); buf.push(97)
+      buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(0); buf.push(78); buf.push(113)
+      buf.push(32); pushUleb(buf, nI32); emitBoolToF64(buf)
+      buf.push(32); pushUleb(buf, tmpSlot); buf.push(97); buf.push(113)
+      buf.push(32); pushUleb(buf, nI32); buf.push(65); buf.push(8); buf.push(78); buf.push(113)
+      if !isFill4 {
+        // Non-aliasing guard: (y == x) || (y + 4*n <= x) || (x + 4*n <= y)
+        buf.push(32); pushUleb(buf, sp.arrASlot); buf.push(32); pushUleb(buf, sp.arrBSlot); buf.push(70)
+        buf.push(32); pushUleb(buf, sp.arrASlot)
+        buf.push(32); pushUleb(buf, nI32); buf.push(65); buf.push(2); buf.push(116); buf.push(106)
+        buf.push(32); pushUleb(buf, sp.arrBSlot); buf.push(77); buf.push(114)
+        buf.push(32); pushUleb(buf, sp.arrBSlot)
+        buf.push(32); pushUleb(buf, nI32); buf.push(65); buf.push(2); buf.push(116); buf.push(106)
+        buf.push(32); pushUleb(buf, sp.arrASlot); buf.push(77); buf.push(114)
+        buf.push(113)
+      }
+      buf.push(32); pushUleb(buf, kI32)
+      buf.push(32); pushUleb(buf, nI32); buf.push(65); buf.push(8); buf.push(107)
+      buf.push(34); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(113)
+
+      buf.push(4); buf.push(64) // if void
+      // pA = arrA + (kI32 << 2)
+      buf.push(32); pushUleb(buf, sp.arrASlot)
+      buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(2); buf.push(116); buf.push(106)
+      buf.push(33); pushUleb(buf, pA)
+      if !isFill4 {
+        buf.push(32); pushUleb(buf, sp.arrBSlot)
+        buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(2); buf.push(116); buf.push(106)
+        buf.push(33); pushUleb(buf, pB)
+      } else {
+        emitExpr(ast, tbl, plan, fnIdx, sp.valNode, buf, tmpSlot, tmpAddrSlot)
+        if sp.kind == SIMD_I32_FILL {
+          emitToI32(buf)
+          buf.push(253); buf.push(17) // 0x11 i32x4.splat
+        } else {
+          buf.push(182)               // 0xB6 f32.demote_f64
+          buf.push(253); buf.push(19) // 0x13 f32x4.splat
+        }
+        buf.push(33); pushUleb(buf, acc0)
+      }
+
+      buf.push(3); buf.push(64) // loop void (8 elements = 32 bytes/iter)
+      for u in 0..2 {
+        offB = u == 0 ? 0 : 16
+        buf.push(32); pushUleb(buf, pA)
+        if isFill4 {
+          buf.push(32); pushUleb(buf, acc0)
+        } else {
+          buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(2); pushUleb(buf, offB)
+          buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(0); buf.push(2); pushUleb(buf, offB)
+          if sp.kind == SIMD_I32_ADD { buf.push(253); buf.push(174); buf.push(1) }      // 0xAE i32x4.add
+          else if sp.kind == SIMD_I32_SUB { buf.push(253); buf.push(177); buf.push(1) } // 0xB1 i32x4.sub
+          else if sp.kind == SIMD_I32_MUL { buf.push(253); buf.push(181); buf.push(1) } // 0xB5 i32x4.mul
+          else { buf.push(253); buf.push(81) }                                          // 0x51 v128.xor
+        }
+        buf.push(253); buf.push(11); buf.push(2); pushUleb(buf, offB) // v128.store align=2
+      }
+      buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pA)
+      if !isFill4 {
+        buf.push(32); pushUleb(buf, pB); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pB)
+      }
+      buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(8); buf.push(106); buf.push(34); pushUleb(buf, kI32)
+      buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(13); buf.push(0)
+      buf.push(11) // end loop
 
       buf.push(32); pushUleb(buf, kI32); emitBoolToF64(buf)
       buf.push(33); pushUleb(buf, sp.idxSlot)

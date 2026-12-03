@@ -237,7 +237,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const listRes = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     assert.deepEqual(
       listRes.result.tools.map((t: any) => t.name),
-      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume"],
+      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume", "exocomp_batch"],
     );
     const evalCall = await mcpRpc({
       jsonrpc: "2.0",
@@ -303,6 +303,28 @@ return u.name.toUpperCase() + ":" + u.score;`,
     });
     assert.equal(resMcp.result.isError, false);
     assert.equal(JSON.parse(resMcp.result.content[0].text).value, 42);
+    const batchMcp = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: {
+        name: "exocomp_batch",
+        arguments: {
+          scripts: [
+            "let s: number = 0; for (let i: number = 1; i <= 10; i++) s += i; return s;",
+            "return 'mcp-' + (2 + 3);",
+          ],
+          hybrid: true,
+        },
+      },
+    });
+    const batchMcpP = JSON.parse(batchMcp.result.content[0].text);
+    assert.equal(batchMcp.result.isError, false);
+    assert.equal(batchMcpP.results.length, 2);
+    assert.equal(batchMcpP.results[0].value, 55);
+    assert.equal(batchMcpP.results[0].tier, 1);
+    assert.equal(batchMcpP.results[1].value, "mcp-5");
+    assert.equal(batchMcpP.results[1].tier, 0);
     mcpProc.stdin.end();
 
     // 14. `exocomp snapshot` + `exocomp resume` SPEC 12 EXOC binary checkpoint + tamper rejection
