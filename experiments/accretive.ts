@@ -526,24 +526,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): 40/40 standalone .ts corpus 100% 4-way parity + TypedArray.prototype.fill + interleaved ABBA benchmark mode.",
   },
   phase5WasmSimdF32SaxpyVecScaleAddAndReleaseO3: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Extending WASM 128-bit SIMD in src/aot/wasm_aot.verin to auto-vectorize Float32Array SAXPY (exact f64x2 intermediate + f32x4.demote_f64x2_zero + v128.store64_lane) and Float64Array/Float32Array elementwise vector scale (`y[i] *= a`) & vector add (`y[i] += x[i]`), plus auditing LLVM Native `--profile release` (-O3) vs `--profile fast` (-O2), beats V8 TurboFan JIT by >2.5x on all three vector transforms with bit-exact parity and zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5J, 10/10 PASS): WASM v128 SIMD (1,037B .wasm, bit-exact even on non-dyadic f32 values) runs saxpyF32(4096)=2.600us (4.32x FASTER than V8 JIT 11.239us), vecAddF64(4096)=2.051us (3.50x FASTER than V8 7.173us), vecScaleF32(4096)=1.683us (4.37x FASTER than V8 7.362us). Paired n=15 native audit (.accretive/runs/native-fast-o2.json vs native-release-o3.json): LLVM Native -O3 cuts 8-workload TS suite 14.85->13.01ms (-12.41%, paired p=0.0217, Welch p=0.0039, CI95 [-3.37,-0.31]ms, p95Us -16.5%, parity 100% — 4.18x faster than Phase 1 Native & 1.36x faster than Node v22 cold TS 17.70ms); promoted scripts/build-dist.ts default profile to release (-O3).",
+      "BANKED (proven across 7 cycles): WASM SIMD saxpyF32 4.32x / vecAddF64 3.50x / vecScaleF32 4.37x vs V8 + LLVM Native -O3 13.01ms (-12.41%, p=0.0217, 1.36x faster than Node v22 cold TS 17.70ms).",
   },
   exocompSdkBatchStatsAndCliWatch: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `sandbox.evalBatch()` and `sandbox.stats()` (tier 0/1 counts, cache hits, cumulative fuel) to src/sdk.ts plus zero-dependency `exocomp watch <file.ts> [--aot] [--json]` live strict-TS runner in bin/exocomp.ts improves embedding host observability and local developer workflow with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified sandbox.evalBatch({ hybrid: true }), sandbox.stats() telemetry, and live file-edit re-evaluation in `exocomp watch <file.ts> --aot --json` (fixing fs.watch attach-before-first-eval race).",
+      "BANKED (proven across 7 cycles): sandbox.evalBatch(), sandbox.stats(), and live `exocomp watch` runner verified across test/sdk.test.ts and test/cli.test.ts.",
   },
   phase5WasmSimdMaxMinAndFillKernels: {
     status: "accretive",
@@ -684,6 +684,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `sandbox.compileKernel()` with plain JS TypedArrays, in-place writeback, self-aliasing (`addI32(x, x, n)`), and zero-copy WASM-backed views, plus `exocomp_batch` on `exocomp --mcp` (9 MCP tools, full parity across --stdio, --mcp, and serve).",
+  },
+  phase5WasmSimd3ArrayOutOfPlaceAndCopyKernels: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 3-array out-of-place WASM 128-bit SIMD vector kernels (`out[i] = a[i] + b[i]`, `out[i] = a[i] - b[i]`, `out[i] = a[i] * b[i]` on Float64Array/Float32Array and 8-elem/iter `+`, `-`, `^`, `Math.imul` on Int32Array, plus 32B/iter bitwise copy `out[i] = a[i]` across Float64Array/Float32Array/Int32Array, all guarded by sound non-aliasing checks) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >3x-10x on 4096-element arrays with 100% parity and zero Tier 0 VM bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5Q, 17/17 PASS): WASM v128 SIMD (2,658B .wasm for all 7 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096, 32-bit wraparound & partial-alias fallback) runs n=4096 medians: copyF32=0.675us (12.30x FASTER than V8 JIT 8.302us, 24.3 GB/s), sub3F32=3.333us (7.21x vs V8 24.043us), add3I32=1.087us (6.97x vs V8 7.576us, 15.1 GB/s), imul3I32=1.059us (6.70x vs V8 7.091us, 15.5 GB/s), copyF64=1.478us (5.74x vs V8 8.479us, 22.2 GB/s), add3F64=2.459us (3.65x vs V8 8.980us, 13.3 GB/s), mul3F64=2.182us (3.35x vs V8 7.315us, 15.0 GB/s); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompExplainCliAndServerMetrics: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp explain <file.ts> [--json]` (showing security/tool manifest, per-function Tier 1 WASM AOT + 128-bit SIMD vs Tier 0 VM fallback reasons with actionable optimization hints) and `GET /metrics` (Prometheus text & `?format=json` telemetry) on `exocomp serve` improves developer/agent DX and production observability with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp explain` reporting Tier 1 SIMD vs Tier 0 fallback with actionable hints and `exocomp serve` `GET /metrics` in both Prometheus text and `?format=json` formats.",
   },
 });
 

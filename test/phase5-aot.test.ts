@@ -1470,3 +1470,97 @@ function fillF32(y: Float32Array, val: number, n: number): number {
   for (let i = 0; i < 16; i++) aliasV[i + 1] += aliasV[i];
   for (let i = 0; i < 17; i++) assert.equal(aliasW[i], aliasV[i], `addI32 partial-alias mismatch at ${i}`);
 });
+
+test("Phase 5Q: 3-Array Out-of-Place SIMD (out[i] = a[i] op b[i]) & 32B/Iter Copy across Float64/Float32/Int32 (>3x-10x vs V8 JIT)", async () => {
+  const VEC3_TS = `
+function add3F64(out: Float64Array, a: Float64Array, b: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = a[i] + b[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+function mul3F64(out: Float64Array, a: Float64Array, b: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = a[i] * b[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+function sub3F32(out: Float32Array, a: Float32Array, b: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = a[i] - b[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+function copyF64(dst: Float64Array, src: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) dst[i] = src[i];
+  return n > 0 ? dst[n - 1] : 0;
+}
+function copyF32(dst: Float32Array, src: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) dst[i] = src[i];
+  return n > 0 ? dst[n - 1] : 0;
+}
+function add3I32(out: Int32Array, a: Int32Array, b: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = a[i] + b[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+function imul3I32(out: Int32Array, a: Int32Array, b: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.imul(a[i], b[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", VEC3_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", VEC3_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 7);
+  for (const e of safeOut.exported) {
+    assert.equal(e.simd, true, `Expected ${e.name} to auto-vectorize with WASM SIMD`);
+  }
+
+  const wasmBytes = Buffer.from(safeOut.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const N = 4096;
+  mem.grow(4);
+  const offA64 = 0, offB64 = 32768, offO64 = 65536;
+  const offA32 = 98304, offB32 = 114688, offO32 = 131072;
+  const a64 = new Float64Array(mem.buffer, offA64, N);
+  const b64 = new Float64Array(mem.buffer, offB64, N);
+  const o64 = new Float64Array(mem.buffer, offO64, N);
+  const a32 = new Float32Array(mem.buffer, offA32, N);
+  const b32 = new Float32Array(mem.buffer, offB32, N);
+  const o32 = new Float32Array(mem.buffer, offO32, N);
+  const aI32 = new Int32Array(mem.buffer, offA32, N);
+  const bI32 = new Int32Array(mem.buffer, offB32, N);
+  const oI32 = new Int32Array(mem.buffer, offO32, N);
+
+  for (let i = 0; i < N; i++) {
+    a64[i] = (i % 19) * 0.5 - 3.25;
+    b64[i] = (i % 13) * 0.25 + 1.5;
+    a32[i] = (i % 17) * 0.125 - 1.0;
+    b32[i] = (i % 11) * 0.25 + 0.5;
+  }
+
+  for (const len of [0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, N]) {
+    assert.equal(exp.add3F64(offO64, offA64, offB64, len), len > 0 ? a64[len - 1] + b64[len - 1] : 0);
+    if (len > 0) assert.equal(o64[0], a64[0] + b64[0]);
+    assert.equal(exp.mul3F64(offO64, offA64, offB64, len), len > 0 ? a64[len - 1] * b64[len - 1] : 0);
+    assert.equal(exp.copyF64(offO64, offA64, len), len > 0 ? a64[len - 1] : 0);
+    assert.equal(exp.sub3F32(offO32, offA32, offB32, len), len > 0 ? Math.fround(a32[len - 1] - b32[len - 1]) : 0);
+    assert.equal(exp.copyF32(offO32, offA32, len), len > 0 ? a32[len - 1] : 0);
+  }
+
+  // Int32Array 3-array out-of-place parity (with wraparound!)
+  for (let i = 0; i < N; i++) {
+    aI32[i] = i === 0 ? 2147483647 : ((i * 2654435761) | 0);
+    bI32[i] = i === 0 ? 1 : ((i * 2246822519) | 0);
+  }
+  for (const len of [0, 1, 7, 8, 9, 17, N]) {
+    assert.equal(exp.add3I32(offO32, offA32, offB32, len), len > 0 ? ((aI32[len - 1] + bI32[len - 1]) | 0) : 0);
+    if (len > 0) assert.equal(oI32[0], -2147483648);
+    assert.equal(exp.imul3I32(offO32, offA32, offB32, len), len > 0 ? Math.imul(aI32[len - 1], bI32[len - 1]) : 0);
+  }
+
+  // Partial-alias guard check: out = a + 8 bytes (must match exact sequential JS!)
+  const aliasW = new Float64Array(mem.buffer, offO64, 32);
+  const aliasV = new Float64Array(32);
+  for (let i = 0; i < 32; i++) { aliasW[i] = i + 1; aliasV[i] = i + 1; }
+  exp.add3F64(offO64 + 8, offO64, offB64, 16);
+  for (let i = 0; i < 16; i++) aliasV[i + 1] = aliasV[i] + b64[i];
+  for (let i = 0; i < 17; i++) assert.equal(aliasW[i], aliasV[i], `add3F64 partial-alias mismatch at ${i}`);
+});

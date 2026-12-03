@@ -201,6 +201,7 @@ Usage:
   exocomp watch <file.ts> [--aot] [--json] Live file-watch strict-TS runner (re-evaluates on save)
   exocomp test <dir|file.ts> [--diff]      Run .ts/.js scripts in zero-cap isolates (optional V8 diff)
   exocomp trace <file.ts|-e 'code'>        Execution telemetry + Type Sidecar & Tier 1 AOT advisor
+  exocomp explain <file.ts|-e 'code'>      Explain Tier 1 AOT/SIMD eligibility vs Tier 0 fallback + hints
   exocomp snapshot <file.ts|-e 'code'>     Run to tool suspension & write SPEC 12 EXOC .exoc snapshot
   exocomp resume <snap.exoc> [options]     Verify SHA-256 & resume a suspended .exoc snapshot
   exocomp dts <file.ts|-e 'code'>          Generate TypeScript ambient tools .d.ts from SPEC 5.2 manifest
@@ -1324,6 +1325,89 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       console.log(`  result: ${runEnv.status === "completed" ? JSON.stringify(runEnv.value) : `${runEnv.kind}: ${runEnv.message}`}`);
     }
     process.exit(runEnv.status === "completed" ? 0 : 1);
+  } else if (cmd === "explain") {
+    const inlineIdx = args.indexOf("-e");
+    const code =
+      inlineIdx >= 0 && inlineIdx + 1 < args.length
+        ? args[inlineIdx + 1]
+        : args[1] && !args[1].startsWith("-")
+          ? readFileSync(resolve(args[1]), "utf8")
+          : null;
+    if (code == null) {
+      console.error("Error: missing file or -e '<code>'. Usage: exocomp explain <file.ts|-e 'code'> [--json]");
+      process.exit(2);
+    }
+    const hintForAotReason = (reason: string): string => {
+      const r = reason.toLowerCase();
+      if (r.includes("return") || r.includes("param") || r.includes("type")) {
+        return "Add explicit ': number' or TypedArray ('Float64Array'|'Float32Array'|'Int32Array'|'Uint8Array') parameter and return annotations.";
+      }
+      if (r.includes("stmt") || r.includes("expr") || r.includes("body") || r.includes("unsupported")) {
+        return "Keep hot numeric loops pure (numbers, TypedArrays, Math.*, arithmetic/branches); move string/object work to outer Tier 0 wrapper.";
+      }
+      return "Function safely runs on Tier 0 Register Bytecode VM (with 4-way PIC & superinstructions).";
+    };
+
+    const eng = await loadExocompEngine(mode);
+    const chk = eng.checkJs(code);
+    if (chk.status !== "completed") {
+      eng.close();
+      if (jsonOut) console.log(JSON.stringify(chk));
+      else console.error(formatHuman(chk, 0));
+      process.exit(1);
+    }
+    const inspect = eng.inspectJs(code);
+    const wasmAot = eng.aotCompileJs(code, "wasm");
+    const llvmAot = eng.aotCompileJs(code, "llvm");
+    eng.close();
+
+    const exported: Array<{ name: string; params: number; locals: number; usesMemory?: boolean; simd?: boolean }> =
+      Array.isArray(wasmAot.exported) ? wasmAot.exported : [];
+    const skipped: Array<{ name: string; reason: string; hint: string }> = (
+      Array.isArray(wasmAot.skipped) ? wasmAot.skipped : []
+    ).map((s: any) => ({
+      name: String(s.name ?? ""),
+      reason: String(s.reason ?? ""),
+      hint: hintForAotReason(String(s.reason ?? "")),
+    }));
+    const report = {
+      status: "completed",
+      engine: mode,
+      caps: "none",
+      tools: Array.isArray(chk.tools) ? chk.tools : [],
+      hasMainTier1: Boolean(wasmAot.hasMain),
+      wasmBytes: wasmAot.wasmBytes ?? 0,
+      llvmIrBytes: typeof llvmAot.llvmIr === "string" ? Buffer.byteLength(llvmAot.llvmIr) : 0,
+      bytecode: {
+        fnCount: inspect.fnCount ?? 0,
+        codeCount: inspect.codeCount ?? 0,
+        icCount: inspect.icCount ?? 0,
+        typeAnnotations: inspect.typeAnnotations ?? 0,
+      },
+      tier1Functions: exported,
+      tier0Fallbacks: skipped,
+    };
+    if (jsonOut) {
+      console.log(JSON.stringify(report));
+    } else {
+      console.log(`EXOCOMP EXPLAIN (${mode}, caps: none)`);
+      console.log(`  Security & Tools: OK · static tools=[${report.tools.join(", ") || "none"}]`);
+      console.log(
+        `  Bytecode (Tier 0): fns=${report.bytecode.fnCount} insts=${report.bytecode.codeCount} pics=${report.bytecode.icCount} tsTypes=${report.bytecode.typeAnnotations}`,
+      );
+      console.log(
+        `  Top-level script: ${report.hasMainTier1 ? "Tier 1 WASM AOT (__exo_main)" : "Tier 0 Bytecode VM"} · wasm=${report.wasmBytes}B · llvmIr=${report.llvmIrBytes}B`,
+      );
+      for (const f of report.tier1Functions) {
+        const badge = f.simd ? "Tier 1 WASM AOT + 128-bit SIMD" : "Tier 1 WASM AOT";
+        console.log(`  ✓ ${f.name}(${f.params} args) -> [${badge}${f.usesMemory ? ", linear-mem" : ""}]`);
+      }
+      for (const s of report.tier0Fallbacks) {
+        console.log(`  • ${s.name} -> [Tier 0 VM fallback] (${s.reason})`);
+        console.log(`      hint: ${s.hint}`);
+      }
+    }
+    process.exit(0);
   } else if (cmd === "doctor") {
     const t0 = performance.now();
     const eng = await loadExocompEngine(mode);
@@ -1540,7 +1624,12 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
 
     const eng = await loadExocompEngine(mode);
     const evalHybrid = createHybridEvaluator(eng);
+    const startedAt = Date.now();
+    let requestsTotal = 0;
     let evals = 0;
+    let tier0Evals = 0;
+    let tier1Evals = 0;
+    let aotCacheHits = 0;
     let totalFuel = 0;
 
     const readJsonBody = (req: any): Promise<any> =>
@@ -1577,7 +1666,9 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     };
 
     const server = createServer(async (req, res) => {
-      const urlPath = (req.url ?? "/").split("?")[0]!;
+      requestsTotal += 1;
+      const rawUrl = req.url ?? "/";
+      const [urlPath, queryStr = ""] = rawUrl.split("?");
       if (req.method === "GET" && urlPath === "/") {
         sendJson(res, 200, {
           name: "exocomp",
@@ -1587,6 +1678,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
           endpoints: [
             { method: "GET", path: "/", description: "Self-describing API discovery schema" },
             { method: "GET", path: "/health", description: "Runtime health, engine mode, and cumulative eval/fuel metrics" },
+            { method: "GET", path: "/metrics", description: "Prometheus metrics (or JSON with ?format=json)" },
             { method: "POST", path: "/eval", description: "Tier 0 strict TS/JS sandboxed eval ({ code, fuel?, maxMem? })" },
             { method: "POST", path: "/eval-hybrid", description: "Tier 1 WASM AOT (cached) + sound Tier 0 fallback ({ code, fuel?, maxMem? })" },
             { method: "POST", path: "/batch", description: "Execute multiple scripts in one request ({ scripts: string[], hybrid?, fuel?, maxMem? })" },
@@ -1600,7 +1692,55 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
         return;
       }
       if (req.method === "GET" && urlPath === "/health") {
-        sendJson(res, 200, { ok: true, version: VERSION, engine: mode, caps: "none", evals, totalFuel });
+        sendJson(res, 200, { ok: true, version: VERSION, engine: mode, caps: "none", evals, tier0Evals, tier1Evals, aotCacheHits, totalFuel });
+        return;
+      }
+      if (req.method === "GET" && urlPath === "/metrics") {
+        const uptimeSeconds = Number(((Date.now() - startedAt) / 1000).toFixed(3));
+        if (queryStr.includes("format=json")) {
+          sendJson(res, 200, {
+            version: VERSION,
+            engine: mode,
+            caps: "none",
+            requestsTotal,
+            evals,
+            tier0Evals,
+            tier1Evals,
+            aotCacheHits,
+            totalFuel,
+            uptimeSeconds,
+          });
+          return;
+        }
+        const prom = [
+          "# HELP exocomp_requests_total Total HTTP requests handled by exocomp serve.",
+          "# TYPE exocomp_requests_total counter",
+          `exocomp_requests_total ${requestsTotal}`,
+          "# HELP exocomp_evals_total Total script evaluations executed.",
+          "# TYPE exocomp_evals_total counter",
+          `exocomp_evals_total ${evals}`,
+          "# HELP exocomp_tier0_evals_total Evaluations executed on Tier 0 bytecode VM.",
+          "# TYPE exocomp_tier0_evals_total counter",
+          `exocomp_tier0_evals_total ${tier0Evals}`,
+          "# HELP exocomp_tier1_evals_total Evaluations executed on Tier 1 WASM AOT.",
+          "# TYPE exocomp_tier1_evals_total counter",
+          `exocomp_tier1_evals_total ${tier1Evals}`,
+          "# HELP exocomp_aot_cache_hits_total Content-addressed Tier 1 AOT cache hits.",
+          "# TYPE exocomp_aot_cache_hits_total counter",
+          `exocomp_aot_cache_hits_total ${aotCacheHits}`,
+          "# HELP exocomp_fuel_used_total Cumulative deterministic VM fuel consumed.",
+          "# TYPE exocomp_fuel_used_total counter",
+          `exocomp_fuel_used_total ${totalFuel}`,
+          "# HELP exocomp_uptime_seconds Server uptime in seconds.",
+          "# TYPE exocomp_uptime_seconds gauge",
+          `exocomp_uptime_seconds ${uptimeSeconds}`,
+          "",
+        ].join("\n");
+        res.writeHead(200, {
+          "content-type": "text/plain; version=0.0.4; charset=utf-8",
+          "content-length": Buffer.byteLength(prom),
+        });
+        res.end(prom);
         return;
       }
       if (req.method !== "POST") {
@@ -1620,11 +1760,15 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       if (urlPath === "/eval") {
         const env = eng.evalJs(String(body.code ?? ""), reqFuel, reqMem);
         evals += 1;
+        tier0Evals += 1;
         totalFuel += env.fuelUsed ?? 0;
         sendJson(res, env.status === "completed" ? 200 : 422, env);
       } else if (urlPath === "/eval-hybrid") {
         const env = await evalHybrid(String(body.code ?? ""), reqFuel, reqMem);
         evals += 1;
+        if (env.tier === 1) tier1Evals += 1;
+        else tier0Evals += 1;
+        if (env.aotCacheHit) aotCacheHits += 1;
         totalFuel += env.fuelUsed ?? 0;
         sendJson(res, env.status === "completed" ? 200 : 422, env);
       } else if (urlPath === "/batch") {
@@ -1635,6 +1779,9 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
         for (const s of scripts) {
           const env = hybrid ? await evalHybrid(s, reqFuel, reqMem) : eng.evalJs(s, reqFuel, reqMem);
           evals += 1;
+          if ((env as any).tier === 1) tier1Evals += 1;
+          else tier0Evals += 1;
+          if ((env as any).aotCacheHit) aotCacheHits += 1;
           totalFuel += env.fuelUsed ?? 0;
           if (env.status !== "completed") allOk = false;
           results.push(env);
