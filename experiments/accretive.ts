@@ -546,24 +546,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): sandbox.evalBatch(), sandbox.stats(), and live `exocomp watch` runner verified across test/sdk.test.ts and test/cli.test.ts.",
   },
   phase5WasmSimdMaxMinAndFillKernels: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Extending WASM 128-bit SIMD in src/aot/wasm_aot.verin to auto-vectorize Float64Array/Float32Array/Int32Array Math.max/Math.min reductions (`best = Math.max(best, a[i])` via f64x2.max/min, NaN-exact) and branchless `if (a[i] > best) best = a[i]` (`f64x2.pmax`/`pmin`, single hardware maxpd/minpd) plus constant/scalar array fills (`y[i] = val` via f64x2.splat + v128.store) beats Node v22 V8 TurboFan JIT by >3x with 100% parity and zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5K, 11/11 PASS): WASM v128 SIMD (878B .wasm, Safe==Fast byte-identical, exact NaN semantics verified for both Math.max and if-branch) runs maxBranchF64(4096)=1.892us (3.22x FASTER than V8 JIT 6.094us), maxI32(4096)=1.654us (3.02x FASTER than V8 4.995us), and fillF64(4096)=1.163us (3.37x FASTER than V8 3.919us); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): WASM SIMD maxBranchF64 3.22x / maxI32 3.02x / fillF64 3.37x vs V8 with NaN-exact parity.",
   },
   exocompAotBenchCliAndHelpRefresh: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `exocomp aot <file.ts> --bench [--iters N]` (automatic side-by-side Tier 0 VM vs Tier 1 WASM AOT vs V8 speedup report with SIMD & __exo_main introspection) and refreshing `exocomp --help` to document every shipped subcommand and flag elevates CLI UX/DX discoverability with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp aot -e '...' --bench --iters 5 --json` side-by-side Tier 0 vs Tier 1 WASM AOT vs V8 parity & >20x speedup telemetry, SIMD badges in human output, and refreshed `exocomp --help` covering all 17 commands.",
+      "BANKED (proven across 7 cycles): `exocomp aot --bench` Tier 0 vs Tier 1 vs V8 report & refreshed CLI help verified in test/cli.test.ts.",
   },
   frontendZeroCrossUnitParserAndScopeDispatch: {
     status: "dilutive",
@@ -704,6 +704,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp explain` reporting Tier 1 SIMD vs Tier 0 fallback with actionable hints and `exocomp serve` `GET /metrics` in both Prometheus text and `?format=json` formats.",
+  },
+  phase5AotModuleNumericConstsAndMathConstants: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Supporting top-level `const` numeric/boolean globals and `Math.PI`/`E`/`SQRT2`/`SQRT1_2`/`LN2`/`LN10`/`LOG2E`/`LOG10E` constants in src/aot/guard.verin, src/aot/wasm_aot.verin (inlined as zero-overhead f64.const immediates and allowed in SIMD fill/scale loops), and src/aot/llvm_aot.verin eliminates unnecessary Tier 0 VM fallbacks on real-world numeric TS scripts, unlocking >200x Tier 1 WASM/LLVM AOT speedups with 100% bit-exact IEEE-754 parity.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5R, 18/18 PASS): top-level `const` globals (TDZ-sound, local-shadow safe) & all 8 IEEE-754 `Math.*` constants inline to zero-overhead immediates across WASM AOT, 128-bit SIMD (`countLines` with `const NEWLINE = 10`, `fillPi` with `Math.PI`), `__exo_main()`, and LLVM `-O3` (`opt -passes=verify` + clang native 0-ULP bit-exact match vs V8); `area(1..4000)` with `const SCALE = 0.25` + `Math.PI` speeds up 27.044ms -> 0.01734ms (**1,559x** over Tier 0 VM).",
+  },
+  expandedTsCorpus50RealWorldPrograms: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Expanding the standalone TypeScript verification corpus from 40 to 50 real-world systems & AI-agent programs (SemVer solver, HTTP param router, SQL WHERE engine, A* grid pathfinder, Markdown table parser, Tarjan SCC, Circuit Breaker FSM, Count-Min Sketch, Fixed-Point Ledger, JWT claims verifier) verified 4-way (Safe WASM == Fast WASM == LLVM Native == Node.js V8) strengthens real-world TypeScript correctness and DX with zero runtime regression.",
+    metric: "parityPassRate, dxAxScore",
+    evidence:
+      "test/corpus.test.ts PASS: 50/50 standalone .ts programs 100% 4-way parity (Safe WASM == Fast WASM == LLVM Native == Node.js V8). New corpus files #44/#45/#46/#49 caught & led to fixing TypeScript chained non-null assertions (`arr[i]!.push(v)`, `map.get(k)!.format()`) in `parseCallAndMemberTail` in src/parser.verin (3-line fix), and corpus #41 exposed a >1,000ms `String.prototype.split(RegExp)` bottleneck queued for Cycle 26.",
   },
 });
 

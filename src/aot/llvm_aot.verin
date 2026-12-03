@@ -116,11 +116,19 @@ impl {
     }
     if k == parser.NK_IDENT {
       sl = guard.resolveVarSlot(ast, plan, a)
-      r = reg(nextId(st))
-      sb.push("  "); sb.push(r); sb.push(" = load double, ptr "); sb.push(slotPtr(sl)); sb.push("\n")
-      return r
+      if sl >= 0 {
+        r = reg(nextId(st))
+        sb.push("  "); sb.push(r); sb.push(" = load double, ptr "); sb.push(slotPtr(sl)); sb.push("\n")
+        return r
+      }
+      ci = guard.resolveModConst(ast, tbl, a)
+      return formatF64Llvm(tbl.constLo[ci], tbl.constHi[ci])
     }
     if k == parser.NK_MEMBER {
+      mc = guard.matchMathConst(ast, nodeId, plan.varNameIds)
+      if mc != guard.MC_NONE {
+        return formatF64Llvm(guard.mathConstLo(mc), guard.mathConstHi(mc))
+      }
       arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
       gep = emitGep(ast, tbl, plan, arrSl, b, sb, st, usedMath)
       return emitLlvmTypedLoad(plan.varTypes[arrSl], gep, sb, st)

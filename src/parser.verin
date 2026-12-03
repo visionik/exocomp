@@ -939,6 +939,9 @@ impl {
           ctx.st[ST_ERR_KIND] = ERR_NONE
           break
         }
+      } else if k == lexer.TK_BANG && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 {
+        // TypeScript chained non-null assertion: `a!.b`, `arr[i]!.push(x)`, `m.get(k)!.format()`
+        adv(ctx, 1)
       } else {
         break
       }

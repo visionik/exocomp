@@ -15,11 +15,11 @@ after(() => {
   runner?.close();
 });
 
-test("Real-world TypeScript Corpus (40 standalone .ts files): 4-way parity (Safe WASM == Fast WASM == LLVM Native == Node.js V8)", async () => {
+test("Real-world TypeScript Corpus (50 standalone .ts files): 4-way parity (Safe WASM == Fast WASM == LLVM Native == Node.js V8)", async () => {
   const files = readdirSync(CORPUS_DIR)
     .filter((f) => f.endsWith(".ts"))
     .sort();
-  assert.ok(files.length >= 40, `Expected >= 40 .ts corpus files, found ${files.length}`);
+  assert.ok(files.length >= 50, `Expected >= 50 .ts corpus files, found ${files.length}`);
 
   let passed = 0;
   for (const file of files) {

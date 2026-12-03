@@ -198,11 +198,21 @@ impl {
     }
     if k == parser.NK_IDENT {
       sl = guard.resolveVarSlot(ast, plan, a)
-      buf.push(32) // 0x20 local.get
-      pushUleb(buf, sl)
+      if sl >= 0 {
+        buf.push(32) // 0x20 local.get
+        pushUleb(buf, sl)
+        return
+      }
+      ci = guard.resolveModConst(ast, tbl, a)
+      pushF64Const(buf, tbl.constLo[ci], tbl.constHi[ci])
       return
     }
     if k == parser.NK_MEMBER {
+      mc = guard.matchMathConst(ast, nodeId, plan.varNameIds)
+      if mc != guard.MC_NONE {
+        pushF64Const(buf, guard.mathConstLo(mc), guard.mathConstHi(mc))
+        return
+      }
       arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
       vt = emitElemAddr(ast, tbl, plan, fnIdx, arrSl, b, buf, tmpSlot, tmpAddrSlot)
       emitTypedLoad(buf, vt)
@@ -463,12 +473,15 @@ impl {
     return sl
   }
 
-  fn isInvariantScalar(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, idxSlot: int): bool {
+  fn isInvariantScalar(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, nodeId: int, idxSlot: int): bool {
     if (nodeId == parser.NO_NODE) { return false }
-    if ast.kind[nodeId] == parser.NK_NUM_LIT { return true }
-    if ast.kind[nodeId] == parser.NK_IDENT {
+    k = ast.kind[nodeId]
+    if k == parser.NK_NUM_LIT { return true }
+    if k == parser.NK_MEMBER { return guard.matchMathConst(ast, nodeId, plan.varNameIds) != guard.MC_NONE }
+    if k == parser.NK_IDENT {
       sl = guard.resolveVarSlot(ast, plan, ast.a[nodeId])
-      return sl >= 0 && sl != idxSlot && plan.varTypes[sl] == guard.VT_F64
+      if sl >= 0 { return sl != idxSlot && plan.varTypes[sl] == guard.VT_F64 }
+      return guard.resolveModConst(ast, tbl, ast.a[nodeId]) >= 0
     }
     return false
   }
@@ -485,7 +498,7 @@ impl {
     return sl
   }
 
-  fn matchSimdLoop(ast: parser.AstPool, plan: guard.AotFnPlan, condNode: int, bodyNode: int, updateNode: int): SimdLoopPlan {
+  fn matchSimdLoop(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, condNode: int, bodyNode: int, updateNode: int): SimdLoopPlan {
     none = SimdLoopPlan { kind: SIMD_NONE, arrTy: 0, idxSlot: -1, accSlot: -1, arrASlot: -1, arrBSlot: -1, boundNode: parser.NO_NODE, valNode: parser.NO_NODE }
     if (condNode == parser.NO_NODE || ast.kind[condNode] != parser.NK_BINARY || ast.a[condNode] != lexer.TK_LT) { return none }
     lhs = ast.b[condNode]
@@ -543,11 +556,11 @@ impl {
             u8Sl = matchU8Elem(ast, plan, cR, idxSlot)
             tgtN = cL
           }
-          if u8Sl >= 0 && isInvariantScalar(ast, plan, tgtN, idxSlot) {
+          if u8Sl >= 0 && isInvariantScalar(ast, tbl, plan, tgtN, idxSlot) {
             return SimdLoopPlan { kind: SIMD_U8_MEMCHR, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: -1, boundNode: boundNode, valNode: tgtN }
           }
         }
-        if copR == lexer.TK_NEQEQ && retE != parser.NO_NODE && (isInvariantScalar(ast, plan, retE, idxSlot) || ast.kind[retE] == parser.NK_BOOL_LIT) {
+        if copR == lexer.TK_NEQEQ && retE != parser.NO_NODE && (isInvariantScalar(ast, tbl, plan, retE, idxSlot) || ast.kind[retE] == parser.NK_BOOL_LIT) {
           u8A = matchU8Elem(ast, plan, ast.b[icond], idxSlot)
           u8B = matchU8Elem(ast, plan, ast.c[icond], idxSlot)
           if u8A >= 0 && u8B >= 0 {
@@ -569,7 +582,7 @@ impl {
             u8Sl = matchU8Elem(ast, plan, cR, idxSlot)
             tgtN = cL
           }
-          if u8Sl >= 0 && isInvariantScalar(ast, plan, tgtN, idxSlot) {
+          if u8Sl >= 0 && isInvariantScalar(ast, tbl, plan, tgtN, idxSlot) {
             cntSl = -1
             if ast.kind[ithExpr] == parser.NK_UPDATE && ast.a[ithExpr] == lexer.TK_PLUSPLUS && ast.kind[ast.b[ithExpr]] == parser.NK_IDENT {
               cntSl = guard.resolveVarSlot(ast, plan, ast.a[ast.b[ithExpr]])
@@ -636,7 +649,7 @@ impl {
       if u8Sl >= 0 {
         if ast.a[asgn] == lexer.TK_ASSIGN && ast.c[asgn] != parser.NO_NODE {
           rhsU = ast.c[asgn]
-          if isInvariantScalar(ast, plan, rhsU, idxSlot) {
+          if isInvariantScalar(ast, tbl, plan, rhsU, idxSlot) {
             return SimdLoopPlan { kind: SIMD_U8_FILL, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: -1, boundNode: boundNode, valNode: rhsU }
           }
           srcU8 = matchU8Elem(ast, plan, rhsU, idxSlot)
@@ -647,7 +660,7 @@ impl {
             mNode = parser.NO_NODE
             if matchU8Elem(ast, plan, ast.b[rhsU], idxSlot) == u8Sl { mNode = ast.c[rhsU] }
             else if matchU8Elem(ast, plan, ast.c[rhsU], idxSlot) == u8Sl { mNode = ast.b[rhsU] }
-            if isInvariantScalar(ast, plan, mNode, idxSlot) {
+            if isInvariantScalar(ast, tbl, plan, mNode, idxSlot) {
               return SimdLoopPlan { kind: SIMD_U8_XOR, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: -1, boundNode: boundNode, valNode: mNode }
             }
             srcXor = matchU8Elem(ast, plan, mNode, idxSlot)
@@ -687,7 +700,7 @@ impl {
           if ast.kind[rhsI] == parser.NK_BINARY && ast.a[rhsI] == lexer.TK_PIPE && isNumLitZero(ast, ast.c[rhsI]) {
             rhsI = ast.b[rhsI]
           }
-          if isInvariantScalar(ast, plan, rhsI, idxSlot) {
+          if isInvariantScalar(ast, tbl, plan, rhsI, idxSlot) {
             return SimdLoopPlan { kind: SIMD_I32_FILL, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: rhsI }
           }
           srcI32 = matchArrElem(ast, plan, rhsI, idxSlot)
@@ -778,7 +791,7 @@ impl {
       // Pattern 8/28/29/34: y[i] = val (fill) or out[i] = a[i] (32B/iter copy)
       if opA == lexer.TK_ASSIGN {
         rhsF = ast.c[asgn]
-        if isInvariantScalar(ast, plan, rhsF, idxSlot) {
+        if isInvariantScalar(ast, tbl, plan, rhsF, idxSlot) {
           fillK = yTy == guard.VT_F32_ARR ? SIMD_F32_FILL : SIMD_FILL
           return SimdLoopPlan { kind: fillK, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: rhsF }
         }
@@ -941,29 +954,29 @@ impl {
     return none
   }
 
-  fn hasSimdReduction(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int): bool {
+  fn hasSimdReduction(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, nodeId: int): bool {
     if (nodeId == parser.NO_NODE) { return false }
     k = ast.kind[nodeId]
     if k == parser.NK_BLOCK {
       off = ast.a[nodeId]
       cnt = ast.b[nodeId]
       for i in 0..cnt {
-        if hasSimdReduction(ast, plan, ast.children[off + i]) { return true }
+        if hasSimdReduction(ast, tbl, plan, ast.children[off + i]) { return true }
       }
       return false
     }
     if k == parser.NK_IF {
-      return hasSimdReduction(ast, plan, ast.b[nodeId]) || hasSimdReduction(ast, plan, ast.c[nodeId])
+      return hasSimdReduction(ast, tbl, plan, ast.b[nodeId]) || hasSimdReduction(ast, tbl, plan, ast.c[nodeId])
     }
     if k == parser.NK_WHILE {
-      sp = matchSimdLoop(ast, plan, ast.a[nodeId], ast.b[nodeId], parser.NO_NODE)
+      sp = matchSimdLoop(ast, tbl, plan, ast.a[nodeId], ast.b[nodeId], parser.NO_NODE)
       if sp.kind != SIMD_NONE { return true }
-      return hasSimdReduction(ast, plan, ast.b[nodeId])
+      return hasSimdReduction(ast, tbl, plan, ast.b[nodeId])
     }
     if k == parser.NK_FOR {
-      sp = matchSimdLoop(ast, plan, ast.b[nodeId], ast.d[nodeId], ast.c[nodeId])
+      sp = matchSimdLoop(ast, tbl, plan, ast.b[nodeId], ast.d[nodeId], ast.c[nodeId])
       if sp.kind != SIMD_NONE { return true }
-      return hasSimdReduction(ast, plan, ast.d[nodeId])
+      return hasSimdReduction(ast, tbl, plan, ast.d[nodeId])
     }
     return false
   }
@@ -1552,7 +1565,7 @@ impl {
     }
     if k == parser.NK_WHILE {
       if hasSimd {
-        sp = matchSimdLoop(ast, plan, a, b, parser.NO_NODE)
+        sp = matchSimdLoop(ast, tbl, plan, a, b, parser.NO_NODE)
         if sp.kind != SIMD_NONE {
           emitSimdReduction(ast, tbl, plan, fnIdx, sp, buf, tmpSlot, tmpAddrSlot)
         }
@@ -1578,7 +1591,7 @@ impl {
         }
       }
       if hasSimd {
-        sp = matchSimdLoop(ast, plan, b, d, c)
+        sp = matchSimdLoop(ast, tbl, plan, b, d, c)
         if sp.kind != SIMD_NONE {
           emitSimdReduction(ast, tbl, plan, fnIdx, sp, buf, tmpSlot, tmpAddrSlot)
         }
@@ -1671,7 +1684,7 @@ impl {
       extraF64 = (plan.localCount - plan.paramCount) + 2
       tmpSlot = plan.localCount
       tmpAddrSlot = plan.localCount + 2
-      fnHasSimd = plan.usesMemory && hasSimdReduction(ast, plan, ast.d[stmt])
+      fnHasSimd = plan.usesMemory && hasSimdReduction(ast, tbl, plan, ast.d[stmt])
       fnBody = u8[](cap: 128)
       if fnHasSimd {
         fnBody.push(3) // 3 local declaration groups: f64s, 6 i32s, 3 v128s

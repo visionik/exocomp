@@ -1564,3 +1564,103 @@ function imul3I32(out: Int32Array, a: Int32Array, b: Int32Array, n: number): num
   for (let i = 0; i < 16; i++) aliasV[i + 1] = aliasV[i] + b64[i];
   for (let i = 0; i < 17; i++) assert.equal(aliasW[i], aliasV[i], `add3F64 partial-alias mismatch at ${i}`);
 });
+
+test("Phase 5R: Module-level `const` Numeric Globals & IEEE-754 `Math.*` Constants in WASM AOT, SIMD, __exo_main & LLVM -O3", async () => {
+  const CONSTS_TS = `
+const GRAVITY: number = 9.80665;
+const NEG_HALF: number = -0.5;
+const NEWLINE: number = 10;
+const PI_ALIAS: number = Math.PI;
+
+function circleArea(r: number): number {
+  return PI_ALIAS * r * r;
+}
+function mathConstsSum(): number {
+  return Math.PI + Math.E + Math.SQRT2 + Math.SQRT1_2 + Math.LN2 + Math.LN10 + Math.LOG2E + Math.LOG10E + GRAVITY + NEG_HALF;
+}
+function shadow(GRAVITY: number): number {
+  return GRAVITY * 2;
+}
+function countLines(buf: Uint8Array, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (buf[i] === NEWLINE) c++;
+  }
+  return c;
+}
+function fillPi(y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] = Math.PI;
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", CONSTS_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", CONSTS_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 5);
+  assert.equal(safeOut.exported[3].name, "countLines");
+  assert.equal(safeOut.exported[3].simd, true);
+  assert.equal(safeOut.exported[4].name, "fillPi");
+  assert.equal(safeOut.exported[4].simd, true);
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+
+  const expectedSum = Math.PI + Math.E + Math.SQRT2 + Math.SQRT1_2 + Math.LN2 + Math.LN10 + Math.LOG2E + Math.LOG10E + 9.80665 - 0.5;
+  assert.equal(exp.circleArea(3), Math.PI * 9);
+  assert.equal(exp.mathConstsSum(), expectedSum);
+  assert.equal(exp.shadow(5), 10);
+
+  // SIMD with module `const NEWLINE = 10` and `Math.PI`
+  const u8 = new Uint8Array(mem.buffer, 0, 128);
+  u8.fill(65);
+  u8[0] = 10; u8[31] = 10; u8[64] = 10; u8[127] = 10;
+  assert.equal(exp.countLines(0, 128), 4);
+  const f64 = new Float64Array(mem.buffer, 256, 32);
+  assert.equal(exp.fillPi(256, 32), Math.PI);
+  assert.equal(f64[0], Math.PI);
+  assert.equal(f64[31], Math.PI);
+
+  // Top-level __exo_main() using module const + Math.PI (Tier 1 WASM AOT vs Tier 0 VM speedup!)
+  const MAIN_TS = `
+const SCALE: number = 0.25;
+function area(r: number): number { return Math.PI * r * r * SCALE; }
+let acc: number = 0;
+for (let i: number = 1; i <= 4000; i++) acc += area(i);
+return acc;
+`;
+  const mainAot = JSON.parse(String(fastM.view("aotCompileJs", MAIN_TS, "wasm")));
+  assert.equal(mainAot.hasMain, true);
+  const { instance: mainInst } = await WebAssembly.instantiate(Buffer.from(mainAot.wasmHex, "hex"));
+  const mainFn = (mainInst.exports as any).__exo_main as () => number;
+  const tVm0 = performance.now();
+  const vmRes = JSON.parse(String(fastM.view("evalJs", MAIN_TS, 1_000_000, 4 * 1024 * 1024)));
+  const vmMs = performance.now() - tVm0;
+  assert.equal(vmRes.status, "completed");
+  let v8Acc = 0;
+  for (let i = 1; i <= 4000; i++) v8Acc += Math.PI * i * i * 0.25;
+  assert.equal(mainFn(), v8Acc, "Expected 0-ULP bit-exact parity with V8");
+  assert.ok(Math.abs(mainFn() - vmRes.value) / v8Acc < 1e-12);
+  for (let i = 0; i < 100; i++) mainFn();
+  const tAot0 = performance.now();
+  for (let i = 0; i < 500; i++) mainFn();
+  const aotMs = (performance.now() - tAot0) / 500;
+  console.log(`  [Phase 5R Const+Math AOT] Tier0 VM=${vmMs.toFixed(3)}ms, Tier1 WASM=${aotMs.toFixed(5)}ms (${Math.round(vmMs / aotMs)}x speedup)`);
+  assert.ok(vmMs / aotMs > 100, `Expected >100x speedup for const+Math.PI main script`);
+
+  // LLVM IR verification + clang -O3 native bit-exact parity
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", CONSTS_TS, "llvm")));
+  const llPath = join(tmpDir, "c25_consts.ll");
+  const drvPath = join(tmpDir, "c25_consts.c");
+  const binPath = join(tmpDir, "c25_consts.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot_mathConstsSum(void);\nextern double exo_aot_shadow(double);\nint main(void){printf("%.17g %.0f\\n",exo_aot_mathConstsSum(),exo_aot_shadow(5.0));return 0;}\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  const [llSumStr, llShStr] = execFileSync(binPath, { encoding: "utf8" }).trim().split(" ");
+  assert.equal(Number(llSumStr), expectedSum);
+  assert.equal(Number(llShStr), 10);
+});
