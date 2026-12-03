@@ -6,9 +6,9 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 16 | `true` |
-| **Banked** (folded into core) | 0 | core |
+| **Banked** (folded into core) | 2 | core |
 | **Open Bets** (testing) | 0 | `false` |
-| **Dilutive** (rejected tombstones) | 3 | `false` |
+| **Dilutive** (rejected tombstones) | 4 | `false` |
 
 ## Unit Economics Scorecard
 
@@ -28,8 +28,6 @@
 
 | Bet | Metric | Evidence |
 |---|---|---|
-| `vmHotpathOutlineAndSelfClos` | benchMs, p95EvalUs, compileMs | paired n=15 (warmup=1, alpha=0.05): benchMs 183.2->94.6ms (-48.3%, 95% CI [-95.7,-81.4]ms, p<0.0001; Fast WASM -49.8%, Native -44.8%), p95EvalUs -70.2%, proxyTraps 104.5->12.4ms (8.4x), compileMs 65.4->54.8s (-16.2%), parity 100%. |
-| `exocompCliAndStdio` | dxAxScore, parityPassRate | test/cli.test.ts 7/7 checks PASS: dxAxScore 0->100/100 (eval, run, check+static tool manifest, AX hints, content-addressed cache, --stdio NDJSON), parity 100%. |
 | `vmSmiFastOpsAndLazyLine` | benchMs, p95EvalUs | paired n=15 (warmup=1, alpha=0.05) vs Cycle 1: benchMs 94.6->74.2ms (-21.5%, 95% CI [-27.5,-13.3]ms, p=0.000024; Fast WASM -22.1%, Native -20.4%), p95EvalUs -43.3%, arithLoop -39%, fibRec -22%, compileMs -0.4%, parity 100%. |
 | `polymorphicIc4Slot` | benchMs, polyShapes | paired n=15 (warmup=1, alpha=0.05) vs Cycle 2A: benchMs 74.2->69.3ms (-6.7%, 95% CI [-6.9,-3.0]ms, p=0.000071; Fast WASM -5.5%, Native -9.2%), polyShapes -21.7%, compileMs -6.0%, parity 100%. |
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
@@ -44,19 +42,25 @@
 | `parserPrattAndZeroAllocFrontend` | benchMs, p95EvalUs, parityPassRate | Code simplification & frontend speedup: deleted 126 net LOC in src/parser.verin (12 recursive precedence functions -> 1 Pratt loop), zero-alloc matchKeyword in src/lexer.verin, zero-alloc internSlice in src/ir.verin. Paired n=15: lexerHeavy 12.67->11.36ms (-10.4%), compileMs 61451->59608ms (-3.0%, -77KB LLVM IR), p95Us -2.5%, Native -1.3%, overall benchMs 60.0->59.8ms (-0.2%, non-inferior), parity 100%. |
 | `vmColdArmsOutline` | benchMs, compileMs, p95EvalUs, parityPassRate | Outlined pushTrapFrame, findProtoAccessor, execHasPropObj, execSuperGet (~250 lines & 18 duplicated trap/accessor/sort frame-push loops removed from vm.executeWithTools; LLVM IR -547KB). Paired n=15 vs Cycle 5: LLVM Native 19.45->18.07ms (-7.1%, p=0.0035, CI95 [-2.22,-0.54]ms, new record!), compileMs 61451->55662ms (-9.4%), benchMs 60.0->58.4ms (-2.5%, Fast -0.3%), parity 100%. |
 | `distPackagingCAbiAndTestCache` | dxAxScore, parityPassRate | test/dist.test.ts PASS: npm run build:dist emits self-contained dist/exocomp.wasm (1003KB), dist/libexocomp.a (3538KB), dist/exocomp.h + verin_rt.h, and manifest.json; C11 FFI host binary links & runs TS natively with 0 ambient OS syscalls. Added content-addressed runner cache in test/diff-harness.ts (bypassed via noCache:true in bench.ts). |
+| `vmDeepColdOutlinePhase2` | benchMs, compileMs, p95EvalUs, parityPassRate | Outlined handleCallbackReturn (-179 lines from OP_RETURN) and execNativeTrampoline (-370 lines from OP_CALL); -549 lines from vm.executeWithTools & -247KB LLVM IR. Paired n=15 vs Cycle 6: benchMs 58.45->55.75ms (-4.6%, p=0.0361, CI95 [-5.18,-0.20]ms; Fast WASM 40.37->38.23ms -5.3%, Native 18.07->17.53ms -3.0%, p95Us -7.8%), compileMs 55662->52906ms (-5.0%), parity 100%. |
+| `exocompReplAndTestCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=928.5ms): added interactive multi-turn strict-TS `exocomp repl` (:check/:inspect/:aot/:fuel/:reset/:quit) and `exocomp test <dir\|file> [--diff] [--json]`. |
 
-## Banked (Permanent Core) (0)
+## Banked (Permanent Core) (2)
 
-_None._
+| Bet | Metric | Evidence |
+|---|---|---|
+| `vmHotpathOutlineAndSelfClos` | benchMs, p95EvalUs, compileMs | BANKED (proven across 7 cycles): paired n=15 (warmup=1, alpha=0.05): benchMs 183.2->94.6ms (-48.3%, 95% CI [-95.7,-81.4]ms, p<0.0001; Fast WASM -49.8%, Native -44.8%), p95EvalUs -70.2%, proxyTraps 104.5->12.4ms (8.4x), compileMs 65.4->54.8s (-16.2%), parity 100%. |
+| `exocompCliAndStdio` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS: dxAxScore 0->100/100 (eval, run, check+static tool manifest, AX hints, content-addressed cache, --stdio NDJSON), parity 100%. |
 
 ## Open Bets (Opt-in) (0)
 
 _None._
 
-## Dilutive (Rejected Tombstones) (3)
+## Dilutive (Rejected Tombstones) (4)
 
 | Bet | Metric | Evidence |
 |---|---|---|
 | `simdLexerAndBufCopy` | benchMs, lexerHeavy | FALSIFIED (paired n=15 vs Cycle 2B): benchMs 69.3->71.2ms (+2.7%, p=0.071; Fast WASM +1.5%, Native +5.2%, lexerHeavy +13%). Typical JS tokens have 1-byte space separators and short comments/strings where per-call SIMD helper + CPU-tier dispatch overhead outweighs 16B vector throughput. Reverted; reserve SIMD for >=64B bulk kernels. |
 | `zeroAllocArrAndKeywordLex` | benchMs, lexerHeavy | FALSIFIED (paired n=15 vs Bet 3A): benchMs 60.7->61.8ms (+1.8%, p=0.32; Fast WASM +1.5%, Native +2.4%, lexerHeavy +2.8%, proxyTraps +7.0%). Inlining extra branches into vm.execute bloated I-cache and eager O(N^2) IC dedup added compile overhead. Reverted (retained only >=240 IC overflow safety guard). |
 | `vmCallDstReuseAndLoopCmpJmp` | benchMs, p95EvalUs, parityPassRate | REVERTED: adding 2 new compare-jump arms + in-place frame-cache mutations to the already-large vm.executeWithTools hit LLVM register-spilling / I-cache cliff (paired n=15: 60.0->63.4ms, +5.8%, p=0.0377; Fast +5.5%, Native +6.4%, compileMs +11.5%; duplicated OP_CALL variant was inconclusive at -3.4%, p=0.0839, compileMs +7.3%). Lesson: shrink/outline vm.executeWithTools before adding hot-loop opcodes. |
+| `simdBulkTypedArrayAndStringKernels` | benchMs, parityPassRate | REVERTED: while 4-way functional parity passed 100%, introducing u8x16 SIMD triggered Verin SIMD multiversioning clones + runtime CPUID dispatch and added a branch to arena.matchHandleSlice, regressing paired n=15 benchMs 55.75->58.56ms (+5.0%, p=0.0175; Fast +4.7%, Native +5.8%) and compileMs 52906->57210ms (+8.1%). Lesson: avoid Verin SIMD multiversioning in core VM/arena modules unless bulk workloads dominate. |

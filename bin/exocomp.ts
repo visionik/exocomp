@@ -195,6 +195,8 @@ Usage:
   exocomp bench <file.ts|-e 'code'>        Run warmup + N-iter microbenchmark (min/p50/p95/mean)
   exocomp aot <file.ts|-e 'code'>          Phase 5 TS-guided AOT compile to standalone .wasm or .ll
   exocomp diff <file.ts|-e 'code'>         Differential parity check: Exocomp vs Node.js V8 oracle
+  exocomp repl [options]                   Interactive strict-TS/JS REPL (:inspect, :check, :aot, :fuel)
+  exocomp test <dir|file.ts> [--diff]      Run .ts/.js scripts in zero-cap isolates (optional V8 diff)
   exocomp --stdio [options]                Persistent CORE-style NDJSON Code Mode protocol
 
 Options:
@@ -672,6 +674,152 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       console.log(`  v8:      ${JSON.stringify(report.v8)}`);
     }
     process.exit(match ? 0 : 1);
+  } else if (cmd === "repl") {
+    const eng = await loadExocompEngine(mode);
+    let curFuel = fuel;
+    const decls: string[] = [];
+    const isTty = Boolean(process.stdin.isTTY);
+    if (isTty) {
+      console.log(`Exocomp v${VERSION} REPL (${mode}, caps: none, fuel=${curFuel}). Type :help for commands, :quit to exit.`);
+    }
+    const prompt = () => {
+      if (isTty) process.stdout.write("exo> ");
+    };
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    prompt();
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (!line) {
+        prompt();
+        continue;
+      }
+      if (line === ":quit" || line === ":exit" || line === ".exit") break;
+      if (line === ":help") {
+        console.log("Commands: :help  :check <code>  :inspect <code>  :aot [wasm|llvm] <code>  :fuel <n>  :reset  :quit");
+        prompt();
+        continue;
+      }
+      if (line === ":reset") {
+        decls.length = 0;
+        console.log("[repl reset]");
+        prompt();
+        continue;
+      }
+      if (line.startsWith(":fuel ")) {
+        const nf = Number(line.slice(6).trim());
+        if (Number.isFinite(nf) && nf > 0) {
+          curFuel = Math.floor(nf);
+          console.log(`[fuel=${curFuel}]`);
+        } else {
+          console.log("Usage: :fuel <positive integer>");
+        }
+        prompt();
+        continue;
+      }
+      if (line.startsWith(":check ")) {
+        const env = eng.checkJs(decls.join("\n") + "\n" + line.slice(7));
+        console.log(JSON.stringify(env));
+        prompt();
+        continue;
+      }
+      if (line.startsWith(":inspect ")) {
+        const info = eng.inspectJs(decls.join("\n") + "\n" + line.slice(9));
+        console.log(JSON.stringify(info));
+        prompt();
+        continue;
+      }
+      if (line.startsWith(":aot ")) {
+        const rest = line.slice(5).trim();
+        const target: "wasm" | "llvm" = rest.startsWith("llvm ") ? "llvm" : "wasm";
+        const src = rest.startsWith("llvm ") ? rest.slice(5) : rest.startsWith("wasm ") ? rest.slice(5) : rest;
+        const out = eng.aotCompileJs(decls.join("\n") + "\n" + src, target);
+        console.log(JSON.stringify(out));
+        prompt();
+        continue;
+      }
+      const prefix = decls.length > 0 ? decls.join("\n") + "\n" : "";
+      const isDecl = /^(const|let|var|function|async\s+function|class|interface|type|enum)\b/.test(line);
+      if (isDecl) {
+        const chk = eng.checkJs(`${prefix}${line}\nreturn 0;`);
+        if (chk.status === "completed") {
+          decls.push(line);
+          console.log("undefined");
+        } else {
+          console.log(formatHuman(chk, 0));
+        }
+        prompt();
+        continue;
+      }
+      const exprBody = line.replace(/;+\s*$/, "");
+      const t0 = performance.now();
+      let env = eng.evalJs(`${prefix}return (${exprBody});`, curFuel, maxMem);
+      if (env.status === "rejected" && env.kind === "SyntaxError") {
+        env = eng.evalJs(`${prefix}${line}`, curFuel, maxMem);
+      }
+      const dt = performance.now() - t0;
+      console.log(jsonOut ? JSON.stringify(env) : formatHuman(env, dt));
+      prompt();
+    }
+    eng.close();
+    process.exit(0);
+  } else if (cmd === "test") {
+    const targetPath = args[1];
+    if (!targetPath || targetPath.startsWith("-")) {
+      console.error("Error: missing file or directory. Usage: exocomp test <dir|file.ts> [--diff] [--json]");
+      process.exit(2);
+    }
+    const checkDiff = args.includes("--diff");
+    const absTarget = resolve(targetPath);
+    const st = statSync(absTarget);
+    const files: string[] = st.isDirectory()
+      ? readdirSync(absTarget)
+          .filter((f) => f.endsWith(".ts") || f.endsWith(".js"))
+          .sort()
+          .map((f) => join(absTarget, f))
+      : [absTarget];
+
+    const eng = await loadExocompEngine(mode);
+    const results: Array<{ file: string; ok: boolean; ms: number; fuelUsed: number; value?: unknown; error?: string }> = [];
+    let passed = 0;
+    const tAll = performance.now();
+
+    for (const f of files) {
+      const code = readFileSync(f, "utf8");
+      const t0 = performance.now();
+      const env = eng.evalJs(code, fuel, maxMem);
+      const ms = Number((performance.now() - t0).toFixed(2));
+      let ok = env.status === "completed";
+      let error = ok ? undefined : `${env.kind ?? env.status}: ${env.message ?? ""}`;
+
+      if (ok && checkDiff) {
+        try {
+          const bodyOnly = stripTypeScriptTypes(`function __exo_main() {\n${code}\n}`, { mode: "transform" });
+          const rawV8 = new Function(`"use strict";\n${bodyOnly}\nreturn __exo_main();`)();
+          const v8Val = rawV8 === undefined ? { __exo: "undefined" } : JSON.parse(JSON.stringify(rawV8));
+          if (JSON.stringify(env.value) !== JSON.stringify(v8Val)) {
+            ok = false;
+            error = `V8 parity mismatch: exo=${JSON.stringify(env.value)} vs v8=${JSON.stringify(v8Val)}`;
+          }
+        } catch (err: any) {
+          ok = false;
+          error = `V8 error: ${String(err?.message ?? err)}`;
+        }
+      }
+      if (ok) passed += 1;
+      results.push({ file: f, ok, ms, fuelUsed: env.fuelUsed ?? 0, value: env.value, error });
+    }
+    eng.close();
+    const totalMs = Number((performance.now() - tAll).toFixed(1));
+    const report = { ok: passed === files.length, passed, failed: files.length - passed, total: files.length, diff: checkDiff, totalMs, results };
+    if (jsonOut) {
+      console.log(JSON.stringify(report));
+    } else {
+      for (const r of results) {
+        console.log(`${r.ok ? "PASS" : "FAIL"} ${r.file} (${r.ms}ms, ${r.fuelUsed} fuel)${r.error ? ` — ${r.error}` : ""}`);
+      }
+      console.log(`\nEXOCOMP TEST: ${passed}/${files.length} passed (${totalMs}ms${checkDiff ? ", V8 diff verified" : ""})`);
+    }
+    process.exit(passed === files.length ? 0 : 1);
   } else {
     console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);
     process.exit(2);
