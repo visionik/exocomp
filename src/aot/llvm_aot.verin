@@ -434,8 +434,51 @@ impl {
       if plan.varTypes[sl] != guard.VT_F64 {
         vtA = plan.varTypes[sl]
         elemB = vtA == guard.VT_F64_ARR ? 8 : (vtA == guard.VT_U8_ARR ? 1 : 4)
-        byteLen = plan.varStaticLen[sl] * elemB
-        if byteLen > 0 {
+        sLen = plan.varStaticLen[sl]
+        byteLen = sLen * elemB
+        if ast.kind[c] == parser.NK_ARRAY_LIT {
+          elOff = ast.a[c]
+          for ei in 0..sLen {
+            ev = emitExpr(ast, tbl, plan, ast.children[elOff + ei], sb, st, usedMath)
+            ep = reg(nextId(st))
+            sb.push("  "); sb.push(ep); sb.push(" = getelementptr inbounds double, ptr "); sb.push(slotPtr(sl)); sb.push(", i64 "); sb.push(builtins.formatNum(ei + 0.0)); sb.push("\n")
+            sb.push("  store double "); sb.push(ev); sb.push(", ptr "); sb.push(ep); sb.push("\n")
+          }
+        } else if ast.kind[c] == parser.NK_CALL {
+          if sLen > 0 {
+            fillArg = ast.children[ast.b[c]]
+            isExactZero = ast.kind[fillArg] == parser.NK_NUM_LIT && ast.numLo[ast.a[fillArg]] == 0 && ast.numHi[ast.a[fillArg]] == 0
+            if isExactZero {
+              usedMath[22] = 1
+              sb.push("  call void @llvm.memset.p0.i64(ptr ")
+              sb.push(slotPtr(sl))
+              sb.push(", i8 0, i64 ")
+              sb.push(builtins.formatNum(byteLen + 0.0))
+              sb.push(", i1 false)\n")
+            } else {
+              fv = emitExpr(ast, tbl, plan, fillArg, sb, st, usedMath)
+              idxP = reg(nextId(st))
+              lblH = "L" + builtins.formatNum(nextId(st) + 0.0)
+              lblB = "L" + builtins.formatNum(nextId(st) + 0.0)
+              lblX = "L" + builtins.formatNum(nextId(st) + 0.0)
+              iv = reg(nextId(st)); cmp = reg(nextId(st)); gp = reg(nextId(st)); nx = reg(nextId(st))
+              sb.push("  "); sb.push(idxP); sb.push(" = alloca i64\n")
+              sb.push("  store i64 0, ptr "); sb.push(idxP); sb.push("\n")
+              sb.push("  br label %"); sb.push(lblH); sb.push("\n")
+              sb.push(lblH); sb.push(":\n")
+              sb.push("  "); sb.push(iv); sb.push(" = load i64, ptr "); sb.push(idxP); sb.push("\n")
+              sb.push("  "); sb.push(cmp); sb.push(" = icmp slt i64 "); sb.push(iv); sb.push(", "); sb.push(builtins.formatNum(sLen + 0.0)); sb.push("\n")
+              sb.push("  br i1 "); sb.push(cmp); sb.push(", label %"); sb.push(lblB); sb.push(", label %"); sb.push(lblX); sb.push("\n")
+              sb.push(lblB); sb.push(":\n")
+              sb.push("  "); sb.push(gp); sb.push(" = getelementptr inbounds double, ptr "); sb.push(slotPtr(sl)); sb.push(", i64 "); sb.push(iv); sb.push("\n")
+              sb.push("  store double "); sb.push(fv); sb.push(", ptr "); sb.push(gp); sb.push("\n")
+              sb.push("  "); sb.push(nx); sb.push(" = add i64 "); sb.push(iv); sb.push(", 1\n")
+              sb.push("  store i64 "); sb.push(nx); sb.push(", ptr "); sb.push(idxP); sb.push("\n")
+              sb.push("  br label %"); sb.push(lblH); sb.push("\n")
+              sb.push(lblX); sb.push(":\n")
+            }
+          }
+        } else if byteLen > 0 {
           usedMath[22] = 1
           sb.push("  call void @llvm.memset.p0.i64(ptr ")
           sb.push(slotPtr(sl))

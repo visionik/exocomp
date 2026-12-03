@@ -333,13 +333,26 @@ impl {
     return 0
   }
 
-  fn matchNewTypedArr {
-    if (nodeId == parser.NO_NODE || ast.kind[nodeId] != parser.NK_NEW || ast.c[nodeId] != 1) { return -1 }
-    callee = ast.a[nodeId]
-    if (callee == parser.NO_NODE || ast.kind[callee] != parser.NK_IDENT) { return -1 }
-    cid = ast.a[callee]
-    if resolveSlotList(ast, vars, cid) >= 0 { return -1 }
-    argN = ast.children[ast.b[nodeId]]
+  pure fn isConstNumInit(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[]): bool {
+    if (nodeId == parser.NO_NODE) { return false }
+    k = ast.kind[nodeId]
+    if k == parser.NK_NUM_LIT { return true }
+    if k == parser.NK_UNARY && (ast.a[nodeId] == lexer.TK_MINUS || ast.a[nodeId] == lexer.TK_PLUS) {
+      sub = ast.b[nodeId]
+      if sub != parser.NO_NODE && ast.kind[sub] == parser.NK_NUM_LIT { return true }
+      if sub != parser.NO_NODE && ast.kind[sub] == parser.NK_IDENT && matchGlobalNumConst(ast, ast.a[sub]) != 0 { return true }
+      return false
+    }
+    if k == parser.NK_MEMBER { return matchMathConst(ast, nodeId, vars) != MC_NONE }
+    if k == parser.NK_IDENT {
+      if resolveModConst(ast, tbl, ast.a[nodeId]) >= 0 { return true }
+      if resolveSlotList(ast, vars, ast.a[nodeId]) >= 0 { return false }
+      return matchGlobalNumConst(ast, ast.a[nodeId]) != 0
+    }
+    return false
+  }
+
+  pure fn matchConstArrLenArg(ast: parser.AstPool, tbl: AotModTable, argN: int): int {
     if (argN == parser.NO_NODE) { return -1 }
     ak = ast.kind[argN]
     fv = -1.0
@@ -354,21 +367,60 @@ impl {
       return -1
     }
     if (fv < 0.0 || fv > 65536.0 || int(fv) + 0.0 != fv) { return -1 }
-    if astNameEqStr(ast, cid, "Float64Array") { return VT_F64_ARR }
-    if astNameEqStr(ast, cid, "Float32Array") { return VT_F32_ARR }
-    if astNameEqStr(ast, cid, "Int32Array") { return VT_I32_ARR }
-    if astNameEqStr(ast, cid, "Uint8Array") { return VT_U8_ARR }
+    return int(fv)
+  }
+
+  fn matchNewTypedArr {
+    if (nodeId == parser.NO_NODE) { return -1 }
+    k = ast.kind[nodeId]
+    if (k == parser.NK_NEW && ast.c[nodeId] == 1) {
+      callee = ast.a[nodeId]
+      if (callee == parser.NO_NODE || ast.kind[callee] != parser.NK_IDENT) { return -1 }
+      cid = ast.a[callee]
+      if resolveSlotList(ast, vars, cid) >= 0 { return -1 }
+      if matchConstArrLenArg(ast, tbl, ast.children[ast.b[nodeId]]) < 0 { return -1 }
+      if astNameEqStr(ast, cid, "Float64Array") { return VT_F64_ARR }
+      if astNameEqStr(ast, cid, "Float32Array") { return VT_F32_ARR }
+      if astNameEqStr(ast, cid, "Int32Array") { return VT_I32_ARR }
+      if astNameEqStr(ast, cid, "Uint8Array") { return VT_U8_ARR }
+      return -1
+    }
+    // Dense numeric JS array literal `[e0, e1, ...]` (<= 1024 const numeric elements, no holes/spreads)
+    if (k == parser.NK_ARRAY_LIT) {
+      elOff = ast.a[nodeId]
+      elLen = ast.b[nodeId]
+      if (elLen > 1024) { return -1 }
+      for i in 0..elLen {
+        if !isConstNumInit(ast, tbl, ast.children[elOff + i], vars) { return -1 }
+      }
+      return VT_F64_ARR
+    }
+    // Dense numeric `new Array(constLen).fill(constNum)`
+    if (k == parser.NK_CALL && ast.c[nodeId] == 1) {
+      cal = ast.a[nodeId]
+      if (cal == parser.NO_NODE || ast.kind[cal] != parser.NK_MEMBER || ast.c[cal] != 0 || ast.d[cal] != 0) { return -1 }
+      if !astNameEqStr(ast, ast.b[cal], "fill") { return -1 }
+      obj = ast.a[cal]
+      if (obj == parser.NO_NODE || ast.kind[obj] != parser.NK_NEW || ast.c[obj] != 1) { return -1 }
+      arrCtor = ast.a[obj]
+      if (arrCtor == parser.NO_NODE || ast.kind[arrCtor] != parser.NK_IDENT) { return -1 }
+      if !astNameEqStr(ast, ast.a[arrCtor], "Array") || resolveSlotList(ast, vars, ast.a[arrCtor]) >= 0 { return -1 }
+      if matchConstArrLenArg(ast, tbl, ast.children[ast.b[obj]]) < 0 { return -1 }
+      fillArg = ast.children[ast.b[nodeId]]
+      if !isConstNumInit(ast, tbl, fillArg, vars) { return -1 }
+      return VT_F64_ARR
+    }
     return -1
   }
 
   fn newTypedArrLen {
-    argN = ast.children[ast.b[nodeId]]
-    if (ast.kind[argN] == parser.NK_NUM_LIT) {
-      nIdx = ast.a[argN]
-      return int(f64.fromHalves(ast.numLo[nIdx], ast.numHi[nIdx]))
+    k = ast.kind[nodeId]
+    if (k == parser.NK_ARRAY_LIT) { return ast.b[nodeId] }
+    if (k == parser.NK_CALL) {
+      obj = ast.a[ast.a[nodeId]]
+      return matchConstArrLenArg(ast, tbl, ast.children[ast.b[obj]])
     }
-    ci = resolveModConst(ast, tbl, ast.a[argN])
-    return int(f64.fromHalves(tbl.constLo[ci], tbl.constHi[ci]))
+    return matchConstArrLenArg(ast, tbl, ast.children[ast.b[nodeId]])
   }
 
   fn matchStaticArrLen {

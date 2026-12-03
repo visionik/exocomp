@@ -924,6 +924,30 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(statsDoc.totalEvals, 1);
     assert.equal(statsDoc.tier0Evals, 1);
 
+    // 28. `exocomp profile` unified Tier 0 / Tier 1 AOT+SIMD / V8 parity & speedup profiler
+    const profCode = `const a = new Array(256).fill(1.5); let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s;`;
+    const profJson = JSON.parse(
+      execFileSync(process.execPath, [CLI, "profile", "-e", profCode, "--iters", "3", "--compare-v8", "--json"], {
+        encoding: "utf8",
+      }),
+    );
+    assert.equal(profJson.status, "completed");
+    assert.equal(profJson.caps, "none");
+    assert.equal(profJson.value, 384);
+    assert.ok(profJson.tier0.fuelUsed > 0);
+    assert.equal(profJson.tier1.eligible, true);
+    assert.equal(profJson.tier1.simd, true);
+    assert.ok(profJson.tier1.wasmBytes > 0);
+    assert.equal(profJson.v8.parity, true);
+    assert.ok(profJson.v8.tier1SpeedupVsV8 > 0);
+    const profHuman = execFileSync(process.execPath, [CLI, "profile", "-e", profCode, "--iters", "2", "--compare-v8"], {
+      encoding: "utf8",
+    });
+    assert.match(profHuman, /EXOCOMP PROFILE/);
+    assert.match(profHuman, /Tier 1 WASM \+ 128-bit SIMD/);
+    assert.match(profHuman, /parity=OK/);
+    assert.ok(bashComp.includes("profile"));
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {
