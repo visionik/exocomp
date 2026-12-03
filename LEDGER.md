@@ -5,10 +5,10 @@
 
 | Stage | Count | Default |
 |---|---:|---|
-| **Accretive** (proven, live) | 17 | `true` |
-| **Banked** (folded into core) | 12 | core |
+| **Accretive** (proven, live) | 16 | `true` |
+| **Banked** (folded into core) | 15 | core |
 | **Open Bets** (testing) | 0 | `false` |
-| **Dilutive** (rejected tombstones) | 8 | `false` |
+| **Dilutive** (rejected tombstones) | 9 | `false` |
 
 ## Unit Economics Scorecard
 
@@ -24,14 +24,11 @@
 | Objective | `compileMs` | lower | Verin + LLVM native build compile latency |
 | Objective | `dxAxScore` | higher | Automated DX/AX/CLI capability & ergonomics scorecard (0..100) |
 
-## Accretive (Live Defaults) (17)
+## Accretive (Live Defaults) (16)
 
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `parserPrattAndZeroAllocFrontend` | benchMs, p95EvalUs, parityPassRate | Code simplification & frontend speedup: deleted 126 net LOC in src/parser.verin (12 recursive precedence functions -> 1 Pratt loop), zero-alloc matchKeyword in src/lexer.verin, zero-alloc internSlice in src/ir.verin. Paired n=15: lexerHeavy 12.67->11.36ms (-10.4%), compileMs 61451->59608ms (-3.0%, -77KB LLVM IR), p95Us -2.5%, Native -1.3%, overall benchMs 60.0->59.8ms (-0.2%, non-inferior), parity 100%. |
-| `vmColdArmsOutline` | benchMs, compileMs, p95EvalUs, parityPassRate | Outlined pushTrapFrame, findProtoAccessor, execHasPropObj, execSuperGet (~250 lines & 18 duplicated trap/accessor/sort frame-push loops removed from vm.executeWithTools; LLVM IR -547KB). Paired n=15 vs Cycle 5: LLVM Native 19.45->18.07ms (-7.1%, p=0.0035, CI95 [-2.22,-0.54]ms, new record!), compileMs 61451->55662ms (-9.4%), benchMs 60.0->58.4ms (-2.5%, Fast -0.3%), parity 100%. |
-| `distPackagingCAbiAndTestCache` | dxAxScore, parityPassRate | test/dist.test.ts PASS: npm run build:dist emits self-contained dist/exocomp.wasm (1003KB), dist/libexocomp.a (3538KB), dist/exocomp.h + verin_rt.h, and manifest.json; C11 FFI host binary links & runs TS natively with 0 ambient OS syscalls. Added content-addressed runner cache in test/diff-harness.ts (bypassed via noCache:true in bench.ts). |
 | `vmDeepColdOutlinePhase2` | benchMs, compileMs, p95EvalUs, parityPassRate | Outlined handleCallbackReturn (-179 lines from OP_RETURN) and execNativeTrampoline (-370 lines from OP_CALL); -549 lines from vm.executeWithTools & -247KB LLVM IR. Paired n=15 vs Cycle 6: benchMs 58.45->55.75ms (-4.6%, p=0.0361, CI95 [-5.18,-0.20]ms; Fast WASM 40.37->38.23ms -5.3%, Native 18.07->17.53ms -3.0%, p95Us -7.8%), compileMs 55662->52906ms (-5.0%), parity 100%. |
 | `exocompReplAndTestCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=928.5ms): added interactive multi-turn strict-TS `exocomp repl` (:check/:inspect/:aot/:fuel/:reset/:quit) and `exocomp test <dir\|file> [--diff] [--json]`. |
 | `irCallDstReuseAndLoopHoist` | benchMs, p95EvalUs, parityPassRate | Clean back-to-back A/B paired n=15 (warmup=3) vs Cycle 7: benchMs 56.68->55.17ms (-2.7%, p=0.00124, CI95 [-2.31,-0.71]ms; Fast WASM 38.60->37.96ms -1.7%, Native 18.09->17.22ms -4.8%), arithLoop 8.32->7.41ms (-10.9%), mapSetJson -9.1%, compileMs 53.2->53.4s (+0.4%), parity 100%. |
@@ -45,8 +42,10 @@
 | `exocompSchemaAndAgentDtsCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=921.6ms, benchP50=0.928ms): verified `exocomp dts` generates nested TypeScript `declare const tools` declarations from static SPEC 5.2 tool manifest and refreshed README.md with verified benchmarks & 16 CLI commands. |
 | `regexNfaPrefilterAndZeroSlotTest` | benchMs, p95EvalUs, parityPassRate | Back-to-back A/B n=15 (warmup=3): 2KB log scan + ReDoS x40 4.627->3.926ms (-15.2%, p<0.0001), 3-engine ReDoS (a+)+b x35 28.63->17.58ms (-38.6%), full 8-workload benchMs 52.15->51.33ms (-1.6%; Fast -1.5%, Native -1.8%, p95Us -3.0%, compileMs +0.2%), parity 100%. |
 | `exocompHttpServeSandboxCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=916.9ms, benchP50=0.868ms): verified `exocomp serve --port 0` endpoints GET /health and POST /eval (200 & 422 ForbiddenConstruct), /snapshot, and /resume end-to-end with caps: none. |
+| `phase5AotUint8AndFloat32Kernels` | benchMs, parityPassRate | test/phase5-aot.test.ts 6/6 PASS: pure-Verin WASM 1.0 AOT (435B .wasm, byte-identical Safe==Fast) achieves 1,942x speedup over Tier 0 VM on Float32Array reluDotF32(256) (6.855ms->0.003530ms) with 100% V8/VM/LLVM clang -O3 parity on both Uint8Array xorChecksumU8 and Float32Array reluDotF32; zero edits to Tier 0 VM/arena/IR. |
+| `exocompEmbeddingSdkAndAgentLoop` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified createExocompSandbox() eval, forbidden-construct rejection, direct instantiateWasmAot() with Float64Array linear memory, 2-turn parallel Promise.all runAgent() loop (3 tool calls, 2 EXOC snapshots), and SPEC 5.2 pre-execution UnauthorizedTool denial. |
 
-## Banked (Permanent Core) (12)
+## Banked (Permanent Core) (15)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -62,12 +61,15 @@
 | `phase5TsGuidedWasmAndLlvmAot` | benchMs, parityPassRate | BANKED (proven across 7 cycles): test/phase5-aot.test.ts PASS: pure-Verin WASM 1.0 AOT emits 507B .wasm (byte-identical Safe==Fast) achieving 550x-926x speedup over Tier 0 VM with 100% V8/VM parity + sound Tier 0 fallback; LLVM IR passes opt -passes=verify & clang -O3 parity. |
 | `differentialAstFuzzer200` | parityPassRate | BANKED (proven across 7 cycles): test/fuzz.test.ts 210/210 seeded programs PASS 4-way (Safe == Fast == Native == V8); caught & fixed 2 real IR compiler bugs in src/ir.verin. |
 | `exocompAotAndDiffCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): exocomp aot (wasm/llvm + --out + WebAssembly.instantiate), exocomp diff (Exocomp vs V8), and --stdio aot op. |
+| `parserPrattAndZeroAllocFrontend` | benchMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): deleted 126 net LOC in src/parser.verin (12 recursive precedence functions -> 1 Pratt loop), zero-alloc matchKeyword & internSlice; lexerHeavy -10.4%, compileMs -3.0% (-77KB LLVM IR), parity 100%. |
+| `vmColdArmsOutline` | benchMs, compileMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): outlined pushTrapFrame, findProtoAccessor, execHasPropObj, execSuperGet (-547KB LLVM IR); LLVM Native -7.1% (p=0.0035), compileMs -9.4%, parity 100%. |
+| `distPackagingCAbiAndTestCache` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/dist.test.ts PASS: self-contained dist/exocomp.wasm (~1MB), dist/libexocomp.a (~3.6MB), dist/exocomp.h + verin_rt.h, C11 FFI host link & 0 ambient OS syscalls. |
 
 ## Open Bets (Opt-in) (0)
 
 _None._
 
-## Dilutive (Rejected Tombstones) (8)
+## Dilutive (Rejected Tombstones) (9)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -79,3 +81,4 @@ _None._
 | `irConstHashSkipDeadSelfAndZeroLocalsOnly` | benchMs, p95EvalUs, parityPassRate | REVERTED: while proxyTraps improved -3.6% (8.42->8.12ms), allocating/zeroing a 2KB constBuckets=u32[512] hash table per compile plus adding an extra mod.fnLocalCount load in OP_CALL offset the win (paired n=15 vs Cycle 10: benchMs 52.41->52.48ms, +0.13%, p=0.9228; Fast +0.2%, Native -0.1%, polyShapes +5.4%, lexerHeavy +1.6%). Lesson: linear scan over <100 contiguous constants beats a 2KB hash table per compile. |
 | `vmCallClosureFastPathAndColdOutline` | benchMs, compileMs, p95EvalUs, parityPassRate | REVERTED: adding 3 more `var a: arena.Arena` + 15-array outlined call sites inside the main dispatch loop forced Verin to spill/writeback the 100-field Arena struct across call boundaries, regressing paired n=15 benchMs 52.41->63.79ms (+21.7%, p=0.000011; Fast +21.7%, Native +21.7%) and compileMs 56705->70686ms (+24.7%). Lesson: NEVER add new `var Arena` + multi-array outlined call sites inside vm.executeWithTools. |
 | `irDeadSelfSkipUpvalSmiAndCompactArena` | benchMs, p95EvalUs, parityPassRate | REVERTED: initial Arena cap=128 caused an extra internBuckets rehash on mapSetJson (5.90->7.68ms), and even pure IR/Scope back-to-back A/B (n=15, warmup=3) regressed vs Cycle 10 main (50.67->54.90ms, +8.34%, p=0.000097; Fast +6.8%, Native +11.6%, compileMs +5.2%). Reverted cleanly to keep Cycle 10's 50.67ms record intact. |
+| `zeroAllocBuiltinLookupsAndSinglePassJson` | benchMs, p95EvalUs, parityPassRate | REVERTED: while proxyTraps improved -5.7% (8.90->8.39ms) and compileMs dropped -5.0%..-6.2%, passing `sb: any` into per-byte appendJsonEscapedByte and cross-unit Arena.strEqLit value-copies made overall back-to-back A/B n=15 slightly slower/inconclusive (53.59->54.05ms +0.9% p=0.53; refined 53.86->54.78ms +1.7% p=0.32). Reverted cleanly. |

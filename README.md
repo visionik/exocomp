@@ -79,7 +79,31 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
 **Phase 5 Tier 1 WebAssembly 1.0 AOT Speedups (over Tier 0 VM, 100% V8/LLVM parity):**
 - `arithLoop(4000) + fib(20)`: `60.4 ms -> 0.109 ms` (**`552x–850x`**, 507B `.wasm`)
 - Cross-function prime sieve (`isPrime` + `Math.sqrt` + `break`/`continue`): `3.88 ms -> 0.00388 ms` (**`999x–1,785x`**, 726B `.wasm`)
-- `Float64Array` vector dot product (`dot(256)` in linear memory): `9.80 ms -> 0.00276 ms` (**`3,552x`**, 448B `.wasm`)
+- `Float64Array` vector dot product (`dot(256)` in linear memory): `9.80 ms -> 0.00276 ms` (**`3,552x–5,017x`**, 448B `.wasm`)
+- `Float32Array` ReLU+dot & `Uint8Array` XOR checksum (`reluDotF32(256)`): `6.86 ms -> 0.00353 ms` (**`1,942x`**, 435B `.wasm`)
+
+## TypeScript Embedding SDK
+
+```ts
+import { createExocompSandbox } from "./src/sdk.ts";
+
+const sandbox = await createExocompSandbox();
+const res = await sandbox.runAgent(
+  `
+    const [price, tax] = await Promise.all([
+      tools.pricing.getBase("SKU-1"),
+      tools.pricing.getTaxRate("CA"),
+    ]);
+    return price * (1 + tax);
+  `,
+  {
+    "pricing.getBase": async () => 100,
+    "pricing.getTaxRate": async () => 0.08,
+  },
+);
+// res = { status: "completed", value: 108, turns: 1, toolCalls: 2, snapshots: [...] }
+sandbox.close();
+```
 
 ## Testing & Distribution Packaging
 

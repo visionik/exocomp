@@ -567,3 +567,140 @@ int main(void) {
   );
   assert.ok(speedup > 100, `Expected >100x TypedArray AOT speedup over Tier 0 VM, got ${speedup.toFixed(1)}x`);
 });
+
+test("Phase 5F: Uint8Array & Float32Array AOT Kernels (checksum + f32 ReLU/dot across WASM, LLVM clang -O3, VM & V8)", async () => {
+  const U8_F32_TS = `
+function xorChecksumU8(buf: Uint8Array, n: number): number {
+  let acc: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    const b: number = buf[i];
+    acc = (acc * 31 + b) & 65535;
+    buf[i] = b ^ 170;
+  }
+  return acc;
+}
+
+function reluDotF32(a: Float32Array, b: Float32Array, n: number): number {
+  let sum: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    const v: number = a[i] > 0 ? a[i] : 0;
+    a[i] = v;
+    sum += v * b[i];
+  }
+  return sum;
+}
+`;
+
+  const safeWasm = JSON.parse(String(safeM.view("aotCompileJs", U8_F32_TS, "wasm")));
+  const fastWasm = JSON.parse(String(fastM.view("aotCompileJs", U8_F32_TS, "wasm")));
+  assert.equal(safeWasm.status, "completed");
+  assert.equal(safeWasm.usesMemory, true);
+  assert.equal(safeWasm.wasmHex, fastWasm.wasmHex);
+  assert.deepEqual(
+    safeWasm.exported.map((e: any) => e.name),
+    ["xorChecksumU8", "reluDotF32"]
+  );
+
+  const wasmBytes = Buffer.from(safeWasm.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+
+  const N = 256;
+  const offU8 = 0;
+  const offF32A = 512;
+  const offF32B = 512 + N * 4;
+  const u8 = new Uint8Array(mem.buffer, offU8, N);
+  const f32A = new Float32Array(mem.buffer, offF32A, N);
+  const f32B = new Float32Array(mem.buffer, offF32B, N);
+  for (let i = 0; i < N; i++) {
+    u8[i] = (i * 37 + 11) & 255;
+    f32A[i] = (i % 5) - 2; // exact in f32
+    f32B[i] = (i % 4) * 0.5; // exact in f32
+  }
+
+  const aotChk = exp.xorChecksumU8(offU8, N);
+  const aotDot = exp.reluDotF32(offF32A, offF32B, N);
+  const aotU8Last = u8[N - 1];
+  const aotF32First = f32A[0];
+
+  const driverJs = `
+    ${U8_F32_TS}
+    const N = ${N};
+    const u8 = new Uint8Array(N);
+    const a = new Float32Array(N);
+    const b = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      u8[i] = (i * 37 + 11) & 255;
+      a[i] = (i % 5) - 2;
+      b[i] = (i % 4) * 0.5;
+    }
+    const chk = xorChecksumU8(u8, N);
+    const dot = reluDotF32(a, b, N);
+    return { chk, dot, u8Last: u8[N - 1], f32First: a[0] };
+  `;
+  const v8Res = new Function(driverJs.replace(/:\s*(number|Uint8Array|Float32Array)/g, ""))();
+  const vmEnv = JSON.parse(String(fastM.view("evalJs", driverJs, 10_000_000, 4 * 1024 * 1024)));
+  assert.equal(vmEnv.status, "completed");
+
+  assert.equal(aotChk, v8Res.chk);
+  assert.equal(aotDot, v8Res.dot);
+  assert.equal(aotU8Last, v8Res.u8Last);
+  assert.equal(aotF32First, v8Res.f32First);
+  assert.equal(aotChk, vmEnv.value.chk);
+  assert.equal(aotDot, vmEnv.value.dot);
+  assert.equal(aotU8Last, vmEnv.value.u8Last);
+
+  // Verify LLVM IR + clang -O3 native execution parity
+  const llvmOut = JSON.parse(String(fastM.view("aotCompileJs", U8_F32_TS, "llvm")));
+  assert.equal(llvmOut.status, "completed");
+  assert.match(llvmOut.llvmIr, /getelementptr inbounds i8/);
+  assert.match(llvmOut.llvmIr, /getelementptr inbounds float/);
+  const llPath = join(tmpDir, "u8f32.ll");
+  const drvPath = join(tmpDir, "u8f32_drv.c");
+  const binPath = join(tmpDir, "u8f32_bin");
+  writeFileSync(llPath, llvmOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(
+    drvPath,
+    `#include <stdio.h>
+#include <stdint.h>
+extern double exo_aot_xorChecksumU8(uint8_t* buf, double n);
+extern double exo_aot_reluDotF32(float* a, float* b, double n);
+int main(void) {
+  uint8_t u8[${N}];
+  float a[${N}], b[${N}];
+  for (int i = 0; i < ${N}; i++) {
+    u8[i] = (uint8_t)((i * 37 + 11) & 255);
+    a[i] = (float)((i % 5) - 2);
+    b[i] = (float)((i % 4) * 0.5);
+  }
+  double chk = exo_aot_xorChecksumU8(u8, ${N}.0);
+  double dot = exo_aot_reluDotF32(a, b, ${N}.0);
+  printf("%.0f,%.1f,%u,%.1f\\n", chk, dot, (unsigned)u8[${N - 1}], a[0]);
+  return 0;
+}
+`,
+    "utf8"
+  );
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  const nativeOut = execFileSync(binPath, { encoding: "utf8" }).trim();
+  const expectedNative = `${v8Res.chk},${v8Res.dot.toFixed(1)},${v8Res.u8Last},${v8Res.f32First.toFixed(1)}`;
+  assert.equal(nativeOut, expectedNative);
+
+  const t0Vm = performance.now();
+  for (let i = 0; i < 10; i++) {
+    JSON.parse(String(fastM.view("evalJs", driverJs, 10_000_000, 4 * 1024 * 1024)));
+  }
+  const vmMs = (performance.now() - t0Vm) / 10;
+  const t0Aot = performance.now();
+  for (let i = 0; i < 5000; i++) {
+    exp.reluDotF32(offF32A, offF32B, N);
+  }
+  const aotMs = (performance.now() - t0Aot) / 5000;
+  const speedup = vmMs / Math.max(aotMs, 0.00001);
+  console.log(
+    `  [Phase 5F U8/F32 AOT] Tier0 VM=${vmMs.toFixed(3)}ms, Tier1 WASM AOT reluDotF32(256)=${aotMs.toFixed(6)}ms (${speedup.toFixed(0)}x speedup, ${wasmBytes.length}B .wasm)`
+  );
+  assert.ok(speedup > 100, `Expected >100x U8/F32 AOT speedup over Tier 0 VM, got ${speedup.toFixed(1)}x`);
+});

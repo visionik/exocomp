@@ -53,10 +53,54 @@ impl {
     idxF = emitExpr(ast, tbl, plan, idxNode, sb, st, usedMath)
     idxI = reg(nextId(st))
     gep = reg(nextId(st))
-    elemTy = plan.varTypes[arrSlot] == guard.VT_F64_ARR ? "double" : "i32"
+    vt = plan.varTypes[arrSlot]
+    elemTy = vt == guard.VT_F64_ARR ? "double" : (vt == guard.VT_I32_ARR ? "i32" : (vt == guard.VT_U8_ARR ? "i8" : "float"))
     sb.push("  "); sb.push(idxI); sb.push(" = fptosi double "); sb.push(idxF); sb.push(" to i64\n")
     sb.push("  "); sb.push(gep); sb.push(" = getelementptr inbounds "); sb.push(elemTy); sb.push(", ptr "); sb.push(paramReg(arrSlot)); sb.push(", i64 "); sb.push(idxI); sb.push("\n")
     return gep
+  }
+
+  fn emitLlvmTypedLoad(vt: int, gep: str, sb: any, st: i32[]): str {
+    if vt == guard.VT_F64_ARR {
+      r = reg(nextId(st))
+      sb.push("  "); sb.push(r); sb.push(" = load double, ptr "); sb.push(gep); sb.push("\n")
+      return r
+    }
+    if vt == guard.VT_I32_ARR {
+      iv = reg(nextId(st)); rv = reg(nextId(st))
+      sb.push("  "); sb.push(iv); sb.push(" = load i32, ptr "); sb.push(gep); sb.push("\n")
+      sb.push("  "); sb.push(rv); sb.push(" = sitofp i32 "); sb.push(iv); sb.push(" to double\n")
+      return rv
+    }
+    if vt == guard.VT_U8_ARR {
+      bv = reg(nextId(st)); rv = reg(nextId(st))
+      sb.push("  "); sb.push(bv); sb.push(" = load i8, ptr "); sb.push(gep); sb.push("\n")
+      sb.push("  "); sb.push(rv); sb.push(" = uitofp i8 "); sb.push(bv); sb.push(" to double\n")
+      return rv
+    }
+    fv = reg(nextId(st)); rv = reg(nextId(st))
+    sb.push("  "); sb.push(fv); sb.push(" = load float, ptr "); sb.push(gep); sb.push("\n")
+    sb.push("  "); sb.push(rv); sb.push(" = fpext float "); sb.push(fv); sb.push(" to double\n")
+    return rv
+  }
+
+  fn emitLlvmTypedStore(vt: int, res: str, gep: str, sb: any, st: i32[]) {
+    if vt == guard.VT_F64_ARR {
+      sb.push("  store double "); sb.push(res); sb.push(", ptr "); sb.push(gep); sb.push("\n")
+    } else if vt == guard.VT_I32_ARR {
+      si = reg(nextId(st))
+      sb.push("  "); sb.push(si); sb.push(" = fptosi double "); sb.push(res); sb.push(" to i32\n")
+      sb.push("  store i32 "); sb.push(si); sb.push(", ptr "); sb.push(gep); sb.push("\n")
+    } else if vt == guard.VT_U8_ARR {
+      si = reg(nextId(st)); sb8 = reg(nextId(st))
+      sb.push("  "); sb.push(si); sb.push(" = fptosi double "); sb.push(res); sb.push(" to i32\n")
+      sb.push("  "); sb.push(sb8); sb.push(" = trunc i32 "); sb.push(si); sb.push(" to i8\n")
+      sb.push("  store i8 "); sb.push(sb8); sb.push(", ptr "); sb.push(gep); sb.push("\n")
+    } else {
+      sf = reg(nextId(st))
+      sb.push("  "); sb.push(sf); sb.push(" = fptrunc double "); sb.push(res); sb.push(" to float\n")
+      sb.push("  store float "); sb.push(sf); sb.push(", ptr "); sb.push(gep); sb.push("\n")
+    }
   }
 
   fn emitExpr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[], usedMath: u8[]): str {
@@ -79,16 +123,7 @@ impl {
     if k == parser.NK_MEMBER {
       arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
       gep = emitGep(ast, tbl, plan, arrSl, b, sb, st, usedMath)
-      if plan.varTypes[arrSl] == guard.VT_F64_ARR {
-        r = reg(nextId(st))
-        sb.push("  "); sb.push(r); sb.push(" = load double, ptr "); sb.push(gep); sb.push("\n")
-        return r
-      }
-      iv = reg(nextId(st))
-      rv = reg(nextId(st))
-      sb.push("  "); sb.push(iv); sb.push(" = load i32, ptr "); sb.push(gep); sb.push("\n")
-      sb.push("  "); sb.push(rv); sb.push(" = sitofp i32 "); sb.push(iv); sb.push(" to double\n")
-      return rv
+      return emitLlvmTypedLoad(plan.varTypes[arrSl], gep, sb, st)
     }
     if k == parser.NK_UNARY {
       v = emitExpr(ast, tbl, plan, b, sb, st, usedMath)
@@ -128,31 +163,17 @@ impl {
     if k == parser.NK_ASSIGN {
       if ast.kind[b] == parser.NK_MEMBER {
         arrSl = guard.resolveVarSlot(ast, plan, ast.a[ast.a[b]])
+        vt = plan.varTypes[arrSl]
         gep = emitGep(ast, tbl, plan, arrSl, ast.b[b], sb, st, usedMath)
         rhs = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
         res = rhs
         if a != lexer.TK_ASSIGN {
-          oldV = ""
-          if plan.varTypes[arrSl] == guard.VT_F64_ARR {
-            oldV = reg(nextId(st))
-            sb.push("  "); sb.push(oldV); sb.push(" = load double, ptr "); sb.push(gep); sb.push("\n")
-          } else {
-            oi = reg(nextId(st))
-            oldV = reg(nextId(st))
-            sb.push("  "); sb.push(oi); sb.push(" = load i32, ptr "); sb.push(gep); sb.push("\n")
-            sb.push("  "); sb.push(oldV); sb.push(" = sitofp i32 "); sb.push(oi); sb.push(" to double\n")
-          }
+          oldV = emitLlvmTypedLoad(vt, gep, sb, st)
           res = reg(nextId(st))
           opS = a == lexer.TK_PLUSEQ ? "fadd" : (a == lexer.TK_MINUSEQ ? "fsub" : (a == lexer.TK_STAREQ ? "fmul" : "fdiv"))
           sb.push("  "); sb.push(res); sb.push(" = "); sb.push(opS); sb.push(" double "); sb.push(oldV); sb.push(", "); sb.push(rhs); sb.push("\n")
         }
-        if plan.varTypes[arrSl] == guard.VT_F64_ARR {
-          sb.push("  store double "); sb.push(res); sb.push(", ptr "); sb.push(gep); sb.push("\n")
-        } else {
-          si = reg(nextId(st))
-          sb.push("  "); sb.push(si); sb.push(" = fptosi double "); sb.push(res); sb.push(" to i32\n")
-          sb.push("  store i32 "); sb.push(si); sb.push(", ptr "); sb.push(gep); sb.push("\n")
-        }
+        emitLlvmTypedStore(vt, res, gep, sb, st)
         return res
       }
       sl = guard.resolveVarSlot(ast, plan, ast.a[b])

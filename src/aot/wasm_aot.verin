@@ -74,14 +74,46 @@ impl {
   /// Emit i32 byte address `baseOffset + (i32(idx) << shift)` onto the WASM stack.
   fn emitElemAddr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, arrSlot: int, idxNode: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int): int {
     vt = plan.varTypes[arrSlot]
-    shift = vt == guard.VT_F64_ARR ? 3 : 2
+    shift = vt == guard.VT_F64_ARR ? 3 : (vt == guard.VT_U8_ARR ? 0 : 2)
     buf.push(32); pushUleb(buf, arrSlot) // local.get $arr (i32 byte offset)
     emitExpr(ast, tbl, plan, fnIdx, idxNode, buf, tmpSlot, tmpAddrSlot)
     emitToI32(buf)
-    buf.push(65); buf.push(shift) // i32.const 3 or 2
-    buf.push(116)                 // 0x74 i32.shl
-    buf.push(106)                 // 0x6A i32.add
+    if shift > 0 {
+      buf.push(65); buf.push(shift) // i32.const 3 or 2
+      buf.push(116)                 // 0x74 i32.shl
+    }
+    buf.push(106)                   // 0x6A i32.add
     return vt
+  }
+
+  pure fn emitTypedLoad(buf: u8[], vt: int) {
+    if vt == guard.VT_F64_ARR {
+      buf.push(43); buf.push(3); buf.push(0) // 0x2B f64.load align=3 offset=0
+    } else if vt == guard.VT_I32_ARR {
+      buf.push(40); buf.push(2); buf.push(0) // 0x28 i32.load align=2 offset=0
+      emitBoolToF64(buf)                     // 0xB7 f64.convert_i32_s
+    } else if vt == guard.VT_U8_ARR {
+      buf.push(45); buf.push(0); buf.push(0) // 0x2D i32.load8_u align=0 offset=0
+      buf.push(184)                          // 0xB8 f64.convert_i32_u
+    } else {
+      buf.push(42); buf.push(2); buf.push(0) // 0x2A f32.load align=2 offset=0
+      buf.push(187)                          // 0xBB f64.promote_f32
+    }
+  }
+
+  pure fn emitTypedStore(buf: u8[], vt: int) {
+    if vt == guard.VT_F64_ARR {
+      buf.push(57); buf.push(3); buf.push(0) // 0x39 f64.store align=3 offset=0
+    } else if vt == guard.VT_I32_ARR {
+      emitToI32(buf)
+      buf.push(54); buf.push(2); buf.push(0) // 0x36 i32.store align=2 offset=0
+    } else if vt == guard.VT_U8_ARR {
+      emitToI32(buf)
+      buf.push(58); buf.push(0); buf.push(0) // 0x3A i32.store8 align=0 offset=0
+    } else {
+      buf.push(182)                          // 0xB6 f32.demote_f64
+      buf.push(56); buf.push(2); buf.push(0) // 0x38 f32.store align=2 offset=0
+    }
   }
 
   fn emitExpr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int) {
@@ -106,12 +138,7 @@ impl {
     if k == parser.NK_MEMBER {
       arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
       vt = emitElemAddr(ast, tbl, plan, fnIdx, arrSl, b, buf, tmpSlot, tmpAddrSlot)
-      if vt == guard.VT_F64_ARR {
-        buf.push(43); buf.push(3); buf.push(0) // 0x2B f64.load align=3 offset=0
-      } else {
-        buf.push(40); buf.push(2); buf.push(0) // 0x28 i32.load align=2 offset=0
-        emitBoolToF64(buf)                     // 0xB7 f64.convert_i32_s
-      }
+      emitTypedLoad(buf, vt)
       return
     }
     if k == parser.NK_UNARY {
@@ -158,12 +185,7 @@ impl {
           emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
         } else {
           buf.push(32); pushUleb(buf, tmpAddrSlot)
-          if vt == guard.VT_F64_ARR {
-            buf.push(43); buf.push(3); buf.push(0) // f64.load
-          } else {
-            buf.push(40); buf.push(2); buf.push(0) // i32.load
-            emitBoolToF64(buf)
-          }
+          emitTypedLoad(buf, vt)
           emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
           if a == lexer.TK_PLUSEQ { buf.push(160) }
           else if a == lexer.TK_MINUSEQ { buf.push(161) }
@@ -171,12 +193,7 @@ impl {
           else { buf.push(163) }
         }
         buf.push(34); pushUleb(buf, tmpSlot) // local.tee $tmpSlot (save expression result)
-        if vt == guard.VT_F64_ARR {
-          buf.push(57); buf.push(3); buf.push(0) // 0x39 f64.store align=3 offset=0
-        } else {
-          emitToI32(buf)
-          buf.push(54); buf.push(2); buf.push(0) // 0x36 i32.store align=2 offset=0
-        }
+        emitTypedStore(buf, vt)
         buf.push(32); pushUleb(buf, tmpSlot) // return stored f64 value
         return
       }
