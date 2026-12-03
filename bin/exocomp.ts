@@ -12,6 +12,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
 import { createInterface } from "node:readline";
 import { dirname, join, resolve } from "node:path";
@@ -202,6 +203,7 @@ Usage:
   exocomp snapshot <file.ts|-e 'code'>     Run to tool suspension & write SPEC 12 EXOC .exoc snapshot
   exocomp resume <snap.exoc> [options]     Verify SHA-256 & resume a suspended .exoc snapshot
   exocomp dts <file.ts|-e 'code'>          Generate TypeScript ambient tools .d.ts from SPEC 5.2 manifest
+  exocomp serve [--port 8787] [options]    Local HTTP JSON Code Mode sandbox server (caps: none)
   exocomp doctor [--json]                  Verify runtime, toolchain, security gate, NFA & WASM AOT
   exocomp --stdio [options]                Persistent CORE-style NDJSON Code Mode protocol
   exocomp --mcp [options]                  Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
@@ -212,6 +214,8 @@ Options:
   --iters <n>         Benchmark iterations for 'bench' command (default: 20)
   --target wasm|llvm  AOT output target for 'aot' command (default: wasm)
   --results <json>    JSON array of host tool results for 'snapshot' / 'resume'
+  --port <n>          HTTP port for 'serve' (default: 8787; 0 for ephemeral)
+  --host <addr>       HTTP bind host for 'serve' (default: 127.0.0.1)
   --out <path>        Write emitted .wasm, .ll, or .exoc binary to disk
   --engine fast|safe  Select Fast i64 WASM (default) or Safe WASM engine
   --json              Emit SPEC Section 13.2 compact JSON envelope
@@ -1235,6 +1239,121 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       process.stdout.write(dts);
     }
     process.exit(0);
+  } else if (cmd === "serve") {
+    const portIdx = args.indexOf("--port");
+    const port = portIdx >= 0 && portIdx + 1 < args.length ? Number(args[portIdx + 1]) : 8787;
+    if (!Number.isFinite(port) || port < 0 || port > 65535) {
+      console.error("Error: invalid --port value (expected 0..65535).");
+      process.exit(2);
+    }
+    const hostIdx = args.indexOf("--host");
+    const host = hostIdx >= 0 && hostIdx + 1 < args.length ? args[hostIdx + 1]! : "127.0.0.1";
+
+    const eng = await loadExocompEngine(mode);
+    let evals = 0;
+    let totalFuel = 0;
+
+    const readJsonBody = (req: any): Promise<any> =>
+      new Promise((resolveBody, rejectBody) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        req.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > 1024 * 1024) {
+            rejectBody(new Error("Payload too large (>1MB)"));
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        req.on("end", () => {
+          try {
+            const raw = Buffer.concat(chunks).toString("utf8").trim();
+            resolveBody(raw ? JSON.parse(raw) : {});
+          } catch {
+            rejectBody(new Error("Invalid JSON body"));
+          }
+        });
+        req.on("error", rejectBody);
+      });
+
+    const sendJson = (res: any, status: number, payload: unknown) => {
+      const body = JSON.stringify(payload);
+      res.writeHead(status, {
+        "content-type": "application/json; charset=utf-8",
+        "content-length": Buffer.byteLength(body),
+      });
+      res.end(body);
+    };
+
+    const server = createServer(async (req, res) => {
+      const urlPath = (req.url ?? "/").split("?")[0]!;
+      if (req.method === "GET" && urlPath === "/health") {
+        sendJson(res, 200, { ok: true, version: VERSION, engine: mode, caps: "none", evals, totalFuel });
+        return;
+      }
+      if (req.method !== "POST") {
+        sendJson(res, 405, { ok: false, error: "Method not allowed" });
+        return;
+      }
+      let body: any;
+      try {
+        body = await readJsonBody(req);
+      } catch (err: any) {
+        sendJson(res, 400, { ok: false, error: String(err?.message ?? err) });
+        return;
+      }
+      const reqFuel = Number(body.fuel ?? fuel);
+      const reqMem = Number(body.maxMem ?? maxMem);
+
+      if (urlPath === "/eval") {
+        const env = eng.evalJs(String(body.code ?? ""), reqFuel, reqMem);
+        evals += 1;
+        totalFuel += env.fuelUsed ?? 0;
+        sendJson(res, env.status === "completed" ? 200 : 422, env);
+      } else if (urlPath === "/check") {
+        const env = eng.checkJs(String(body.code ?? ""));
+        sendJson(res, env.status === "completed" ? 200 : 422, env);
+      } else if (urlPath === "/aot") {
+        const target: "wasm" | "llvm" = body.target === "llvm" ? "llvm" : "wasm";
+        const env = eng.aotCompileJs(String(body.code ?? ""), target);
+        sendJson(res, env.status === "completed" ? 200 : 422, env);
+      } else if (urlPath === "/snapshot") {
+        const resJson = typeof body.results === "string" ? body.results : JSON.stringify(body.results ?? []);
+        const env = eng.snapshotJs(String(body.code ?? ""), resJson, reqFuel, reqMem);
+        evals += 1;
+        totalFuel += env.fuelUsed ?? 0;
+        sendJson(res, env.status === "completed" || env.status === "suspended" ? 200 : 422, env);
+      } else if (urlPath === "/resume") {
+        const resJson = typeof body.results === "string" ? body.results : JSON.stringify(body.results ?? []);
+        const env = eng.resumeJs(String(body.snapshot ?? ""), resJson, reqFuel, reqMem);
+        evals += 1;
+        totalFuel += env.fuelUsed ?? 0;
+        sendJson(res, env.status === "completed" || env.status === "suspended" ? 200 : 422, env);
+      } else {
+        sendJson(res, 404, { ok: false, error: `Unknown endpoint '${urlPath}'` });
+      }
+    });
+
+    const shutdown = () => {
+      server.close(() => {
+        eng.close();
+        process.exit(0);
+      });
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+
+    await new Promise<void>((resolveListen) => {
+      server.listen(port, host, () => {
+        const addr = server.address();
+        const actualPort = typeof addr === "object" && addr ? addr.port : port;
+        console.log(`EXOCOMP HTTP SERVE listening on http://${host}:${actualPort} (engine=${mode}, caps=none)`);
+        resolveListen();
+      });
+    });
+    // Keep event loop alive until SIGINT/SIGTERM
+    await new Promise(() => {});
   } else {
     console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);
     process.exit(2);

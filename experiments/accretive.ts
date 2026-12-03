@@ -186,34 +186,34 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): test/phase3.test.ts PASS: bit-identical EXOC v1 binary snapshots across Safe & Fast WASM, 1-bit tamper rejected with SnapshotCorrupted (SHA-256), cross-process --stdio spawn->snapshot->restore->resume completes cleanly, caps: none.",
   },
   phase5TsGuidedWasmAndLlvmAot: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Implementing Phase 5 TypeScript-guided AOT (src/aot/guard.verin, src/aot/wasm_aot.verin, src/aot/llvm_aot.verin) emits valid WebAssembly binaries and LLVM IR from Type Sidecar numeric functions with sound Tier 0 fallback, achieving >50x speedup on typed numeric TS kernels while preserving 100% bit-exact parity.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts 3/3 PASS: pure-Verin WASM 1.0 AOT emits 504B .wasm (byte-identical Safe==Fast) achieving 549x-612x speedup over Tier 0 VM (67.1ms->0.12ms) with 100% V8/VM parity + sound Tier 0 fallback; LLVM IR passes opt -passes=verify & clang -O3 parity. Tier 0 sync bench non-inferior (paired n=15: 59.9->60.0ms, +0.2%, p=0.9200; Fast WASM -0.7%), parity 100%.",
+      "BANKED (proven across 7 cycles): test/phase5-aot.test.ts PASS: pure-Verin WASM 1.0 AOT emits 507B .wasm (byte-identical Safe==Fast) achieving 550x-926x speedup over Tier 0 VM with 100% V8/VM parity + sound Tier 0 fallback; LLVM IR passes opt -passes=verify & clang -O3 parity.",
   },
   differentialAstFuzzer200: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Building a seeded 200+ program differential AST fuzzer in test/fuzz.test.ts validates 100% 4-way parity (Safe == Fast == Native == V8) across randomized strict JS/TS control flow, arithmetic, bitwise, objects, arrays, closures, and exceptions.",
     metric: "parityPassRate",
     evidence:
-      "test/fuzz.test.ts 210/210 seeded programs PASS 4-way (Safe == Fast == Native == V8). Caught & fixed 2 real IR compiler bugs in src/ir.verin: per-iteration loop body let/const upvalue closing (emitCloseLoopLocals) and short-circuit &&/||/?? local-register aliasing.",
+      "BANKED (proven across 7 cycles): test/fuzz.test.ts 210/210 seeded programs PASS 4-way (Safe == Fast == Native == V8); caught & fixed 2 real IR compiler bugs in src/ir.verin.",
   },
   exocompAotAndDiffCli: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `exocomp aot <file.ts> [--target wasm|llvm] [--out ...]` and `exocomp diff <file.ts>` (Exocomp vs V8 parity & latency comparison) enhances DX/AX ergonomics with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): added exocomp aot (wasm/llvm + --out + WebAssembly.instantiate verified), exocomp diff (Exocomp vs V8 TS-stripped parity), and --stdio aot op.",
+      "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): exocomp aot (wasm/llvm + --out + WebAssembly.instantiate), exocomp diff (Exocomp vs V8), and --stdio aot op.",
   },
   parserPrattAndZeroAllocFrontend: {
     status: "accretive",
@@ -414,6 +414,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=921.6ms, benchP50=0.928ms): verified `exocomp dts` generates nested TypeScript `declare const tools` declarations from static SPEC 5.2 tool manifest and refreshed README.md with verified benchmarks & 16 CLI commands.",
+  },
+  regexNfaPrefilterAndZeroSlotTest: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding a deterministic first-byte OP_CHAR/OP_CLASS prefilter, O(1) `match op` br_table dispatch, dead tmpSlots removal, and a zero-slot `testWithSteps` fast path for non-global RegExp.prototype.test in src/stdlib/regex.verin cuts regexNfa latency >=35% and ReDoS 3-engine latency >=50% with zero impact on other VM paths.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "Back-to-back A/B n=15 (warmup=3): 2KB log scan + ReDoS x40 4.627->3.926ms (-15.2%, p<0.0001), 3-engine ReDoS (a+)+b x35 28.63->17.58ms (-38.6%), full 8-workload benchMs 52.15->51.33ms (-1.6%; Fast -1.5%, Native -1.8%, p95Us -3.0%, compileMs +0.2%), parity 100%.",
+  },
+  exocompHttpServeSandboxCli: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Shipping `exocomp serve [--port N] [--host 127.0.0.1]` (zero-dependency HTTP JSON Code Mode sandbox exposing GET /health and POST /eval, /check, /aot, /snapshot, /resume with caps: none) makes Exocomp a drop-in local sandbox microservice for AI agents and multi-language hosts.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=916.9ms, benchP50=0.868ms): verified `exocomp serve --port 0` endpoints GET /health and POST /eval (200 & 422 ForbiddenConstruct), /snapshot, and /resume end-to-end with caps: none.",
   },
 });
 

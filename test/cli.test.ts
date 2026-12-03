@@ -339,6 +339,60 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.match(dtsText, /readonly readFile: \(\.\.\.args: any\[\]\) => Promise<any>;/);
     assert.match(dtsText, /readonly query: \(\.\.\.args: any\[\]\) => Promise<any>;/);
 
+    // 16. `exocomp serve --port 0` zero-capability HTTP JSON Code Mode sandbox server
+    const srvProc = spawn(process.execPath, [CLI, "serve", "--port", "0"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      const srvRl = createInterface({ input: srvProc.stdout });
+      const srvIt = srvRl[Symbol.asyncIterator]();
+      const firstLine = String((await srvIt.next()).value ?? "");
+      const mUrl = firstLine.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+      assert.ok(mUrl, `Expected HTTP listen banner, got: ${firstLine}`);
+      const baseUrl = `http://127.0.0.1:${mUrl![1]}`;
+
+      const healthRes = await fetch(`${baseUrl}/health`);
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as any;
+      assert.equal(health.ok, true);
+      assert.equal(health.caps, "none");
+
+      const evalRes = await fetch(`${baseUrl}/eval`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "const xs: number[] = [3, 4]; return xs[0] * xs[0] + xs[1] * xs[1];" }),
+      });
+      assert.equal(evalRes.status, 200);
+      assert.equal(((await evalRes.json()) as any).value, 25);
+
+      const badEvalRes = await fetch(`${baseUrl}/eval`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "eval('1+1')" }),
+      });
+      assert.equal(badEvalRes.status, 422);
+      assert.equal(((await badEvalRes.json()) as any).kind, "ForbiddenConstruct");
+
+      const snapHttp = await fetch(`${baseUrl}/snapshot`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "const v = await tools.kv.get('x'); return v * 2;" }),
+      });
+      assert.equal(snapHttp.status, 200);
+      const snapBody = (await snapHttp.json()) as any;
+      assert.equal(snapBody.status, "suspended");
+
+      const resHttp = await fetch(`${baseUrl}/resume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ snapshot: snapBody.snapshot, results: [{ id: 0, ok: true, value: 21 }] }),
+      });
+      assert.equal(resHttp.status, 200);
+      assert.equal(((await resHttp.json()) as any).value, 42);
+    } finally {
+      srvProc.kill("SIGTERM");
+    }
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {
