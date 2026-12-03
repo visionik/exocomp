@@ -6,6 +6,7 @@ use ./val
 use ./shape
 use ./stdlib/collections
 use ./stdlib/typed_array
+use ./stdlib/regex
 
 interface {
   const NULL_HANDLE: int = 4294967295 // 0xffffffff (null prototype / empty free list)
@@ -172,6 +173,7 @@ interface {
     reFlagsBits: u32[]
     reLastIndex: i32[]
     reCount: int
+    reCache: regex.RegexCache
 
     symDesc: u32[]
     symCount: int
@@ -548,6 +550,7 @@ impl {
       reFlagsBits: u32[](cap: 0),
       reLastIndex: i32[](cap: 0),
       reCount: 0,
+      reCache: regex.newCache(),
       symDesc: u32[](cap: 8),
       symCount: 0,
       symForKey: u32[](cap: 0),

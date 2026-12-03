@@ -226,6 +226,13 @@ impl {
     return true
   }
 
+  fn clearErr(ctx: ParseCtx) {
+    ctx.st[ST_ERR_KIND] = ERR_NONE
+    while ctx.errBytes.len > 0 {
+      ctx.errBytes.pop()
+    }
+  }
+
   fn setErr(ctx: ParseCtx, ek: int, msg: str) {
     if (ctx.st[ST_ERR_KIND] != ERR_NONE) { return }
     p = ctx.st[ST_POS]
@@ -233,6 +240,7 @@ impl {
     ctx.st[ST_ERR_KIND] = ek
     ctx.st[ST_ERR_LINE] = ctx.ts.line[idx]
     ctx.st[ST_ERR_COL] = ctx.ts.col[idx]
+    while ctx.errBytes.len > 0 { ctx.errBytes.pop() }
     for i in 0..msg.len {
       ctx.errBytes.push(msg.byte(i))
     }
@@ -631,6 +639,7 @@ impl {
     ln = ctx.ts.line[ctx.st[ST_POS]]
     cl = ctx.ts.col[ctx.st[ST_POS]]
     params = u32[](cap: 4)
+    destrDecls = u32[](cap: 0)
     if curKind(ctx) == lexer.TK_IDENT {
       if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
       nm = addTokenName(ctx, ctx.st[ST_POS])
@@ -640,7 +649,7 @@ impl {
     } else {
       expect(ctx, lexer.TK_LPAREN, "Expected '('")
       while curKind(ctx) != lexer.TK_RPAREN && curKind(ctx) != lexer.TK_EOF {
-        pNode = parseParam(ctx)
+        pNode = parseParamDestr(ctx, destrDecls, params.len)
         params.push(pNode)
         if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
       }
@@ -653,10 +662,18 @@ impl {
     expect(ctx, lexer.TK_ARROW, "Expected '=>'")
     pOff = appendChildren(ctx, params)
     if curKind(ctx) == lexer.TK_LBRACE {
-      body = parseBlock(ctx)
+      body = prependDestrToBlock(ctx, destrDecls, parseBlock(ctx), ln, cl)
       return addNode(ctx, NK_ARROW_FN, pOff, params.len, body, 0, ln, cl)
     }
     exprBody = parseAssign(ctx)
+    if destrDecls.len > 0 {
+      stmts = u32[](cap: destrDecls.len + 1)
+      for i in 0..destrDecls.len { stmts.push(destrDecls[i]) }
+      stmts.push(addNode(ctx, NK_RETURN, exprBody, 0, 0, 0, ln, cl))
+      sOff = appendChildren(ctx, stmts)
+      wrapB = addNode(ctx, NK_BLOCK, sOff, stmts.len, 0, 0, ln, cl)
+      return addNode(ctx, NK_ARROW_FN, pOff, params.len, wrapB, 0, ln, cl)
+    }
     return addNode(ctx, NK_ARROW_FN, pOff, params.len, exprBody, 1, ln, cl)
   }
 
@@ -1183,6 +1200,94 @@ impl {
     return addNode(ctx, NK_OBJECT_LIT, off, props.len, 0, 0, ln, cl)
   }
 
+  fn prependDestrToBlock(ctx: ParseCtx, destrDecls: u32[], bodyBlock: int, ln: int, cl: int): int {
+    if destrDecls.len == 0 || bodyBlock == NO_NODE { return bodyBlock }
+    bOff = ctx.a[bodyBlock]
+    bLen = ctx.b[bodyBlock]
+    stmts = u32[](cap: destrDecls.len + bLen)
+    for i in 0..destrDecls.len { stmts.push(destrDecls[i]) }
+    for i in 0..bLen { stmts.push(ctx.children[bOff + i]) }
+    sOff = appendChildren(ctx, stmts)
+    return addNode(ctx, NK_BLOCK, sOff, stmts.len, 0, 0, ln, cl)
+  }
+
+  fn parseDestrParamPat(ctx: ParseCtx, ln: int, cl: int): int {
+    if curKind(ctx) == lexer.TK_LBRACK {
+      adv(ctx, 1)
+      patElems = u32[](cap: 4)
+      while curKind(ctx) != lexer.TK_RBRACK && curKind(ctx) != lexer.TK_EOF {
+        if curKind(ctx) == lexer.TK_COMMA {
+          patElems.push(NO_NODE)
+          adv(ctx, 1)
+          continue
+        }
+        if curKind(ctx) == lexer.TK_DOTDOTDOT {
+          adv(ctx, 1)
+          if curKind(ctx) != lexer.TK_IDENT { failSyntax(ctx, "Expected rest identifier"); break }
+          rn = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1)
+          patElems.push(addNode(ctx, NK_PARAM, rn, NO_NODE, 1, 0, ln, cl))
+        } else if curKind(ctx) == lexer.TK_IDENT {
+          if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+          en = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1)
+          defE = NO_NODE
+          if curKind(ctx) == lexer.TK_ASSIGN { adv(ctx, 1); defE = parseAssign(ctx) }
+          patElems.push(addNode(ctx, NK_PARAM, en, defE, 0, 0, ln, cl))
+        } else {
+          failSyntax(ctx, "Expected identifier in array pattern"); break
+        }
+        if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+      }
+      expect(ctx, lexer.TK_RBRACK, "Expected ']'")
+      pOff = appendChildren(ctx, patElems)
+      return addNode(ctx, NK_ARRAY_PAT, pOff, patElems.len, 0, 0, ln, cl)
+    }
+    adv(ctx, 1) // '{'
+    patProps = u32[](cap: 4)
+    while curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF {
+      if !isPropNameTok(curKind(ctx)) { failSyntax(ctx, "Expected property name in object pattern"); break }
+      keyId = addTokenName(ctx, ctx.st[ST_POS])
+      localId = keyId
+      adv(ctx, 1)
+      if curKind(ctx) == lexer.TK_COLON {
+        adv(ctx, 1)
+        if curKind(ctx) != lexer.TK_IDENT { failSyntax(ctx, "Expected identifier after ':'"); break }
+        if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+        localId = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1)
+      }
+      defE = NO_NODE
+      if curKind(ctx) == lexer.TK_ASSIGN { adv(ctx, 1); defE = parseAssign(ctx) }
+      patProps.push(addNode(ctx, NK_PROP_INIT, keyId, localId, defE, 0, ln, cl))
+      if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+    }
+    expect(ctx, lexer.TK_RBRACE, "Expected '}'")
+    pOff = appendChildren(ctx, patProps)
+    return addNode(ctx, NK_OBJECT_PAT, pOff, patProps.len, 0, 0, ln, cl)
+  }
+
+  fn parseParamDestr(ctx: ParseCtx, destrDecls: u32[], pIdx: int): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    while curKind(ctx) == lexer.TK_IDENT && (curTextIs(ctx, "public") || curTextIs(ctx, "private") || curTextIs(ctx, "protected") || curTextIs(ctx, "readonly")) {
+      adv(ctx, 1)
+    }
+    if curKind(ctx) == lexer.TK_LBRACK || curKind(ctx) == lexer.TK_LBRACE {
+      patNode = parseDestrParamPat(ctx, ln, cl)
+      if curKind(ctx) == lexer.TK_QUESTION { adv(ctx, 1) }
+      if curKind(ctx) == lexer.TK_COLON { adv(ctx, 1); parseTypeExpr(ctx, patNode) }
+      defVal = NO_NODE
+      if curKind(ctx) == lexer.TK_ASSIGN { adv(ctx, 1); defVal = parseAssign(ctx) }
+      sb = str.builder(cap: 12)
+      sb.push("__exo_dp")
+      sb.push.byte(48 + (pIdx % 10))
+      if pIdx >= 10 { sb.push.byte(48 + (int(pIdx / 10) % 10)) }
+      tmpNm = addNameStr(ctx, sb.str())
+      tmpRef = addNode(ctx, NK_IDENT, tmpNm, 0, 0, 0, ln, cl)
+      destrDecls.push(addNode(ctx, NK_VAR_DECL, VAR_LET, NO_NODE, tmpRef, patNode, ln, cl))
+      return addNode(ctx, NK_PARAM, tmpNm, defVal, 0, 0, ln, cl)
+    }
+    return parseParam(ctx)
+  }
+
   fn parseParam(ctx: ParseCtx): int {
     ln = ctx.ts.line[ctx.st[ST_POS]]
     cl = ctx.ts.col[ctx.st[ST_POS]]
@@ -1217,9 +1322,10 @@ impl {
 
   fn parseMethodTail(ctx: ParseCtx, nameId: int, ln: int, cl: int): int {
     params = u32[](cap: 4)
+    destrDecls = u32[](cap: 0)
     expect(ctx, lexer.TK_LPAREN, "Expected '('")
     while curKind(ctx) != lexer.TK_RPAREN && curKind(ctx) != lexer.TK_EOF {
-      params.push(parseParam(ctx))
+      params.push(parseParamDestr(ctx, destrDecls, params.len))
       if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
     }
     expect(ctx, lexer.TK_RPAREN, "Expected ')'")
@@ -1227,7 +1333,7 @@ impl {
       adv(ctx, 1)
       parseTypeExpr(ctx, NO_NODE)
     }
-    body = parseBlock(ctx)
+    body = prependDestrToBlock(ctx, destrDecls, parseBlock(ctx), ln, cl)
     pOff = appendChildren(ctx, params)
     return addNode(ctx, NK_FUNC_EXPR, nameId, pOff, params.len, body, ln, cl)
   }
@@ -1254,9 +1360,10 @@ impl {
       skipBalancedAngles(ctx)
     }
     params = u32[](cap: 4)
+    destrDecls = u32[](cap: 0)
     expect(ctx, lexer.TK_LPAREN, "Expected '('")
     while curKind(ctx) != lexer.TK_RPAREN && curKind(ctx) != lexer.TK_EOF {
-      params.push(parseParam(ctx))
+      params.push(parseParamDestr(ctx, destrDecls, params.len))
       if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
     }
     expect(ctx, lexer.TK_RPAREN, "Expected ')'")
@@ -1268,7 +1375,7 @@ impl {
       parseTypeExpr(ctx, fnNode)
     }
     pOff = appendChildren(ctx, params)
-    body = parseBlock(ctx)
+    body = prependDestrToBlock(ctx, destrDecls, parseBlock(ctx), ln, cl)
     ctx.b[fnNode] = pOff
     ctx.d[fnNode] = body
     return fnNode
