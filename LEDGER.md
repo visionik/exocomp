@@ -5,10 +5,10 @@
 
 | Stage | Count | Default |
 |---|---:|---|
-| **Accretive** (proven, live) | 19 | `true` |
-| **Banked** (folded into core) | 6 | core |
+| **Accretive** (proven, live) | 18 | `true` |
+| **Banked** (folded into core) | 9 | core |
 | **Open Bets** (testing) | 0 | `false` |
-| **Dilutive** (rejected tombstones) | 5 | `false` |
+| **Dilutive** (rejected tombstones) | 8 | `false` |
 
 ## Unit Economics Scorecard
 
@@ -24,14 +24,11 @@
 | Objective | `compileMs` | lower | Verin + LLVM native build compile latency |
 | Objective | `dxAxScore` | higher | Automated DX/AX/CLI capability & ergonomics scorecard (0..100) |
 
-## Accretive (Live Defaults) (19)
+## Accretive (Live Defaults) (18)
 
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `vmCmpJmpAndShiftSmiFusion` | benchMs, p95EvalUs | paired n=15 (warmup=1, alpha=0.05) vs Cycle 3: benchMs 59.4->57.7ms (-2.9%, 95% CI [-3.02,-0.46]ms, paired p=0.0113; Fast WASM -3.8%, Native -1.0%), arithLoop 10.0->8.4ms (-16.1%), fibRec 12.0->10.7ms (-10.5%), compileMs -1.4%, parity 100%. |
-| `phase3AsyncGenAndToolBatch` | parityPassRate, dxAxScore | test/phase3.test.ts 3/3 PASS across Safe WASM, Fast WASM, LLVM Native: async/await, Promises (then/catch/finally/new Promise/all/race/allSettled), bidirectional generators, parallel Promise.all tool batching. Sync bench non-inferior (59.4->59.9ms, Fast +0.1%, p=0.65), parity 100%. |
-| `phase3BinarySnapshotAndStdioSession` | dxAxScore, parityPassRate | test/phase3.test.ts PASS: bit-identical EXOC v1 binary snapshots across Safe & Fast WASM, 1-bit tamper rejected with SnapshotCorrupted (SHA-256), cross-process --stdio spawn->snapshot->restore->resume completes cleanly, caps: none. |
 | `phase5TsGuidedWasmAndLlvmAot` | benchMs, parityPassRate | test/phase5-aot.test.ts 3/3 PASS: pure-Verin WASM 1.0 AOT emits 504B .wasm (byte-identical Safe==Fast) achieving 549x-612x speedup over Tier 0 VM (67.1ms->0.12ms) with 100% V8/VM parity + sound Tier 0 fallback; LLVM IR passes opt -passes=verify & clang -O3 parity. Tier 0 sync bench non-inferior (paired n=15: 59.9->60.0ms, +0.2%, p=0.9200; Fast WASM -0.7%), parity 100%. |
 | `differentialAstFuzzer200` | parityPassRate | test/fuzz.test.ts 210/210 seeded programs PASS 4-way (Safe == Fast == Native == V8). Caught & fixed 2 real IR compiler bugs in src/ir.verin: per-iteration loop body let/const upvalue closing (emitCloseLoopLocals) and short-circuit &&/\|\|/?? local-register aliasing. |
 | `exocompAotAndDiffCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): added exocomp aot (wasm/llvm + --out + WebAssembly.instantiate verified), exocomp diff (Exocomp vs V8 TS-stripped parity), and --stdio aot op. |
@@ -47,8 +44,10 @@
 | `vmLazyClosTablesArenaAndHashedMapSet` | benchMs, p95EvalUs, parityPassRate | Paired n=15 (warmup=3) vs Cycle 9: benchMs 54.07->51.19ms (-5.32%, p=0.001142, CI95 [-4.39,-1.36]ms, significant!; combined Cycle 10: 52.41ms -3.07%, p=0.0134; Fast WASM 35.08-35.61ms -4.6%, Native 16.11-16.81ms -6.9%), mapSetJson 7.24->6.09ms (-15.9%), p95EvalUs -6.0%, compileMs +0.0%, parity 100%. |
 | `phase5AotCrossFnMathAndLoops` | benchMs, parityPassRate | test/phase5-aot.test.ts 4/4 PASS: pure-Verin WASM 1.0 AOT (726B .wasm, byte-identical Safe==Fast) achieves 1,025x speedup over Tier 0 VM on cross-fn prime sieve + Math.sqrt/floor + break/continue (3.881ms->0.00379ms) with 100% V8/VM parity, LLVM opt -passes=verify + clang -O3 parity, and monotone fixed-point Tier 0 fallback; caught & fixed Tier 0 float Math.abs/min/max precision bugs. |
 | `exocompSnapshotAndResumeCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=956.6ms, benchP50=0.949ms): verified multi-turn `exocomp snapshot` -> EXOC .exoc file -> `exocomp resume` -> completed=42 and 1-bit tamper rejection (SnapshotCorrupted). |
+| `phase5AotTypedArrayKernels` | benchMs, parityPassRate | test/phase5-aot.test.ts 5/5 PASS: pure-Verin WASM 1.0 AOT emits 448B .wasm with exported linear memory (byte-identical Safe==Fast) achieving 3,552x speedup over Tier 0 VM on Float64Array dot(256) (9.800ms->0.002759ms), 100% V8/VM/LLVM clang -O3 parity on dot, saxpyNorm, and prefixSumI32, and sound Tier 0 fallback on mismatched TypedArray types; zero edits to Tier 0 VM/arena/IR (parity 100%). |
+| `exocompSchemaAndAgentDtsCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=921.6ms, benchP50=0.928ms): verified `exocomp dts` generates nested TypeScript `declare const tools` declarations from static SPEC 5.2 tool manifest and refreshed README.md with verified benchmarks & 16 CLI commands. |
 
-## Banked (Permanent Core) (6)
+## Banked (Permanent Core) (9)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -58,12 +57,15 @@
 | `polymorphicIc4Slot` | benchMs, polyShapes | BANKED (proven across 7 cycles): paired n=15 (warmup=1, alpha=0.05) vs Cycle 2A: benchMs 74.2->69.3ms (-6.7%, 95% CI [-6.9,-3.0]ms, p=0.000071; Fast WASM -5.5%, Native -9.2%), polyShapes -21.7%, compileMs -6.0%, parity 100%. |
 | `vmSuperinstructionsAndDirectRegs` | benchMs, p95EvalUs | BANKED (proven across 7 cycles): paired n=15 (warmup=1, alpha=0.05) vs Cycle 2: benchMs 69.3->59.4ms (-14.3%, 95% CI [-11.1,-8.7]ms, p<0.0001; Fast WASM -14.4%, Native -14.0%), p95EvalUs -19.9%, arithLoop 16.5->10.0ms (-39%), compileMs 53.0s, parity 100%. |
 | `phase2TestsAndTsCorpus` | parityPassRate, dxAxScore | BANKED (proven across 7 cycles): test/phase2.test.ts (4-way + ReDoS (a+)+b x35 21.3ms across 3 engines) and test/corpus.test.ts (32/32 standalone .ts files 4-way parity Safe==Fast==Native==V8) PASS 100%; uncovered & fixed 5 spec bugs; benchMs 59.4ms. |
+| `vmCmpJmpAndShiftSmiFusion` | benchMs, p95EvalUs | BANKED (proven across 7 cycles): paired n=15 (warmup=1, alpha=0.05) vs Cycle 3: benchMs 59.4->57.7ms (-2.9%, 95% CI [-3.02,-0.46]ms, paired p=0.0113; Fast WASM -3.8%, Native -1.0%), arithLoop 10.0->8.4ms (-16.1%), fibRec 12.0->10.7ms (-10.5%), compileMs -1.4%, parity 100%. |
+| `phase3AsyncGenAndToolBatch` | parityPassRate, dxAxScore | BANKED (proven across 7 cycles): test/phase3.test.ts 3/3 PASS across Safe WASM, Fast WASM, LLVM Native: async/await, Promises (then/catch/finally/new Promise/all/race/allSettled), bidirectional generators, parallel Promise.all tool batching. Sync bench non-inferior, parity 100%. |
+| `phase3BinarySnapshotAndStdioSession` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/phase3.test.ts PASS: bit-identical EXOC v1 binary snapshots across Safe & Fast WASM, 1-bit tamper rejected with SnapshotCorrupted (SHA-256), cross-process --stdio spawn->snapshot->restore->resume completes cleanly, caps: none. |
 
 ## Open Bets (Opt-in) (0)
 
 _None._
 
-## Dilutive (Rejected Tombstones) (5)
+## Dilutive (Rejected Tombstones) (8)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -72,3 +74,6 @@ _None._
 | `vmCallDstReuseAndLoopCmpJmp` | benchMs, p95EvalUs, parityPassRate | REVERTED: adding 2 new compare-jump arms + in-place frame-cache mutations to the already-large vm.executeWithTools hit LLVM register-spilling / I-cache cliff (paired n=15: 60.0->63.4ms, +5.8%, p=0.0377; Fast +5.5%, Native +6.4%, compileMs +11.5%; duplicated OP_CALL variant was inconclusive at -3.4%, p=0.0839, compileMs +7.3%). Lesson: shrink/outline vm.executeWithTools before adding hot-loop opcodes. |
 | `simdBulkTypedArrayAndStringKernels` | benchMs, parityPassRate | REVERTED: while 4-way functional parity passed 100%, introducing u8x16 SIMD triggered Verin SIMD multiversioning clones + runtime CPUID dispatch and added a branch to arena.matchHandleSlice, regressing paired n=15 benchMs 55.75->58.56ms (+5.0%, p=0.0175; Fast +4.7%, Native +5.8%) and compileMs 52906->57210ms (+8.1%). Lesson: avoid Verin SIMD multiversioning in core VM/arena modules unless bulk workloads dominate. |
 | `vmColdOutlinePhase3` | benchMs, compileMs, p95EvalUs, parityPassRate | REVERTED: diminishing returns after Cycles 6-7 outlining — passing 14 frame-stack arrays into unwindException/drainMicrotasks added +134KB LLVM IR and +4.0% compileMs (52906->55016ms) with statistically flat benchMs (paired n=15: 55.75->55.70ms, -0.1%, p=0.9331; Fast +0.3%, Native -1.0%). |
+| `irConstHashSkipDeadSelfAndZeroLocalsOnly` | benchMs, p95EvalUs, parityPassRate | REVERTED: while proxyTraps improved -3.6% (8.42->8.12ms), allocating/zeroing a 2KB constBuckets=u32[512] hash table per compile plus adding an extra mod.fnLocalCount load in OP_CALL offset the win (paired n=15 vs Cycle 10: benchMs 52.41->52.48ms, +0.13%, p=0.9228; Fast +0.2%, Native -0.1%, polyShapes +5.4%, lexerHeavy +1.6%). Lesson: linear scan over <100 contiguous constants beats a 2KB hash table per compile. |
+| `vmCallClosureFastPathAndColdOutline` | benchMs, compileMs, p95EvalUs, parityPassRate | REVERTED: adding 3 more `var a: arena.Arena` + 15-array outlined call sites inside the main dispatch loop forced Verin to spill/writeback the 100-field Arena struct across call boundaries, regressing paired n=15 benchMs 52.41->63.79ms (+21.7%, p=0.000011; Fast +21.7%, Native +21.7%) and compileMs 56705->70686ms (+24.7%). Lesson: NEVER add new `var Arena` + multi-array outlined call sites inside vm.executeWithTools. |
+| `irDeadSelfSkipUpvalSmiAndCompactArena` | benchMs, p95EvalUs, parityPassRate | REVERTED: initial Arena cap=128 caused an extra internBuckets rehash on mapSetJson (5.90->7.68ms), and even pure IR/Scope back-to-back A/B (n=15, warmup=3) regressed vs Cycle 10 main (50.67->54.90ms, +8.34%, p=0.000097; Fast +6.8%, Native +11.6%, compileMs +5.2%). Reverted cleanly to keep Cycle 10's 50.67ms record intact. |

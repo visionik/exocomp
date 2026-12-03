@@ -1,38 +1,101 @@
 # Exocomp
 
-> A safer, native-TypeScript JavaScript runtime built for AI Agent **Code Mode**, written in [Verin](https://github.com/visionik/verin), with a clear path to fast AOT compilation.
+> A safer, native-TypeScript JavaScript runtime built for AI Agent **Code Mode**, written in [Verin](https://github.com/visionik/verin), with a pure-Verin TypeScript-guided Tier 1 AOT compiler (WebAssembly 1.0 + LLVM IR).
 
-Named after the small autonomous repair drones in *Star Trek: The Next Generation* that synthesize the exact custom tool they need inside sealed conduits, **Exocomp** lets AI agents synthesize and run small TypeScript programs safely inside a hardened, sub-millisecond, zero-`eval()` sandbox.
+Named after the small autonomous repair drones in *Star Trek: The Next Generation* that synthesize the exact custom tool they need inside sealed conduits, **Exocomp** lets AI agents synthesize and run TypeScript programs safely inside a hardened, sub-millisecond, zero-`eval()`, zero-capability (`caps: none`) sandbox.
 
-## TL;DR
+## Highlights
 
-- **Safer QuickJS + Native TypeScript:** Runs modern ES2023+ and TypeScript directly with zero `tsc` or `esbuild` step, zero `eval()` / `new Function()` / `with`, zero JIT/RWX memory, frozen shared ROM intrinsics, and linear-time ReDoS-proof RegExp.
-- **Built in Verin (Triple-Target Output):** Written in Verin `unit`s with `u32` arena slab handles (zero raw C pointers), compiling from one codebase to **LLVM Native** (`.so`/`.a`/CLI + C header), **Fast i64 WASM**, and **Safe WASM**.
-- **Built for Code Mode:** First-class `async`/`await` state-machine suspension, `Promise.all` parallel host tool batching, static pre-execution tool/capability manifest auditing, deterministic fuel + memory caps, and serializable isolate snapshots mid-`await`.
-- **Bytecode Today, Fast AOT Tomorrow:** One unified 3-address Register IR + preserved TypeScript Type Sidecar powers both the Tier 0 Register Bytecode VM and the future Tier 1 AOT (LLVM IR / WASM) compiler.
+- **Safer QuickJS + Native TypeScript:** Runs strict ES2023+ and TypeScript directly with zero `tsc` or `esbuild` step, compile-time rejection of `eval()` / `new Function()` / `with` / `__proto__` mutation / dynamic `import()`, frozen shared ROM intrinsics (`bit 31 == 1`), mandatory static pre-execution Bytecode Verifier, and Thompson-NFA linear-time ReDoS-proof `RegExp`.
+- **Built in Verin (Triple-Target Output):** Written in strict TP7 `unit` modules with `u32` arena slab handles (zero raw C pointers), compiling from one codebase under `--allow-cap ""` to **LLVM Native** (`dist/libexocomp.a` + `dist/exocomp.h`), **Fast i64 WASM** (`dist/exocomp.wasm`, ~1 MB), and **Safe WASM** — verified 100% 4-way bit-identical against Node.js (V8) across 350+ test programs + 210-program differential AST fuzzer + ASAN/UBSAN.
+- **Built for AI Agent Code Mode:** First-class `async`/`await` flat heap state machines, `function*` generators, `Promise.all`/`race`/`allSettled` parallel host tool batching (SPEC 5.3.2), static pre-execution `tools.*` manifest auditing (SPEC 5.2), deterministic fuel & memory caps, SPEC Section 12 SHA-256 tamper-evident `EXOC` binary snapshots, CORE-style `--stdio` NDJSON bridge, and a drop-in `--mcp` JSON-RPC 2.0 server.
+- **Bytecode Today, Fast AOT Today:** Unified 3-address Register IR + preserved TypeScript Type Sidecar powers both the Tier 0 Register Bytecode VM (4-way PIC, verified superinstructions) and the Phase 5 Tier 1 AOT compiler (`wasm` & `llvm` targets, supporting cross-function calls, hardware `Math.*` intrinsics, `break`/`continue` loops, and `Float64Array`/`Int32Array` linear-memory vector kernels with sound Tier 0 fallback).
 
 ## Architecture at a Glance
 
 ```mermaid
 flowchart TD
-    SRC["JS / TS Source (Strict Mode, No eval)"] --> PARSE["Unified JS/TS Parser + Static Scope Resolver"]
-    PARSE --> DESUGAR["TS Lowering (enums, param props, async -> state machines)"]
+    SRC["JS / TS Source (Strict Mode, No eval)"] --> PARSE["Unified JS/TS Pratt Parser + Static Scope Resolver"]
+    PARSE --> DESUGAR["TS Lowering (enums, classes, async -> state machines)"]
     PARSE --> TYPES["TS Type Sidecar (Preserved Annotations)"]
     DESUGAR --> IR["3-Address Register IR + Static Tool Manifest"]
     IR --> VERIFY["Static Bytecode Verifier (opcodes, regs, jumps, caps)"]
-    VERIFY --> VM["Tier 0: Register Bytecode VM (W^X, u32 Arena, Fuel, Proxy)"]
-    IR --> AOT["Tier 1 (Phase 5): TS-Guided AOT Backend (LLVM IR / WASM)"]
+    VERIFY --> VM["Tier 0: Register Bytecode VM (br_table, 4-way PIC, u32 Arena, Fuel, Proxy)"]
+    IR --> AOT["Tier 1 (Phase 5): TS-Guided AOT Backend (WASM 1.0 / LLVM IR)"]
     TYPES --> AOT
-    VM --> HOST["Code Mode Host Bridge (Typed Tools + Suspend/Resume)"]
+    VM --> HOST["Code Mode Host Bridge (--stdio, --mcp, EXOC Snapshots)"]
     AOT --> HOST
+```
+
+## CLI Quickstart
+
+```bash
+# Evaluate strict TypeScript directly (zero build step, caps: none)
+node --experimental-strip-types bin/exocomp.ts eval 'const xs: number[] = [1,2,3,4]; return xs.map(x => x * x).reduce((a,b) => a + b, 0);'
+
+# Run a .ts file or verify static security + SPEC 5.2 tool manifest
+node --experimental-strip-types bin/exocomp.ts run script.ts --json
+node --experimental-strip-types bin/exocomp.ts check agent.ts --json
+
+# Generate TypeScript ambient `declare const tools` types from an agent script
+node --experimental-strip-types bin/exocomp.ts dts agent.ts --out tools.d.ts
+
+# Inspect verified bytecode, Type Sidecar, or run full execution + Tier 1 AOT trace
+node --experimental-strip-types bin/exocomp.ts inspect script.ts
+node --experimental-strip-types bin/exocomp.ts trace script.ts
+
+# Phase 5 TypeScript-guided AOT compile to standalone .wasm or verified LLVM .ll
+node --experimental-strip-types bin/exocomp.ts aot kernel.ts --target wasm --out kernel.wasm
+node --experimental-strip-types bin/exocomp.ts aot kernel.ts --target llvm --out kernel.ll
+
+# Differential parity vs V8, microbenchmark, interactive REPL, test runner, and health check
+node --experimental-strip-types bin/exocomp.ts diff script.ts
+node --experimental-strip-types bin/exocomp.ts bench script.ts --iters 50
+node --experimental-strip-types bin/exocomp.ts repl
+node --experimental-strip-types bin/exocomp.ts test test/corpus --diff
+node --experimental-strip-types bin/exocomp.ts doctor
+
+# Durable SPEC 12 EXOC binary suspend/resume checkpoints (SHA-256 tamper-protected)
+node --experimental-strip-types bin/exocomp.ts snapshot agent.ts --out turn1.exoc --json
+node --experimental-strip-types bin/exocomp.ts resume turn1.exoc --results '[{"id":0,"ok":true,"value":42}]' --json
+
+# Persistent AI Agent Code Mode servers (CORE-style NDJSON or Model Context Protocol)
+node --experimental-strip-types bin/exocomp.ts --stdio
+node --experimental-strip-types bin/exocomp.ts --mcp
+```
+
+## Measured Performance (`@deft/accretive` Paired Telemetry, `n=15`)
+
+Every performance optimization is gated by fixed-`n=15` paired testing (`experiments/bench.ts`) and logged in [LEDGER.md](LEDGER.md):
+
+| Stage | Tier 0 Bench Suite (Fast WASM + LLVM Native) | Speedup vs Baseline | 4-Way Parity |
+| --- | ---: | ---: | ---: |
+| Phase 1 Initial Baseline | `183.20 ms` (`128.86` + `54.34 ms`) | `1.00x` | `100%` |
+| Cycle 1–4 (Outline, Smi ops, 4-way PIC, Superinsts `0x3A..0x42`) | `59.40 ms` | `3.08x` | `100%` |
+| Cycle 6–9 (Pratt Parser, Deep VM Outline, IR Opts & Hashed IC) | `54.07 ms` (`36.77` + `17.30 ms`) | `3.39x` | `100%` |
+| Cycle 10 (Lazy Clos Tables, Cold Slabs, O(1) Hashed Map/Set) | **`50.67–52.41 ms`** (`34.49` + `16.18 ms`) | **`3.50x–3.62x`** | **`100%`** |
+
+**Phase 5 Tier 1 WebAssembly 1.0 AOT Speedups (over Tier 0 VM, 100% V8/LLVM parity):**
+- `arithLoop(4000) + fib(20)`: `60.4 ms -> 0.109 ms` (**`552x–850x`**, 507B `.wasm`)
+- Cross-function prime sieve (`isPrime` + `Math.sqrt` + `break`/`continue`): `3.88 ms -> 0.00388 ms` (**`999x–1,785x`**, 726B `.wasm`)
+- `Float64Array` vector dot product (`dot(256)` in linear memory): `9.80 ms -> 0.00276 ms` (**`3,552x`**, 448B `.wasm`)
+
+## Testing & Distribution Packaging
+
+```bash
+# Run all 21 test suites (4-way differential, 32-file TS corpus, 210-program fuzzer, ASAN/UBSAN, Phase 2/3/5, CLI, dist C11 FFI)
+npm test
+
+# Build self-contained SPEC 13.1 artifacts (dist/exocomp.wasm, dist/libexocomp.a, dist/exocomp.h)
+npm run build:dist
+
+# Verify @deft/accretive experiment ledger & guardrails
+npm run accretive:check
 ```
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md): Builder agent handoff guide (Verin 5 Laws, strict TP7 `unit` template, VM perf idioms, 4-way differential harness contract, and Phase 1 starting order).
-- [docs/PLAN.md](docs/PLAN.md): Full engineering plan (TL;DR, What, Why, How, Verin implementation strategy, and proposed Phases 0 through 5 with diagrams).
-- [docs/SPEC.md](docs/SPEC.md): Full RFC-2119 technical specification (`MUST`, `MUST NOT`, `SHOULD`, `MAY`) covering language profile, `JSVal` NaN-boxing, `u32` arena slabs, Shapes, `Proxy`, Register Bytecode ISA (`0x00..0x39`), Bytecode Verifier, Code Mode async suspension & snapshot wire format, Host C/WASM ABI, security invariants, and AOT contract.
-
-## Status
-
-Design and specification complete (Phase 0). Implementation begins with Phase 1 (Core JS/TS Lexer, Parser, Static Scope Resolver, Register Bytecode VM, and differential testing against Node.js).
+- [AGENTS.md](AGENTS.md): Builder agent guide (Verin 5 Laws, TP7 `unit` template, VM perf idioms, 4-way differential harness).
+- [docs/PLAN.md](docs/PLAN.md): Architecture, rationale, repo layout, and Phases 0–5 engineering plan.
+- [docs/SPEC.md](docs/SPEC.md): Normative RFC-2119 specification (`JSVal`, `u32` slabs, Shapes, `Proxy`, Bytecode ISA, Verifier, Async Host ABI, `EXOC` Snapshots, AOT contract).
+- [LEDGER.md](LEDGER.md): Immutable `@deft/accretive` experiment ledger (all accretive, banked, and dilutive bets).

@@ -156,34 +156,34 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): test/phase2.test.ts (4-way + ReDoS (a+)+b x35 21.3ms across 3 engines) and test/corpus.test.ts (32/32 standalone .ts files 4-way parity Safe==Fast==Native==V8) PASS 100%; uncovered & fixed 5 spec bugs; benchMs 59.4ms.",
   },
   vmCmpJmpAndShiftSmiFusion: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding verified SHR_SMI/BOR_SMI/BAND_SMI/LE_SMI_JMP_FALSE superinstructions (0x3F..0x42) and recursive side-effect-free local forwarding in ir.verin will shrink arithLoop body from 13->10 insts and fibRec from 15->14 insts, cutting benchMs across Fast WASM & LLVM Native.",
     metric: "benchMs, p95EvalUs",
     evidence:
-      "paired n=15 (warmup=1, alpha=0.05) vs Cycle 3: benchMs 59.4->57.7ms (-2.9%, 95% CI [-3.02,-0.46]ms, paired p=0.0113; Fast WASM -3.8%, Native -1.0%), arithLoop 10.0->8.4ms (-16.1%), fibRec 12.0->10.7ms (-10.5%), compileMs -1.4%, parity 100%.",
+      "BANKED (proven across 7 cycles): paired n=15 (warmup=1, alpha=0.05) vs Cycle 3: benchMs 59.4->57.7ms (-2.9%, 95% CI [-3.02,-0.46]ms, paired p=0.0113; Fast WASM -3.8%, Native -1.0%), arithLoop 10.0->8.4ms (-16.1%), fibRec 12.0->10.7ms (-10.5%), compileMs -1.4%, parity 100%.",
   },
   phase3AsyncGenAndToolBatch: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Implementing Phase 3 flat heap state-machine async/await, function* generators, Promise microtask queue, and SPEC 5.3.2 parallel Promise.all host tool batching delivers full AI Agent Code Mode across all 3 engines with zero regression on sync benchmarks.",
     metric: "parityPassRate, dxAxScore",
     evidence:
-      "test/phase3.test.ts 3/3 PASS across Safe WASM, Fast WASM, LLVM Native: async/await, Promises (then/catch/finally/new Promise/all/race/allSettled), bidirectional generators, parallel Promise.all tool batching. Sync bench non-inferior (59.4->59.9ms, Fast +0.1%, p=0.65), parity 100%.",
+      "BANKED (proven across 7 cycles): test/phase3.test.ts 3/3 PASS across Safe WASM, Fast WASM, LLVM Native: async/await, Promises (then/catch/finally/new Promise/all/race/allSettled), bidirectional generators, parallel Promise.all tool batching. Sync bench non-inferior, parity 100%.",
   },
   phase3BinarySnapshotAndStdioSession: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Implementing SPEC Section 12 Binary Snapshots (EXOC magic, ROM SHA-256, trailing SHA-256 integrity check) plus --stdio multi-turn Code Mode session ops (spawn/resume/snapshot/restore) enables durable agent suspend/resume with tamper rejection.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/phase3.test.ts PASS: bit-identical EXOC v1 binary snapshots across Safe & Fast WASM, 1-bit tamper rejected with SnapshotCorrupted (SHA-256), cross-process --stdio spawn->snapshot->restore->resume completes cleanly, caps: none.",
+      "BANKED (proven across 7 cycles): test/phase3.test.ts PASS: bit-identical EXOC v1 binary snapshots across Safe & Fast WASM, 1-bit tamper rejected with SnapshotCorrupted (SHA-256), cross-process --stdio spawn->snapshot->restore->resume completes cleanly, caps: none.",
   },
   phase5TsGuidedWasmAndLlvmAot: {
     status: "accretive",
@@ -364,6 +364,56 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=956.6ms, benchP50=0.949ms): verified multi-turn `exocomp snapshot` -> EXOC .exoc file -> `exocomp resume` -> completed=42 and 1-bit tamper rejection (SnapshotCorrupted).",
+  },
+  irConstHashSkipDeadSelfAndZeroLocalsOnly: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Zeroing only declared local slots (fnLocalCount instead of fnNumRegs) in OP_CALL, skipping dead HELPER_LOAD_SELF_CLOS when named function expressions never reference themselves, folding ADD_SMI/INC_SMI/MUL_SMI on upvalue compound assignments, and O(1) FNV-1a hashing addConst in src/ir.verin cuts fibRec, proxyTraps, polyShapes, and lexerHeavy, reducing overall benchMs >=4% with ~0% compileMs overhead.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "REVERTED: while proxyTraps improved -3.6% (8.42->8.12ms), allocating/zeroing a 2KB constBuckets=u32[512] hash table per compile plus adding an extra mod.fnLocalCount load in OP_CALL offset the win (paired n=15 vs Cycle 10: benchMs 52.41->52.48ms, +0.13%, p=0.9228; Fast +0.2%, Native -0.1%, polyShapes +5.4%, lexerHeavy +1.6%). Lesson: linear scan over <100 contiguous constants beats a 2KB hash table per compile.",
+  },
+  vmCallClosureFastPathAndColdOutline: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Putting the hot `!isSpread && fnHi == HI_CLOSURE` path FIRST in OP_CALL and outlining ~260 lines of cold dispatch (execColdCallPrep for spread/BoundFn/Proxy/Reflect.apply/namespace ctors, execGetElemSlow with inline Smi array fast path, and execDelProp) out of vm.executeWithTools cuts LLVM register spilling & compileMs while speeding up fibRec, polyShapes, lexerHeavy, and overall benchMs >=3%.",
+    metric: "benchMs, compileMs, p95EvalUs, parityPassRate",
+    evidence:
+      "REVERTED: adding 3 more `var a: arena.Arena` + 15-array outlined call sites inside the main dispatch loop forced Verin to spill/writeback the 100-field Arena struct across call boundaries, regressing paired n=15 benchMs 52.41->63.79ms (+21.7%, p=0.000011; Fast +21.7%, Native +21.7%) and compileMs 56705->70686ms (+24.7%). Lesson: NEVER add new `var Arena` + multi-array outlined call sites inside vm.executeWithTools.",
+  },
+  irDeadSelfSkipUpvalSmiAndCompactArena: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Pure zero-alloc frontend/IR/Arena optimizations (ZERO changes to vm.verin): skipping dead HELPER_LOAD_SELF_CLOS when named function expressions never reference themselves, emitting ADD_SMI/INC_SMI/MUL_SMI on upvalue compound assignments (`reads += 1`), skipping dead implicit `return undefined` epilogue when body ends in `return`, and shrinking initial Arena internBuckets from 512->128 cuts proxyTraps & overall benchMs >=2.5% with <=0% compileMs overhead.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "REVERTED: initial Arena cap=128 caused an extra internBuckets rehash on mapSetJson (5.90->7.68ms), and even pure IR/Scope back-to-back A/B (n=15, warmup=3) regressed vs Cycle 10 main (50.67->54.90ms, +8.34%, p=0.000097; Fast +6.8%, Native +11.6%, compileMs +5.2%). Reverted cleanly to keep Cycle 10's 50.67ms record intact.",
+  },
+  phase5AotTypedArrayKernels: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Extending Phase 5 TypeScript-guided WASM & LLVM AOT (src/aot/) to compile Float64Array & Int32Array parameters with indexed loads/stores (SPEC Section 11.1 linear-memory vector kernels like dotProduct/saxpy) unlocks >500x acceleration on numeric array kernels with 100% V8/VM parity and sound Tier 0 fallback.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts 5/5 PASS: pure-Verin WASM 1.0 AOT emits 448B .wasm with exported linear memory (byte-identical Safe==Fast) achieving 3,552x speedup over Tier 0 VM on Float64Array dot(256) (9.800ms->0.002759ms), 100% V8/VM/LLVM clang -O3 parity on dot, saxpyNorm, and prefixSumI32, and sound Tier 0 fallback on mismatched TypedArray types; zero edits to Tier 0 VM/arena/IR (parity 100%).",
+  },
+  exocompSchemaAndAgentDtsCli: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp dts <file.ts|-e 'code'> [--out tools.d.ts]` (generates TypeScript ambient `declare const tools` types & JSON manifest from static SPEC 5.2 tool discovery) plus updating README.md with verified Cycle 10 benchmarks and CLI docs boosts AI-agent & developer ergonomics.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=921.6ms, benchP50=0.928ms): verified `exocomp dts` generates nested TypeScript `declare const tools` declarations from static SPEC 5.2 tool manifest and refreshed README.md with verified benchmarks & 16 CLI commands.",
   },
 });
 

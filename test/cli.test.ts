@@ -315,6 +315,30 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(badEnv.status, "rejected");
     assert.equal(badEnv.kind, "SnapshotCorrupted");
 
+    // 15. `exocomp dts` TypeScript ambient `declare const tools` generator from SPEC 5.2 manifest
+    const dtsPath = join(dir, "tools.d.ts");
+    const dtsEnv = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          CLI,
+          "dts",
+          "-e",
+          `const [a, b] = await Promise.all([tools.fs.readFile("a.txt"), tools.db.pg.query("SELECT 1")]); return [a, b];`,
+          "--out",
+          dtsPath,
+          "--json",
+        ],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(dtsEnv.status, "completed");
+    assert.deepEqual(dtsEnv.tools, ["fs.readFile", "db.pg.query"]);
+    const dtsText = readFileSync(dtsPath, "utf8");
+    assert.match(dtsText, /declare const tools:/);
+    assert.match(dtsText, /readonly readFile: \(\.\.\.args: any\[\]\) => Promise<any>;/);
+    assert.match(dtsText, /readonly query: \(\.\.\.args: any\[\]\) => Promise<any>;/);
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {

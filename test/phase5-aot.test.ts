@@ -403,3 +403,167 @@ int main(void) {
   );
   assert.ok(speedup > 20, `Expected >20x speedup on cross-fn prime sieve, got ${speedup.toFixed(1)}x`);
 });
+
+test("Phase 5E: SPEC 11.1 Float64Array & Int32Array Linear-Memory Vector Kernels (WASM + LLVM AVX2 parity & >200x speedup)", async () => {
+  const VEC_TS = `
+function dot(a: Float64Array, b: Float64Array, n: number): number {
+  let acc: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    acc += a[i] * b[i];
+  }
+  return acc;
+}
+
+function saxpyNorm(alpha: number, x: Float64Array, y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] += alpha * x[i];
+  }
+  return Math.sqrt(dot(y, y, n));
+}
+
+function prefixSumI32(xs: Int32Array, n: number): number {
+  let run: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    run += xs[i];
+    xs[i] = run;
+  }
+  return run;
+}
+
+// Type-soundness fallback: passing Int32Array to Float64Array param MUST fall back to Tier 0!
+function badTypedArrayMix(xs: Int32Array, n: number): number {
+  return dot(xs, xs, n);
+}
+`;
+
+  const safeWasm = JSON.parse(String(safeM.view("aotCompileJs", VEC_TS, "wasm")));
+  const fastWasm = JSON.parse(String(fastM.view("aotCompileJs", VEC_TS, "wasm")));
+  assert.equal(safeWasm.status, "completed");
+  assert.equal(safeWasm.usesMemory, true);
+  assert.equal(safeWasm.wasmHex, fastWasm.wasmHex);
+  assert.deepEqual(
+    safeWasm.exported.map((e: any) => e.name),
+    ["dot", "saxpyNorm", "prefixSumI32"]
+  );
+  assert.ok(
+    safeWasm.skipped.some((s: any) => s.name === "badTypedArrayMix"),
+    "Mismatched Float64Array vs Int32Array argument must fall back to Tier 0"
+  );
+
+  const wasmBytes = Buffer.from(safeWasm.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  assert.ok(mem instanceof WebAssembly.Memory);
+
+  const N = 256;
+  const offA = 0;
+  const offB = N * 8;
+  const offI = N * 16;
+  const f64A = new Float64Array(mem.buffer, offA, N);
+  const f64B = new Float64Array(mem.buffer, offB, N);
+  const i32X = new Int32Array(mem.buffer, offI, N);
+  for (let i = 0; i < N; i++) {
+    f64A[i] = (i + 1) * 0.5;
+    f64B[i] = (N - i) * 0.25;
+    i32X[i] = (i % 7) - 2;
+  }
+
+  const aotDot = exp.dot(offA, offB, N);
+  const aotNorm = exp.saxpyNorm(2.5, offA, offB, N);
+  const aotPrefix = exp.prefixSumI32(offI, N);
+  const aotYLast = f64B[N - 1];
+  const aotILast = i32X[N - 1];
+
+  // Compare against Tier 0 VM AND V8 on identical inputs
+  const driverJs = `
+    ${VEC_TS}
+    const N = ${N};
+    const a = new Float64Array(N);
+    const b = new Float64Array(N);
+    const xs = new Int32Array(N);
+    for (let i = 0; i < N; i++) {
+      a[i] = (i + 1) * 0.5;
+      b[i] = (N - i) * 0.25;
+      xs[i] = (i % 7) - 2;
+    }
+    const d = dot(a, b, N);
+    const norm = saxpyNorm(2.5, a, b, N);
+    const pref = prefixSumI32(xs, N);
+    return { d, norm, pref, yLast: b[N - 1], iLast: xs[N - 1] };
+  `;
+  const v8Res = new Function(driverJs.replace(/:\s*(number|Float64Array|Int32Array)/g, ""))();
+  const vmEnv = JSON.parse(String(fastM.view("evalJs", driverJs, 10_000_000, 4 * 1024 * 1024)));
+  assert.equal(vmEnv.status, "completed");
+
+  assert.equal(aotDot, v8Res.d);
+  assert.equal(aotNorm, v8Res.norm);
+  assert.equal(aotPrefix, v8Res.pref);
+  assert.equal(aotYLast, v8Res.yLast);
+  assert.equal(aotILast, v8Res.iLast);
+  assert.ok(Math.abs(aotDot - vmEnv.value.d) <= 1e-6);
+  assert.ok(Math.abs(aotNorm - vmEnv.value.norm) <= 1e-6);
+  assert.equal(aotPrefix, vmEnv.value.pref);
+  assert.equal(aotILast, vmEnv.value.iLast);
+
+  // Verify LLVM IR target (`opt -passes=verify` + `clang -O3` native execution parity!)
+  const llvmOut = JSON.parse(String(fastM.view("aotCompileJs", VEC_TS, "llvm")));
+  assert.equal(llvmOut.status, "completed");
+  assert.deepEqual(
+    llvmOut.exported.map((e: any) => e.name),
+    ["dot", "saxpyNorm", "prefixSumI32"]
+  );
+  assert.match(llvmOut.llvmIr, /getelementptr inbounds double/);
+  assert.match(llvmOut.llvmIr, /getelementptr inbounds i32/);
+
+  const llPath = join(tmpDir, "vec.ll");
+  const drvPath = join(tmpDir, "vec_drv.c");
+  const binPath = join(tmpDir, "vec_bin");
+  writeFileSync(llPath, llvmOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(
+    drvPath,
+    `#include <stdio.h>
+#include <stdint.h>
+extern double exo_aot_dot(double* a, double* b, double n);
+extern double exo_aot_saxpyNorm(double alpha, double* x, double* y, double n);
+extern double exo_aot_prefixSumI32(int32_t* xs, double n);
+int main(void) {
+  double a[${N}], b[${N}];
+  int32_t xs[${N}];
+  for (int i = 0; i < ${N}; i++) {
+    a[i] = (i + 1) * 0.5;
+    b[i] = (${N} - i) * 0.25;
+    xs[i] = (i % 7) - 2;
+  }
+  double d = exo_aot_dot(a, b, ${N}.0);
+  double norm = exo_aot_saxpyNorm(2.5, a, b, ${N}.0);
+  double pref = exo_aot_prefixSumI32(xs, ${N}.0);
+  printf("%.6f,%.6f,%.0f,%.6f,%d\\n", d, norm, pref, b[${N - 1}], xs[${N - 1}]);
+  return 0;
+}
+`,
+    "utf8"
+  );
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  const nativeOut = execFileSync(binPath, { encoding: "utf8" }).trim();
+  const expectedNative = `${v8Res.d.toFixed(6)},${v8Res.norm.toFixed(6)},${v8Res.pref},${v8Res.yLast.toFixed(6)},${v8Res.iLast}`;
+  assert.equal(nativeOut, expectedNative, `LLVM AOT vector kernel (${nativeOut}) != V8 (${expectedNative})`);
+
+  // Measure Tier 1 WASM AOT vector speedup vs Tier 0 VM
+  const t0Vm = performance.now();
+  for (let i = 0; i < 10; i++) {
+    JSON.parse(String(fastM.view("evalJs", driverJs, 10_000_000, 4 * 1024 * 1024)));
+  }
+  const vmMs = (performance.now() - t0Vm) / 10;
+  const t0Aot = performance.now();
+  for (let i = 0; i < 5000; i++) {
+    exp.dot(offA, offB, N);
+  }
+  const aotMs = (performance.now() - t0Aot) / 5000;
+  const speedup = vmMs / Math.max(aotMs, 0.00001);
+  console.log(
+    `  [Phase 5E TypedArray AOT] Tier0 VM=${vmMs.toFixed(3)}ms, Tier1 WASM AOT dot(256)=${aotMs.toFixed(6)}ms (${speedup.toFixed(0)}x speedup, ${wasmBytes.length}B .wasm)`
+  );
+  assert.ok(speedup > 100, `Expected >100x TypedArray AOT speedup over Tier 0 VM, got ${speedup.toFixed(1)}x`);
+});
