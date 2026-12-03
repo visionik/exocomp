@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 14 | `true` |
-| **Banked** (folded into core) | 80 | core |
+| **Banked** (folded into core) | 82 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 13 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5WasmSimdFloatEqIndexOfAndU8I32Bitwise3` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AE, 31/31 PASS): 9 kernels in 3,282B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on -0==+0, NaN!=NaN, non-f32-exact 0.1 fallback & 3-array bitwise) runs n=15 medians vs V8 JIT: xor3U8(16KB)=1.042us (**35.56x**, 15.7 GB/s), and3U8(16KB)=1.057us (**35.21x**), or3U8(16KB)=1.049us (**34.96x**), eqF32(4K)=1.084us (**10.00x**, 15.1 GB/s), and3I32(4K)=1.028us (**6.37x**, 15.9 GB/s), or3I32(4K)=1.097us (**6.12x**), indexOfF32(4K)=1.177us (**4.69x**), eqF64(4K)=4.740us (**3.26x**), indexOfF64(4K)=6.929us (1.53x); zero edits to Tier 0 VM/arena/IR. |
-| `exocompServeOpenApiSchemaAndInspectEndpoint` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` returning valid OpenAPI 3.1.0 schema with `x-exocomp` zero-cap metadata and all 13 HTTP routes, and authenticated `POST /inspect` returning verified bytecode `codeCount` and Type Sidecar `typeAnnotations`. |
 | `phase5AotUnannotatedJsClosedScriptInference` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AF, 32/32 PASS): plain unannotated JS (`fib`, `gcd`, `isPrime` with zero TS types) compiles cleanly to byte-identical Safe==Fast `.wasm` (`hasMain=true`) and `opt -passes=verify` + `clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 5 soundness negative cases (stringCall, boolReturn, missingReturnPath, uninitLocal, explicitAny). Benchmark (n=15) on ZERO-ANNOTATION JS: `fib(26)`=1.181ms (**2.14x faster than V8 JIT** 2.531ms, 138B .wasm); `sumPrimes(4000)`=138.9us (**4,209x over Tier 0 VM** 584.6ms & **1.35x faster than V8 JIT** 188.2us, 309B .wasm). |
 | `phase5AotLocalTypedArrayAllocAndSimdMain` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AG, 33/33 PASS): zero-annotation local `new Float32Array\|Float64Array\|Int32Array\|Uint8Array(N)` + `.length` compiles to byte-identical Safe==Fast `.wasm` (`hasMain=true`, `mainSimd=true`, repeated-call `memory.fill` zero-init & helper-passing verified) + `opt -passes=verify`/`clang -O3` LLVM native, while rejecting all 5 negative guards (len>65536, dynamicLen, returnTypedArray, shadowTypedArray, >8MB). Benchmark (n=15, warmup=3, zero annotations): `localF32_dot4096` (1,210B .wasm) = 5.24us (**14.94x faster than Node V8 JIT** 78.21us & **117,476x vs Tier 0 VM** 615.05ms); `localU8_xorSum16K` (878B .wasm) = 2.22us (**78.55x faster than Node V8 JIT** 174.01us & **110,404x vs Tier 0 VM** 244.58ms). |
 | `exocompExplainHasMainAndReadmeRefresh` | dxAxScore, parityPassRate | test/cli.test.ts (dxAxScore=100/100) & test/sdk.test.ts PASS: verified `explainCode()` exposing `hasMain`, `hasMainTier1`, `mainSimd`, `usesMemory`, `llvmHasMain` across JSON and human CLI output (`Tier 1 WASM AOT + 128-bit SIMD (__exo_main) [linear-mem]`), `evalHybrid()` repeated zero-init tier=1 parity, and refreshed README.md with verified 50+ suite / 70-program corpus / AOT+SIMD numbers. |
@@ -42,8 +40,10 @@
 | `exocompCliProfileSubcommand` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp profile -e ... --iters 3 --compare-v8 --json` and human output reporting Tier 0 VM median/cold/fuel/mem, Tier 1 WASM + 128-bit SIMD compile/median/speedup, Node V8 parity & speedup, and shell completion registration. |
 | `phase5AotArrowHelpersAndSimdArrayFill` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AK, 37/37 PASS): typed TS arrow libraries (`sq`, `dot`, `addFn`) and zero-annotation plain JS arrow/funcExpr scripts with 32B/iter SIMD `new Array(N).fill(nonZero)` (incl. odd tail N=7) compile cleanly to Safe==Fast byte-identical `.wasm` & `opt -passes=verify`/`clang -O3` LLVM native matching V8 bit-for-bit, while rejecting all 3 soundness guards (TDZ order, mutable `let`, closure capture). Benchmark (n=15, zero annotations, zero TypedArrays): `arrowDot4096_plainJs` (555B .wasm) = 4.09us (**7.88x faster than Node V8 JIT** 32.20us & **9,415x vs Tier 0 VM** 38.48ms); `plainJsArrayDot4096_simdFill` (520B .wasm) = 5.66us (**7.01x faster than V8 JIT** 39.72us & **108,591x vs Tier 0 VM** 614.80ms). |
 | `exocompMcpProfileToolAndSdkRunAgentAll` | dxAxScore, parityPassRate | test/cli.test.ts (dxAxScore=100/100) & test/sdk.test.ts (2/2 PASS): verified MCP exposing 12 tools including `exocomp_profile` returning Tier 0 fuel/timing & Tier 1 eligibility/speedup, and `pool.runAgentAll()` running 5 concurrent multi-turn Code Mode agents capped at `size=2` in exact input order. |
+| `phase5AotLocalNumericObjectSroa` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AL, 38/38 PASS): plain-JS local numeric objects (`integrate` physics helper `usesMemory=false` + `__exo_main` `stats` & shorthand `{ a, b }`) compile to Safe==Fast byte-identical WASM & `opt -passes=verify`/`clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 7 negative guards (escapingObj, unknownProp, dupKey, computedKey, spreadObj, getterObj, stringField). Benchmark (n=15, warmup=3, zero annotations): `sroaPhysics100K` (244B .wasm, zero linear memory!) = 187.47us (**1.21x faster than Node V8 JIT** 226.92us); `sroaStats4096` (372B .wasm) = 27.45us (**1.37x faster than Node V8 JIT** 37.58us & **8,670x vs Tier 0 VM** 238.00ms). |
+| `exocompServeProfileEndpointAndOpenApiUpdate` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` listing `/profile` (14 HTTP routes) and authenticated `POST /profile` profiling an SROA object script (`value=42`, `tier1.eligible=true`, `tier0.fuelUsed>0`). |
 
-## Banked (Permanent Core) (80)
+## Banked (Permanent Core) (82)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -127,6 +127,8 @@
 | `expandedTsCorpus70RealWorldPrograms` | dxAxScore, parityPassRate | BANKED (superseded by 80-program corpus): 70/70 4-way parity verified across 7 cycles. |
 | `phase5WasmSimdElementwiseMinMaxAllTypedArrays` | benchMs, parityPassRate | BANKED (proven across 7 cycles): 8 elementwise min/max SIMD kernels across all 4 TypedArrays (`min3U8` 41.27x, `maxBufU8` 30.59x, `maxBufI32` 14.22x, `min3F32` 7.40x, `min3F64` 4.97x vs V8) verified in Phase 5AD. |
 | `exocompSdkToolTraceAndRetryPolicy` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): SDK `toolTrace`, `toolRetries`, and `toolTimeoutMs` verified in CI. |
+| `phase5WasmSimdFloatEqIndexOfAndU8I32Bitwise3` | benchMs, parityPassRate | BANKED (proven across 7 cycles): 9 3-array bitwise & early-exit F32/F64 search SIMD kernels (`xor3U8` 35.56x, `eqF32` 10.00x, `and3I32` 6.37x, `indexOfF32` 4.69x vs V8) verified in Phase 5AE. |
+| `exocompServeOpenApiSchemaAndInspectEndpoint` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): HTTP `GET /openapi.json` (OpenAPI 3.1.0) & `POST /inspect` verified in CI. |
 
 ## Open Bets (Opt-in) (0)
 

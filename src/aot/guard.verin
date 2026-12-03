@@ -13,6 +13,7 @@ interface {
   const VT_I32_ARR: int = 2
   const VT_U8_ARR: int = 3
   const VT_F32_ARR: int = 4
+  const VT_OBJ: int = 5
 
   // Supported native hardware Math.* intrinsics (lowered to WASM f64.* & LLVM intrinsics)
   const MATH_NONE: int = 0
@@ -84,6 +85,10 @@ interface {
     varStaticLen: i32[]
     varStaticOff: i32[]
     staticMemBytes: int
+    // SROA scalar-replaced numeric object literal fields: (objSlot, propKeyNameId) -> scalar f64 local slot
+    objFieldOwner: i32[]
+    objFieldKeyId: u32[]
+    objFieldSlot: i32[]
   }
 
   /// Look up a node's Type Sidecar kind (`parser.TY_*`), returning TY_ANY if unannotated.
@@ -124,6 +129,12 @@ interface {
 
   /// Match `<localTypedArr>.length` with statically known length (returns >= 0 or -1).
   pure fn matchStaticArrLen(ast: parser.AstPool, plan: AotFnPlan, nodeId: int): int
+
+  /// Resolve an SROA local object dot-access `obj.prop` to its flat scalar f64 slot index, or -1.
+  pure fn resolveObjField(ast: parser.AstPool, plan: AotFnPlan, memNode: int): int
+
+  /// Resolve an SROA local object field `(objSlot, propNameId)` to its flat scalar f64 slot index, or -1.
+  pure fn resolveObjFieldBySlot(ast: parser.AstPool, plan: AotFnPlan, objSlot: int, propNameId: int): int
 
   /// Extract function AST node from top-level `function f()` or `const f = (...) => ...` / `function(...) {}` (else NO_NODE).
   pure fn topFnNode(ast: parser.AstPool, stmt: int): int
@@ -222,6 +233,7 @@ impl {
 
   fn resolveVarSlot {
     for i in 0..plan.varNameIds.len {
+      if (plan.varNameIds[i] == parser.NO_NODE) { continue }
       if astNamesEq(ast, plan.varNameIds[i], nameId) {
         return i
       }
@@ -231,9 +243,35 @@ impl {
 
   pure fn resolveSlotList(ast: parser.AstPool, vars: u32[], nameId: int): int {
     for i in 0..vars.len {
+      if (vars[i] == parser.NO_NODE) { continue }
       if astNamesEq(ast, vars[i], nameId) { return i }
     }
     return -1
+  }
+
+  pure fn findObjFieldList(ast: parser.AstPool, oOwn: i32[], oKey: u32[], oSlot: i32[], objSl: int, propNameId: int): int {
+    for i in 0..oOwn.len {
+      if oOwn[i] == objSl && astNamesEq(ast, oKey[i], propNameId) { return oSlot[i] }
+    }
+    return -1
+  }
+
+  fn resolveObjFieldBySlot {
+    for i in 0..plan.objFieldOwner.len {
+      if plan.objFieldOwner[i] == objSlot && astNamesEq(ast, plan.objFieldKeyId[i], propNameId) {
+        return plan.objFieldSlot[i]
+      }
+    }
+    return -1
+  }
+
+  fn resolveObjField {
+    if (memNode == parser.NO_NODE || ast.kind[memNode] != parser.NK_MEMBER || ast.c[memNode] != 0 || ast.d[memNode] != 0) { return -1 }
+    objN = ast.a[memNode]
+    if (objN == parser.NO_NODE || ast.kind[objN] != parser.NK_IDENT) { return -1 }
+    objSl = resolveVarSlot(ast, plan, ast.a[objN])
+    if (objSl < 0 || plan.varTypes[objSl] != VT_OBJ) { return -1 }
+    return resolveObjFieldBySlot(ast, plan, objSl, ast.b[memNode])
   }
 
   fn matchMathIntrinsic {
@@ -525,7 +563,7 @@ impl {
     return -1
   }
 
-  pure fn checkTypedArrElem(ast: parser.AstPool, tbl: AotModTable, memNode: int, vars: u32[], vTypes: u8[], vLens: i32[], depth: int): bool {
+  pure fn checkTypedArrElem(ast: parser.AstPool, tbl: AotModTable, memNode: int, vars: u32[], vTypes: u8[], vLens: i32[], oOwn: i32[], oKey: u32[], oSlot: i32[], depth: int): bool {
     if ast.kind[memNode] != parser.NK_MEMBER || ast.c[memNode] != 1 || ast.d[memNode] != 0 { return false }
     objN = ast.a[memNode]
     if ast.kind[objN] != parser.NK_IDENT { return false }
@@ -533,10 +571,19 @@ impl {
     if sl < 0 { return false }
     vt = vTypes[sl]
     if vt < VT_F64_ARR || vt > VT_F32_ARR { return false }
-    return checkExpr(ast, tbl, ast.b[memNode], vars, vTypes, vLens, depth + 1)
+    return checkExpr(ast, tbl, ast.b[memNode], vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
   }
 
-  pure fn checkExpr(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], vTypes: u8[], vLens: i32[], depth: int): bool {
+  pure fn checkObjProp(ast: parser.AstPool, memNode: int, vars: u32[], vTypes: u8[], oOwn: i32[], oKey: u32[], oSlot: i32[]): bool {
+    if (memNode == parser.NO_NODE || ast.kind[memNode] != parser.NK_MEMBER || ast.c[memNode] != 0 || ast.d[memNode] != 0) { return false }
+    objN = ast.a[memNode]
+    if (objN == parser.NO_NODE || ast.kind[objN] != parser.NK_IDENT) { return false }
+    objSl = resolveSlotList(ast, vars, ast.a[objN])
+    if (objSl < 0 || vTypes[objSl] != VT_OBJ) { return false }
+    return findObjFieldList(ast, oOwn, oKey, oSlot, objSl, ast.b[memNode]) >= 0
+  }
+
+  pure fn checkExpr(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], vTypes: u8[], vLens: i32[], oOwn: i32[], oKey: u32[], oSlot: i32[], depth: int): bool {
     if nodeId == parser.NO_NODE || depth > 32 { return false }
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
@@ -555,31 +602,34 @@ impl {
         slLen = resolveSlotList(ast, vars, ast.a[a])
         if (slLen >= 0 && slLen < vLens.len && vLens[slLen] >= 0) { return true }
       }
-      return checkTypedArrElem(ast, tbl, nodeId, vars, vTypes, vLens, depth)
+      if checkObjProp(ast, nodeId, vars, vTypes, oOwn, oKey, oSlot) { return true }
+      return checkTypedArrElem(ast, tbl, nodeId, vars, vTypes, vLens, oOwn, oKey, oSlot, depth)
     }
     if k == parser.NK_UNARY {
       if a != lexer.TK_MINUS && a != lexer.TK_PLUS && a != lexer.TK_TILDE && a != lexer.TK_BANG { return false }
-      return checkExpr(ast, tbl, b, vars, vTypes, vLens, depth + 1)
+      return checkExpr(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
     }
     if k == parser.NK_UPDATE {
-      if ast.kind[b] != parser.NK_IDENT { return false }
-      sl = resolveSlotList(ast, vars, ast.a[b])
-      return sl >= 0 && vTypes[sl] == VT_F64
+      if ast.kind[b] == parser.NK_IDENT {
+        sl = resolveSlotList(ast, vars, ast.a[b])
+        return sl >= 0 && vTypes[sl] == VT_F64
+      }
+      return checkObjProp(ast, b, vars, vTypes, oOwn, oKey, oSlot)
     }
     if k == parser.NK_BINARY {
       if (a == lexer.TK_STARSTAR) {
         if (!tbl.allowTranscendental && matchExactIntPowExp(ast, c) == 99) { return false }
-        return checkExpr(ast, tbl, b, vars, vTypes, vLens, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, vLens, depth + 1)
+        return checkExpr(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
       }
       if !isSupportedBinOp(a) { return false }
-      return checkExpr(ast, tbl, b, vars, vTypes, vLens, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, vLens, depth + 1)
+      return checkExpr(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
     }
     if (k == parser.NK_LOGICAL) {
       if (a != lexer.TK_AND && a != lexer.TK_OR) { return false }
-      return checkExpr(ast, tbl, b, vars, vTypes, vLens, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, vLens, depth + 1)
+      return checkExpr(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
     }
     if k == parser.NK_COND {
-      return checkExpr(ast, tbl, a, vars, vTypes, vLens, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, vLens, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, vLens, depth + 1)
+      return checkExpr(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
     }
     if k == parser.NK_ASSIGN {
       if a != lexer.TK_ASSIGN && a != lexer.TK_PLUSEQ && a != lexer.TK_MINUSEQ && a != lexer.TK_STAREQ && a != lexer.TK_SLASHEQ { return false }
@@ -587,11 +637,11 @@ impl {
         sl = resolveSlotList(ast, vars, ast.a[b])
         if sl < 0 || vTypes[sl] != VT_F64 { return false }
       } else if ast.kind[b] == parser.NK_MEMBER {
-        if !checkTypedArrElem(ast, tbl, b, vars, vTypes, vLens, depth + 1) { return false }
+        if !checkObjProp(ast, b, vars, vTypes, oOwn, oKey, oSlot) && !checkTypedArrElem(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
       } else {
         return false
       }
-      return checkExpr(ast, tbl, c, vars, vTypes, vLens, depth + 1)
+      return checkExpr(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
     }
     if k == parser.NK_CALL {
       mOp = matchMathIntrinsic(ast, a, c, vars)
@@ -599,7 +649,7 @@ impl {
         if (mOp >= MATH_EXP && !tbl.allowTranscendental) { return false }
         if (mOp == MATH_POW && !tbl.allowTranscendental && matchExactIntPowExp(ast, ast.children[b + 1]) == 99) { return false }
         for i in 0..c {
-          if !checkExpr(ast, tbl, ast.children[b + i], vars, vTypes, vLens, depth + 1) { return false }
+          if !checkExpr(ast, tbl, ast.children[b + i], vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
         }
         return true
       }
@@ -612,7 +662,7 @@ impl {
         argN = ast.children[b + i]
         wantTy = tbl.fnParamTypes[pOff + i]
         if wantTy == VT_F64 {
-          if !checkExpr(ast, tbl, argN, vars, vTypes, vLens, depth + 1) { return false }
+          if !checkExpr(ast, tbl, argN, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
         } else {
           // TypedArray argument must pass an identifier of matching TypedArray type
           if ast.kind[argN] != parser.NK_IDENT { return false }
@@ -625,7 +675,7 @@ impl {
     return false
   }
 
-  fn checkStmt(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], vTypes: u8[], vLens: i32[], allowLocalNew: bool, loopDepth: int, switchDepth: int, depth: int): bool {
+  fn checkStmt(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], vTypes: u8[], vLens: i32[], oOwn: i32[], oKey: u32[], oSlot: i32[], allowLocalNew: bool, loopDepth: int, switchDepth: int, depth: int): bool {
     if nodeId == parser.NO_NODE { return true }
     if depth > 32 { return false }
     k = ast.kind[nodeId]
@@ -642,7 +692,7 @@ impl {
     }
     if k == parser.NK_BLOCK {
       for i in 0..b {
-        if !checkStmt(ast, tbl, ast.children[a + i], vars, vTypes, vLens, false, loopDepth, switchDepth, depth + 1) { return false }
+        if !checkStmt(ast, tbl, ast.children[a + i], vars, vTypes, vLens, oOwn, oKey, oSlot, false, loopDepth, switchDepth, depth + 1) { return false }
       }
       return true
     }
@@ -660,7 +710,38 @@ impl {
           return true
         }
       }
-      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, vTypes, vLens, depth + 1) { return false }
+      // SROA: non-escaping local numeric object literal `const p = { x: e0, y: e1, ... }` (<= 16 static fields)
+      if (c != parser.NO_NODE && ast.kind[c] == parser.NK_OBJECT_LIT) {
+        if existSl >= 0 { return false }
+        pOffO = ast.a[c]
+        pLenO = ast.b[c]
+        if pLenO > 16 { return false }
+        for pi in 0..pLenO {
+          pN = ast.children[pOffO + pi]
+          if (ast.kind[pN] != parser.NK_PROP_INIT || ast.d[pN] != 0 || ast.a[pN] == parser.NO_NODE || ast.flags[pN] != 0) { return false }
+          kId = ast.a[pN]
+          for pj in 0..pi {
+            if astNamesEq(ast, ast.a[ast.children[pOffO + pj]], kId) { return false }
+          }
+          if !checkExpr(ast, tbl, ast.c[pN], vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
+        }
+        objSl = vars.len
+        vars.push(b)
+        vTypes.push(VT_OBJ)
+        vLens.push(-1)
+        for pi in 0..pLenO {
+          pN = ast.children[pOffO + pi]
+          fSl = vars.len
+          vars.push(parser.NO_NODE)
+          vTypes.push(VT_F64)
+          vLens.push(-1)
+          oOwn.push(objSl)
+          oKey.push(ast.a[pN])
+          oSlot.push(fSl)
+        }
+        return true
+      }
+      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
       if existSl >= 0 {
         if vTypes[existSl] != VT_F64 { return false }
       } else {
@@ -671,49 +752,49 @@ impl {
       return true
     }
     if k == parser.NK_EXPR_STMT {
-      return checkExpr(ast, tbl, a, vars, vTypes, vLens, depth + 1)
+      return checkExpr(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
     }
     if k == parser.NK_RETURN {
       if a == parser.NO_NODE { return true }
-      return checkExpr(ast, tbl, a, vars, vTypes, vLens, depth + 1)
+      return checkExpr(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
     }
     if k == parser.NK_IF {
-      if !checkExpr(ast, tbl, a, vars, vTypes, vLens, depth + 1) { return false }
-      if !checkStmt(ast, tbl, b, vars, vTypes, vLens, false, loopDepth, switchDepth, depth + 1) { return false }
-      if c != parser.NO_NODE && !checkStmt(ast, tbl, c, vars, vTypes, vLens, false, loopDepth, switchDepth, depth + 1) { return false }
+      if !checkExpr(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
+      if !checkStmt(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, false, loopDepth, switchDepth, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkStmt(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, false, loopDepth, switchDepth, depth + 1) { return false }
       return true
     }
     if (k == parser.NK_SWITCH) {
-      if !checkExpr(ast, tbl, a, vars, vTypes, vLens, depth + 1) { return false }
+      if !checkExpr(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
       for i in 0..c {
         cs = ast.children[b + i]
         if (ast.kind[cs] != parser.NK_SWITCH_CASE) { return false }
-        if (ast.a[cs] != parser.NO_NODE && !checkExpr(ast, tbl, ast.a[cs], vars, vTypes, vLens, depth + 1)) { return false }
+        if (ast.a[cs] != parser.NO_NODE && !checkExpr(ast, tbl, ast.a[cs], vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)) { return false }
         sOff = ast.b[cs]
         sLen = ast.c[cs]
         for j in 0..sLen {
-          if !checkStmt(ast, tbl, ast.children[sOff + j], vars, vTypes, vLens, false, loopDepth, switchDepth + 1, depth + 1) { return false }
+          if !checkStmt(ast, tbl, ast.children[sOff + j], vars, vTypes, vLens, oOwn, oKey, oSlot, false, loopDepth, switchDepth + 1, depth + 1) { return false }
         }
       }
       return true
     }
     if k == parser.NK_WHILE {
-      return checkExpr(ast, tbl, a, vars, vTypes, vLens, depth + 1) && checkStmt(ast, tbl, b, vars, vTypes, vLens, false, loopDepth + 1, switchDepth, depth + 1)
+      return checkExpr(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) && checkStmt(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, false, loopDepth + 1, switchDepth, depth + 1)
     }
     if (k == parser.NK_DO_WHILE) {
-      return checkStmt(ast, tbl, a, vars, vTypes, vLens, false, loopDepth + 1, switchDepth, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, vLens, depth + 1)
+      return checkStmt(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, false, loopDepth + 1, switchDepth, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1)
     }
     if k == parser.NK_FOR {
       if a != parser.NO_NODE {
         if ast.kind[a] == parser.NK_VAR_DECL {
-          if !checkStmt(ast, tbl, a, vars, vTypes, vLens, false, loopDepth, switchDepth, depth + 1) { return false }
+          if !checkStmt(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, false, loopDepth, switchDepth, depth + 1) { return false }
         } else {
-          if !checkExpr(ast, tbl, a, vars, vTypes, vLens, depth + 1) { return false }
+          if !checkExpr(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
         }
       }
-      if b != parser.NO_NODE && !checkExpr(ast, tbl, b, vars, vTypes, vLens, depth + 1) { return false }
-      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, vTypes, vLens, depth + 1) { return false }
-      return checkStmt(ast, tbl, d, vars, vTypes, vLens, false, loopDepth + 1, switchDepth, depth + 1)
+      if b != parser.NO_NODE && !checkExpr(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, depth + 1) { return false }
+      return checkStmt(ast, tbl, d, vars, vTypes, vLens, oOwn, oKey, oSlot, false, loopDepth + 1, switchDepth, depth + 1)
     }
     return false
   }
@@ -1132,12 +1213,15 @@ impl {
         vars = u32[](cap: pLen + 8)
         vTypes = u8[](cap: pLen + 8)
         vLens = i32[](cap: pLen + 8)
+        oOwn = i32[](cap: 4)
+        oKey = u32[](cap: 4)
+        oSlot = i32[](cap: 4)
         for p in 0..pLen {
           vars.push(ast.a[ast.children[pOff + p]])
           vTypes.push(tbl.fnParamTypes[tpOff + p])
           vLens.push(-1)
         }
-        okBody = isExprB ? checkExpr(ast, tbl, bNode, vars, vTypes, vLens, 0) : checkStmt(ast, tbl, bNode, vars, vTypes, vLens, false, 0, 0, 0)
+        okBody = isExprB ? checkExpr(ast, tbl, bNode, vars, vTypes, vLens, oOwn, oKey, oSlot, 0) : checkStmt(ast, tbl, bNode, vars, vTypes, vLens, oOwn, oKey, oSlot, false, 0, 0, 0)
         if okBody && tbl.fnInferred[i] == 1 {
           okBody = isExprB ? isNumericValueExpr(ast, bNode) : (stmtAlwaysReturns(ast, bNode, 0) && checkMainReturnsNumeric(ast, bNode, 0) && hasNoUninitVar(ast, bNode, 0))
         }
@@ -1181,12 +1265,15 @@ impl {
               vars = u32[](cap: pLen + 8)
               vTypes = u8[](cap: pLen + 8)
               vLens = i32[](cap: pLen + 8)
+              oOwn2 = i32[](cap: 4)
+              oKey2 = u32[](cap: 4)
+              oSlot2 = i32[](cap: 4)
               for p in 0..pLen {
                 vars.push(ast.a[ast.children[pOff + p]])
                 vTypes.push(tbl.fnParamTypes[tpOff + p])
                 vLens.push(-1)
               }
-              ok2 = isExprB ? checkExpr(ast, tbl, bNode, vars, vTypes, vLens, 0) : checkStmt(ast, tbl, bNode, vars, vTypes, vLens, false, 0, 0, 0)
+              ok2 = isExprB ? checkExpr(ast, tbl, bNode, vars, vTypes, vLens, oOwn2, oKey2, oSlot2, 0) : checkStmt(ast, tbl, bNode, vars, vTypes, vLens, oOwn2, oKey2, oSlot2, false, 0, 0, 0)
               if !ok2 {
                 tbl.fnEligible[i] = 0
                 ch2 = true
@@ -1213,15 +1300,15 @@ impl {
     emptyI = i32[](cap: 0)
     fnN = topFnNode(ast, fnNodeId)
     if fnN == parser.NO_NODE {
-      return AotFnPlan { eligible: false, reason: "not a function declaration", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+      return AotFnPlan { eligible: false, reason: "not a function declaration", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
     }
     fl = ast.flags[fnN]
     if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 {
-      return AotFnPlan { eligible: false, reason: "async/generator requires Tier 0 state machine", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+      return AotFnPlan { eligible: false, reason: "async/generator requires Tier 0 state machine", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
     }
     nameId = topFnNameId(ast, fnNodeId)
     if nameId == parser.NO_NODE {
-      return AotFnPlan { eligible: false, reason: "anonymous function", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+      return AotFnPlan { eligible: false, reason: "anonymous function", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
     }
     fnName = ast.getName(nameId)
     // Verify function is registered & eligible in tbl (enforces TDZ for `const fn = (...) => ...`!)
@@ -1233,12 +1320,12 @@ impl {
       }
     }
     if tblRow < 0 {
-      return AotFnPlan { eligible: false, reason: "function binding requires Tier 0 (TDZ or non-const)", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+      return AotFnPlan { eligible: false, reason: "function binding requires Tier 0 (TDZ or non-const)", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
     }
     infRowIdx = (tbl.fnEligible[tblRow] == 1 && tbl.fnInferred[tblRow] == 1) ? tblRow : -1
     retTy = lookupNodeType(ast, fnN)
     if retTy != parser.TY_NUMBER && !(infRowIdx >= 0 && !hasTypeAnnotation(ast, fnN)) {
-      return AotFnPlan { eligible: false, reason: "return type is not annotated 'number'", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+      return AotFnPlan { eligible: false, reason: "return type is not annotated 'number'", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
     }
 
     pOff = fnParamsOff(ast, fnN)
@@ -1248,16 +1335,19 @@ impl {
     vars = u32[](cap: pLen + 8)
     vTypes = u8[](cap: pLen + 8)
     vLens = i32[](cap: pLen + 8)
+    oOwn = i32[](cap: 4)
+    oKey = u32[](cap: 4)
+    oSlot = i32[](cap: 4)
     usesMem = false
     for i in 0..pLen {
       pNode = ast.children[pOff + i]
       if ast.b[pNode] != parser.NO_NODE || ast.c[pNode] == 1 {
-        return AotFnPlan { eligible: false, reason: "default/rest parameters require Tier 0", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+        return AotFnPlan { eligible: false, reason: "default/rest parameters require Tier 0", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
       }
       pt = lookupParamAotType(ast, pNode)
       if pt < 0 && infRowIdx >= 0 && !hasTypeAnnotation(ast, pNode) { pt = tbl.fnParamTypes[tbl.fnParamOff[infRowIdx] + i] }
       if pt < 0 {
-        return AotFnPlan { eligible: false, reason: "parameter missing 'number'|'Float64Array'|'Int32Array' Type Sidecar annotation", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+        return AotFnPlan { eligible: false, reason: "parameter missing 'number'|'Float64Array'|'Int32Array' Type Sidecar annotation", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
       }
       if pt != VT_F64 { usesMem = true }
       vars.push(ast.a[pNode])
@@ -1265,9 +1355,9 @@ impl {
       vLens.push(-1)
     }
 
-    okBody = isExprB ? checkExpr(ast, tbl, bodyNode, vars, vTypes, vLens, 0) : checkStmt(ast, tbl, bodyNode, vars, vTypes, vLens, false, 0, 0, 0)
+    okBody = isExprB ? checkExpr(ast, tbl, bodyNode, vars, vTypes, vLens, oOwn, oKey, oSlot, 0) : checkStmt(ast, tbl, bodyNode, vars, vTypes, vLens, oOwn, oKey, oSlot, false, 0, 0, 0)
     if !okBody {
-      return AotFnPlan { eligible: false, reason: "body contains dynamic/heap/Proxy operations (falling back to Tier 0)", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: vars.len, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+      return AotFnPlan { eligible: false, reason: "body contains dynamic/heap/Proxy operations (falling back to Tier 0)", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: vars.len, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
     }
 
     return AotFnPlan {
@@ -1283,6 +1373,9 @@ impl {
       varStaticLen: emptyI,
       varStaticOff: emptyI,
       staticMemBytes: 0,
+      objFieldOwner: oOwn,
+      objFieldKeyId: oKey,
+      objFieldSlot: oSlot,
     }
   }
 
@@ -1354,6 +1447,9 @@ impl {
     vars = u32[](cap: 8)
     vTypes = u8[](cap: 8)
     vLens = i32[](cap: 8)
+    oOwn = i32[](cap: 8)
+    oKey = u32[](cap: 8)
+    oSlot = i32[](cap: 8)
     lastRuntime = parser.NO_NODE
     runtimeCount = 0
 
@@ -1363,34 +1459,34 @@ impl {
       if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY || isEligibleTopFnStmt(tbl, stmt)) { continue }
       // Reject uninitialized top-level vars (JS value is `undefined`, not `0`)
       if sk == parser.NK_VAR_DECL && ast.c[stmt] == parser.NO_NODE {
-        return AotFnPlan { eligible: false, reason: "uninitialized top-level var", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+        return AotFnPlan { eligible: false, reason: "uninitialized top-level var", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
       }
-      if !checkStmt(ast, tbl, stmt, vars, vTypes, vLens, true, 0, 0, 0) {
-        return AotFnPlan { eligible: false, reason: "top-level body requires Tier 0", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+      if !checkStmt(ast, tbl, stmt, vars, vTypes, vLens, oOwn, oKey, oSlot, true, 0, 0, 0) {
+        return AotFnPlan { eligible: false, reason: "top-level body requires Tier 0", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
       }
       if !checkMainReturnsNumeric(ast, stmt, 0) {
-        return AotFnPlan { eligible: false, reason: "top-level return may be non-numeric", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+        return AotFnPlan { eligible: false, reason: "top-level return may be non-numeric", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
       }
       lastRuntime = stmt
       runtimeCount += 1
     }
 
     if runtimeCount == 0 || lastRuntime == parser.NO_NODE || ast.kind[lastRuntime] != parser.NK_RETURN {
-      return AotFnPlan { eligible: false, reason: "top-level script does not end with numeric return", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+      return AotFnPlan { eligible: false, reason: "top-level script does not end with numeric return", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
     }
 
     vOffs = i32[](cap: vars.len)
     memOff = 0
     usesMem = false
     for v in 0..vars.len {
-      if vTypes[v] != VT_F64 {
+      if vTypes[v] != VT_F64 && vTypes[v] != VT_OBJ {
         usesMem = true
         memOff = (memOff + 15).and(-16)
         vOffs.push(memOff)
         elemB = vTypes[v] == VT_F64_ARR ? 8 : (vTypes[v] == VT_U8_ARR ? 1 : 4)
         memOff = memOff + vLens[v] * elemB
         if memOff > 8388608 {
-          return AotFnPlan { eligible: false, reason: "static TypedArray allocation exceeds 8MB Tier 1 cap", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+          return AotFnPlan { eligible: false, reason: "static TypedArray allocation exceeds 8MB Tier 1 cap", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI }
         }
       } else {
         vOffs.push(-1)
@@ -1410,6 +1506,9 @@ impl {
       varStaticLen: vLens,
       varStaticOff: vOffs,
       staticMemBytes: memOff,
+      objFieldOwner: oOwn,
+      objFieldKeyId: oKey,
+      objFieldSlot: oSlot,
     }
   }
 
