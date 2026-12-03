@@ -11,6 +11,7 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { createInterface } from "node:readline";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -170,6 +171,13 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
       if (hint) env.hint = hint;
       return env;
     },
+    aotCompileJs(code: string, target: "wasm" | "llvm" = "wasm"): any {
+      const raw = String(machine.view("aotCompileJs", code, target));
+      const env = JSON.parse(raw);
+      const hint = axHintForEnvelope(env);
+      if (hint) env.hint = hint;
+      return env;
+    },
     close() {
       (machine as any)?.destroy?.();
     },
@@ -185,12 +193,16 @@ Usage:
   exocomp check <file.ts> [--json]         Static syntax, security, verifier & tool manifest check
   exocomp inspect <file.ts|-e 'code'>      Inspect verified bytecode, Type Sidecar & tool manifest
   exocomp bench <file.ts|-e 'code'>        Run warmup + N-iter microbenchmark (min/p50/p95/mean)
+  exocomp aot <file.ts|-e 'code'>          Phase 5 TS-guided AOT compile to standalone .wasm or .ll
+  exocomp diff <file.ts|-e 'code'>         Differential parity check: Exocomp vs Node.js V8 oracle
   exocomp --stdio [options]                Persistent CORE-style NDJSON Code Mode protocol
 
 Options:
   --fuel <n>          Deterministic fuel budget (default: 100000)
   --max-mem <bytes>   Hard isolate memory cap in bytes (default: 4194304)
   --iters <n>         Benchmark iterations for 'bench' command (default: 20)
+  --target wasm|llvm  AOT output target for 'aot' command (default: wasm)
+  --out <path>        Write emitted .wasm binary or .ll IR to disk
   --engine fast|safe  Select Fast i64 WASM (default) or Safe WASM engine
   --json              Emit SPEC Section 13.2 compact JSON envelope
   --help, -h          Show this help message
@@ -284,6 +296,13 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
       const info = eng.inspectJs(code);
       process.stdout.write(
         JSON.stringify({ id, ok: info.status === "completed", inspect: info }) + "\n",
+      );
+    } else if (op === "aot") {
+      const code = String(req.code ?? "");
+      const target: "wasm" | "llvm" = req.target === "llvm" ? "llvm" : "wasm";
+      const out = eng.aotCompileJs(code, target);
+      process.stdout.write(
+        JSON.stringify({ id, ok: out.status === "completed", aot: out }) + "\n",
       );
     } else if (op === "spawn") {
       // Phase 3 Code Mode multi-turn session spawn (returns completed or suspended+calls+sessionId)
@@ -383,7 +402,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
           id,
           ok: false,
           error: `Unknown op '${op}'`,
-          hint: "Supported ops: ping, eval, check, inspect, spawn, resume, snapshot, restore, stats, quit",
+          hint: "Supported ops: ping, eval, check, inspect, aot, spawn, resume, snapshot, restore, stats, quit",
         }) + "\n",
       );
     }
@@ -551,6 +570,108 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       );
     }
     process.exit(0);
+  } else if (cmd === "aot") {
+    const inlineIdx = args.indexOf("-e");
+    const code =
+      inlineIdx >= 0 && inlineIdx + 1 < args.length
+        ? args[inlineIdx + 1]
+        : args[1] && !args[1].startsWith("-")
+          ? readFileSync(resolve(args[1]), "utf8")
+          : null;
+    if (code == null) {
+      console.error("Error: missing file or -e '<code>'. Usage: exocomp aot <file.ts|-e 'code'> [--target wasm|llvm] [--out path]");
+      process.exit(2);
+    }
+    const tgtIdx = args.indexOf("--target");
+    const target: "wasm" | "llvm" = tgtIdx >= 0 && args[tgtIdx + 1] === "llvm" ? "llvm" : "wasm";
+    const outIdx = args.indexOf("--out");
+    const outPath = outIdx >= 0 && outIdx + 1 < args.length ? resolve(args[outIdx + 1]) : null;
+
+    const eng = await loadExocompEngine(mode);
+    const t0 = performance.now();
+    const res = eng.aotCompileJs(code, target);
+    const dt = performance.now() - t0;
+    eng.close();
+
+    if (res.status === "completed" && outPath) {
+      if (target === "wasm") {
+        writeFileSync(outPath, Buffer.from(res.wasmHex, "hex"));
+      } else {
+        writeFileSync(outPath, String(res.llvmIr ?? ""), "utf8");
+      }
+    }
+
+    if (jsonOut) {
+      console.log(JSON.stringify({ ...res, elapsedMs: Number(dt.toFixed(3)), outPath }));
+    } else if (res.status === "completed") {
+      const expNames = (res.exported ?? []).map((e: any) => e.name).join(", ") || "none";
+      const skipCount = (res.skipped ?? []).length;
+      const sizeStr = target === "wasm" ? `${res.wasmBytes}B .wasm` : `${String(res.llvmIr ?? "").length}B .ll`;
+      console.log(
+        `AOT (${target}) · ${sizeStr} · exported=[${expNames}] · fallback=${skipCount} · ${dt.toFixed(2)}ms${outPath ? ` · wrote ${outPath}` : ""}`,
+      );
+      for (const s of res.skipped ?? []) {
+        console.log(`  fallback ${s.name}: ${s.reason}`);
+      }
+    } else {
+      console.log(formatHuman(res, dt));
+    }
+    process.exit(res.status === "completed" ? 0 : 1);
+  } else if (cmd === "diff") {
+    const inlineIdx = args.indexOf("-e");
+    const code =
+      inlineIdx >= 0 && inlineIdx + 1 < args.length
+        ? args[inlineIdx + 1]
+        : args[1] && !args[1].startsWith("-")
+          ? readFileSync(resolve(args[1]), "utf8")
+          : null;
+    if (code == null) {
+      console.error("Error: missing file or -e '<code>'. Usage: exocomp diff <file.ts|-e 'code'> [--json]");
+      process.exit(2);
+    }
+    const eng = await loadExocompEngine(mode);
+    const tExo = performance.now();
+    const exoEnv = eng.evalJs(code, fuel, maxMem);
+    const exoMs = performance.now() - tExo;
+    eng.close();
+
+    let v8Status: "completed" | "error" = "completed";
+    let v8Val: unknown;
+    let v8Err: string | undefined;
+    const tV8 = performance.now();
+    try {
+      const bodyOnly = stripTypeScriptTypes(`function __exo_main() {\n${code}\n}`, { mode: "transform" });
+      const rawV8 = new Function(`"use strict";\n${bodyOnly}\nreturn __exo_main();`)();
+      v8Val = rawV8 === undefined ? { __exo: "undefined" } : JSON.parse(JSON.stringify(rawV8));
+    } catch (err: any) {
+      v8Status = "error";
+      v8Err = String(err?.message ?? err);
+    }
+    const v8Ms = performance.now() - tV8;
+
+    const match =
+      exoEnv.status === "completed" &&
+      v8Status === "completed" &&
+      JSON.stringify(exoEnv.value) === JSON.stringify(v8Val);
+
+    const report = {
+      parity: match,
+      engine: mode,
+      exocomp: { status: exoEnv.status, value: exoEnv.value, kind: exoEnv.kind, message: exoEnv.message, ms: Number(exoMs.toFixed(3)), fuelUsed: exoEnv.fuelUsed ?? 0 },
+      v8: { status: v8Status, value: v8Val, error: v8Err, ms: Number(v8Ms.toFixed(3)) },
+    };
+    if (jsonOut) {
+      console.log(JSON.stringify(report));
+    } else if (match) {
+      console.log(
+        `DIFF MATCH (${mode} == V8) · value=${JSON.stringify(exoEnv.value)} · exocomp=${report.exocomp.ms}ms (${report.exocomp.fuelUsed} fuel) · v8=${report.v8.ms}ms`,
+      );
+    } else {
+      console.log(`DIFF MISMATCH (${mode} != V8)`);
+      console.log(`  exocomp: ${JSON.stringify(report.exocomp)}`);
+      console.log(`  v8:      ${JSON.stringify(report.v8)}`);
+    }
+    process.exit(match ? 0 : 1);
   } else {
     console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);
     process.exit(2);

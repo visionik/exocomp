@@ -816,21 +816,26 @@ impl {
         }
       }
       43 => { // NK_LOGICAL (&&, ||, ??)
-        emitExpr(ctx, b, dst)
+        // Use a fresh temp if `dst` aliases a local slot so RHS can still read the unmodified local!
+        workR = dst < ctx.sc.fnLocalCount[ctx.st[ST_CUR_FN]] ? allocReg(ctx) : dst
+        emitExpr(ctx, b, workR)
         if a == lexer.TK_AND {
-          endJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, dst, ln)
-          emitExpr(ctx, c, dst)
+          endJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, workR, ln)
+          emitExpr(ctx, c, workR)
           patchJump(ctx, endJ, curPc(ctx))
         } else if a == lexer.TK_OR {
-          endJ = emitJump(ctx, bytecode.OP_JMP_IF_TRUE, dst, ln)
-          emitExpr(ctx, c, dst)
+          endJ = emitJump(ctx, bytecode.OP_JMP_IF_TRUE, workR, ln)
+          emitExpr(ctx, c, workR)
           patchJump(ctx, endJ, curPc(ctx))
         } else { // ??
-          evalRJ = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, dst, ln)
+          evalRJ = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, workR, ln)
           skipJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
           patchJump(ctx, evalRJ, curPc(ctx))
-          emitExpr(ctx, c, dst)
+          emitExpr(ctx, c, workR)
           patchJump(ctx, skipJ, curPc(ctx))
+        }
+        if workR != dst {
+          emitABC(ctx, bytecode.OP_MOV, dst, workR, 0, ln)
         }
       }
       44 => { // NK_COND (a ? b : c)
@@ -1224,6 +1229,31 @@ impl {
     }
   }
 
+  /// Close open upvalues for lexical `let`/`const` bindings declared inside a loop body.
+  fn emitCloseLoopLocals(ctx: CompCtx, bodyNode: int, ln: int) {
+    if (bodyNode == parser.NO_NODE) { return }
+    if ctx.sc.fnHasCaptured[ctx.st[ST_CUR_FN]] == 0 { return }
+    bk = ctx.ast.kind[bodyNode]
+    if bk == parser.NK_VAR_DECL && ctx.ast.a[bodyNode] != parser.VAR_VAR {
+      emitABC(ctx, bytecode.OP_CLOSE_UPVAL, ctx.sc.resSlot[bodyNode], 1, 0, ln)
+      return
+    }
+    if bk == parser.NK_BLOCK {
+      off = ctx.ast.a[bodyNode]
+      length = ctx.ast.b[bodyNode]
+      for i in 0..length {
+        st = ctx.ast.children[off + i]
+        if (st == parser.NO_NODE) { continue }
+        sk = ctx.ast.kind[st]
+        if sk == parser.NK_VAR_DECL && ctx.ast.a[st] != parser.VAR_VAR {
+          emitABC(ctx, bytecode.OP_CLOSE_UPVAL, ctx.sc.resSlot[st], 1, 0, ln)
+        } else if sk == parser.NK_BLOCK {
+          emitCloseLoopLocals(ctx, st, ln)
+        }
+      }
+    }
+  }
+
   fn emitReturn(ctx: CompCtx, valReg: int, ln: int) {
     // If inside a try/catch with a finally block, route return through the innermost finally!
     fd = ctx.st[ST_FIN_DEPTH]
@@ -1322,7 +1352,9 @@ impl {
         exitJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
         ctx.st[ST_REG_TOP] = savedTop
         emitStmt(ctx, b)
-        patchList(ctx, ctx.loopContHead[ld], startPc)
+        contPc = curPc(ctx)
+        patchList(ctx, ctx.loopContHead[ld], contPc)
+        emitCloseLoopLocals(ctx, b, ln)
         backJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
         patchJump(ctx, backJ, startPc)
         endPc = curPc(ctx)
@@ -1336,6 +1368,7 @@ impl {
         emitStmt(ctx, a)
         contPc = curPc(ctx)
         patchList(ctx, ctx.loopContHead[ld], contPc)
+        emitCloseLoopLocals(ctx, a, ln)
         condR = allocReg(ctx)
         emitExpr(ctx, b, condR)
         backJ = emitJump(ctx, bytecode.OP_JMP_IF_TRUE, condR, ln)
@@ -1368,10 +1401,11 @@ impl {
         emitStmt(ctx, d)
         updPc = curPc(ctx)
         patchList(ctx, ctx.loopContHead[ld], updPc)
-        // ES6 per-iteration lexical binding for `for (let x = ...)` when closure captures exist
+        // ES6 per-iteration lexical binding for `for (let x = ...)` and body `let`/`const` when closure captures exist
         if a != parser.NO_NODE && ctx.ast.kind[a] == parser.NK_VAR_DECL && ctx.ast.a[a] != parser.VAR_VAR && ctx.sc.fnHasCaptured[ctx.st[ST_CUR_FN]] == 1 {
           emitABC(ctx, bytecode.OP_CLOSE_UPVAL, ctx.sc.resSlot[a], 1, 0, ln)
         }
+        emitCloseLoopLocals(ctx, d, ln)
         if c != parser.NO_NODE {
           emitExprVoid(ctx, c)
           ctx.st[ST_REG_TOP] = savedTop
@@ -1396,7 +1430,12 @@ impl {
         emitABC(ctx, bytecode.OP_ITER_NEXT, slot, iterR, doneR, ln)
         exitJ = emitJump(ctx, bytecode.OP_JMP_IF_TRUE, doneR, ln)
         emitStmt(ctx, d)
-        patchList(ctx, ctx.loopContHead[ld], loopTop)
+        contPc = curPc(ctx)
+        patchList(ctx, ctx.loopContHead[ld], contPc)
+        if ctx.sc.fnHasCaptured[ctx.st[ST_CUR_FN]] == 1 {
+          emitABC(ctx, bytecode.OP_CLOSE_UPVAL, slot, 1, 0, ln)
+        }
+        emitCloseLoopLocals(ctx, d, ln)
         backJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
         patchJump(ctx, backJ, loopTop)
         endPc = curPc(ctx)

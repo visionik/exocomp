@@ -185,6 +185,36 @@ export const BETS = defineBets({
     evidence:
       "test/phase3.test.ts PASS: bit-identical EXOC v1 binary snapshots across Safe & Fast WASM, 1-bit tamper rejected with SnapshotCorrupted (SHA-256), cross-process --stdio spawn->snapshot->restore->resume completes cleanly, caps: none.",
   },
+  phase5TsGuidedWasmAndLlvmAot: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Implementing Phase 5 TypeScript-guided AOT (src/aot/guard.verin, src/aot/wasm_aot.verin, src/aot/llvm_aot.verin) emits valid WebAssembly binaries and LLVM IR from Type Sidecar numeric functions with sound Tier 0 fallback, achieving >50x speedup on typed numeric TS kernels while preserving 100% bit-exact parity.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts 3/3 PASS: pure-Verin WASM 1.0 AOT emits 504B .wasm (byte-identical Safe==Fast) achieving 549x-612x speedup over Tier 0 VM (67.1ms->0.12ms) with 100% V8/VM parity + sound Tier 0 fallback; LLVM IR passes opt -passes=verify & clang -O3 parity. Tier 0 sync bench non-inferior (paired n=15: 59.9->60.0ms, +0.2%, p=0.9200; Fast WASM -0.7%), parity 100%.",
+  },
+  differentialAstFuzzer200: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Building a seeded 200+ program differential AST fuzzer in test/fuzz.test.ts validates 100% 4-way parity (Safe == Fast == Native == V8) across randomized strict JS/TS control flow, arithmetic, bitwise, objects, arrays, closures, and exceptions.",
+    metric: "parityPassRate",
+    evidence:
+      "test/fuzz.test.ts 210/210 seeded programs PASS 4-way (Safe == Fast == Native == V8). Caught & fixed 2 real IR compiler bugs in src/ir.verin: per-iteration loop body let/const upvalue closing (emitCloseLoopLocals) and short-circuit &&/||/?? local-register aliasing.",
+  },
+  exocompAotAndDiffCli: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp aot <file.ts> [--target wasm|llvm] [--out ...]` and `exocomp diff <file.ts>` (Exocomp vs V8 parity & latency comparison) enhances DX/AX ergonomics with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): added exocomp aot (wasm/llvm + --out + WebAssembly.instantiate verified), exocomp diff (Exocomp vs V8 TS-stripped parity), and --stdio aot op.",
+  },
 });
 
 export function getExocompFactors(extra: Record<string, string | number | boolean> = {}) {
