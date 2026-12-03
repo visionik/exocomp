@@ -23,6 +23,9 @@ interface {
   const MATH_TRUNC: int = 5
   const MATH_MIN: int = 6
   const MATH_MAX: int = 7
+  const MATH_IMUL: int = 8
+  const MATH_CLZ32: int = 9
+  const MATH_SIGN: int = 10
 
   /// Module-wide table of top-level functions with fixed-point AOT eligibility.
   struct AotModTable {
@@ -164,11 +167,14 @@ impl {
       if astNameEqStr(ast, propId, "ceil") { return MATH_CEIL }
       if astNameEqStr(ast, propId, "floor") { return MATH_FLOOR }
       if astNameEqStr(ast, propId, "trunc") { return MATH_TRUNC }
+      if astNameEqStr(ast, propId, "clz32") { return MATH_CLZ32 }
+      if astNameEqStr(ast, propId, "sign") { return MATH_SIGN }
       return MATH_NONE
     }
     if argCount == 2 {
       if astNameEqStr(ast, propId, "min") { return MATH_MIN }
       if astNameEqStr(ast, propId, "max") { return MATH_MAX }
+      if astNameEqStr(ast, propId, "imul") { return MATH_IMUL }
       return MATH_NONE
     }
     return MATH_NONE

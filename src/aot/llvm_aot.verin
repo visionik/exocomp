@@ -218,9 +218,31 @@ impl {
         } else if mathOp == guard.MATH_MIN {
           a1 = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
           sb.push("  "); sb.push(res); sb.push(" = call double @llvm.minimum.f64(double "); sb.push(a0); sb.push(", double "); sb.push(a1); sb.push(")\n")
-        } else {
+        } else if mathOp == guard.MATH_MAX {
           a1 = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
           sb.push("  "); sb.push(res); sb.push(" = call double @llvm.maximum.f64(double "); sb.push(a0); sb.push(", double "); sb.push(a1); sb.push(")\n")
+        } else if mathOp == guard.MATH_IMUL {
+          a1 = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
+          l0 = reg(nextId(st)); l1 = reg(nextId(st)); i0 = reg(nextId(st)); i1 = reg(nextId(st)); im = reg(nextId(st))
+          sb.push("  "); sb.push(l0); sb.push(" = fptosi double "); sb.push(a0); sb.push(" to i64\n")
+          sb.push("  "); sb.push(i0); sb.push(" = trunc i64 "); sb.push(l0); sb.push(" to i32\n")
+          sb.push("  "); sb.push(l1); sb.push(" = fptosi double "); sb.push(a1); sb.push(" to i64\n")
+          sb.push("  "); sb.push(i1); sb.push(" = trunc i64 "); sb.push(l1); sb.push(" to i32\n")
+          sb.push("  "); sb.push(im); sb.push(" = mul i32 "); sb.push(i0); sb.push(", "); sb.push(i1); sb.push("\n")
+          sb.push("  "); sb.push(res); sb.push(" = sitofp i32 "); sb.push(im); sb.push(" to double\n")
+        } else if mathOp == guard.MATH_CLZ32 {
+          l0 = reg(nextId(st)); i0 = reg(nextId(st)); cz = reg(nextId(st))
+          sb.push("  "); sb.push(l0); sb.push(" = fptosi double "); sb.push(a0); sb.push(" to i64\n")
+          sb.push("  "); sb.push(i0); sb.push(" = trunc i64 "); sb.push(l0); sb.push(" to i32\n")
+          sb.push("  "); sb.push(cz); sb.push(" = call i32 @llvm.ctlz.i32(i32 "); sb.push(i0); sb.push(", i1 false)\n")
+          sb.push("  "); sb.push(res); sb.push(" = uitofp i32 "); sb.push(cz); sb.push(" to double\n")
+        } else {
+          // MATH_SIGN: >0 -> 1, <0 -> -1, else x (+0/-0/NaN)
+          gt = reg(nextId(st)); lt = reg(nextId(st)); s1 = reg(nextId(st))
+          sb.push("  "); sb.push(gt); sb.push(" = fcmp ogt double "); sb.push(a0); sb.push(", 0.000000e+00\n")
+          sb.push("  "); sb.push(lt); sb.push(" = fcmp olt double "); sb.push(a0); sb.push(", 0.000000e+00\n")
+          sb.push("  "); sb.push(s1); sb.push(" = select i1 "); sb.push(lt); sb.push(", double -1.000000e+00, double "); sb.push(a0); sb.push("\n")
+          sb.push("  "); sb.push(res); sb.push(" = select i1 "); sb.push(gt); sb.push(", double 1.000000e+00, double "); sb.push(s1); sb.push("\n")
         }
         return res
       }
@@ -256,9 +278,11 @@ impl {
         return res
       }
       if a == lexer.TK_AMP || a == lexer.TK_PIPE || a == lexer.TK_CARET || a == lexer.TK_SHL || a == lexer.TK_SHR || a == lexer.TK_USHR {
-        i1 = reg(nextId(st)); i2 = reg(nextId(st)); i3 = reg(nextId(st)); res = reg(nextId(st))
-        sb.push("  "); sb.push(i1); sb.push(" = fptosi double "); sb.push(lv); sb.push(" to i32\n")
-        sb.push("  "); sb.push(i2); sb.push(" = fptosi double "); sb.push(rv); sb.push(" to i32\n")
+        l1 = reg(nextId(st)); l2 = reg(nextId(st)); i1 = reg(nextId(st)); i2 = reg(nextId(st)); i3 = reg(nextId(st)); res = reg(nextId(st))
+        sb.push("  "); sb.push(l1); sb.push(" = fptosi double "); sb.push(lv); sb.push(" to i64\n")
+        sb.push("  "); sb.push(i1); sb.push(" = trunc i64 "); sb.push(l1); sb.push(" to i32\n")
+        sb.push("  "); sb.push(l2); sb.push(" = fptosi double "); sb.push(rv); sb.push(" to i64\n")
+        sb.push("  "); sb.push(i2); sb.push(" = trunc i64 "); sb.push(l2); sb.push(" to i32\n")
         bop = a == lexer.TK_AMP ? "and" : (a == lexer.TK_PIPE ? "or" : (a == lexer.TK_CARET ? "xor" : (a == lexer.TK_SHL ? "shl" : (a == lexer.TK_SHR ? "ashr" : "lshr"))))
         sb.push("  "); sb.push(i3); sb.push(" = "); sb.push(bop); sb.push(" i32 "); sb.push(i1); sb.push(", "); sb.push(i2); sb.push("\n")
         conv = a == lexer.TK_USHR ? "uitofp" : "sitofp"
@@ -399,7 +423,7 @@ impl {
     rootOff = ast.a[ast.rootNode]
     rootLen = ast.b[ast.rootNode]
     bodyLl = str.builder(cap: 512)
-    usedMath = u8[8]
+    usedMath = u8[12]
     exportedJson = str.builder(cap: 128)
     skippedJson = str.builder(cap: 128)
     expCount = 0
@@ -491,6 +515,7 @@ impl {
     if usedMath[guard.MATH_TRUNC] == 1 { ll.push("declare double @llvm.trunc.f64(double)\n") }
     if usedMath[guard.MATH_MIN] == 1 { ll.push("declare double @llvm.minimum.f64(double, double)\n") }
     if usedMath[guard.MATH_MAX] == 1 { ll.push("declare double @llvm.maximum.f64(double, double)\n") }
+    if usedMath[guard.MATH_CLZ32] == 1 { ll.push("declare i32 @llvm.ctlz.i32(i32, i1 immarg)\n") }
     ll.push(bodyLl.str())
 
     irStr = ll.str()

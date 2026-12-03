@@ -413,6 +413,66 @@ async function compareArms(basePath: string, treatPath: string, betName: string)
   );
 }
 
+async function runInterleavedWasmAb(baseWasmPath: string, treatWasmPath: string, iters: number, betName: string) {
+  const { createWasmRtMachine } = await import("/home/visionik/projects/statescript/dist/wasm-rt.js");
+  const baseInst = await createWasmRtMachine(readFileSync(resolve(baseWasmPath)));
+  const treatInst = await createWasmRtMachine(readFileSync(resolve(treatWasmPath)));
+
+  // Warmup both engines equally (3x)
+  for (let wu = 0; wu < 3; wu++) {
+    for (const w of WORKLOADS) {
+      baseInst.view("evalJs", w.src, w.fuel ?? 200000, 4 * 1024 * 1024);
+      treatInst.view("evalJs", w.src, w.fuel ?? 200000, 4 * 1024 * 1024);
+    }
+  }
+
+  const runOne = (inst: any): number => {
+    let totalMs = 0;
+    for (const w of WORKLOADS) {
+      const t0 = performance.now();
+      inst.view("evalJs", w.src, w.fuel ?? 200000, 4 * 1024 * 1024);
+      totalMs += performance.now() - t0;
+    }
+    return totalMs;
+  };
+
+  // Counterbalanced ABBA interleaved reps to cancel host CPU drift!
+  const pairs: Array<{ baseline: number; treatment: number }> = [];
+  for (let rep = 0; rep < iters; rep++) {
+    if (rep % 2 === 0) {
+      const b = runOne(baseInst);
+      const t = runOne(treatInst);
+      pairs.push({ baseline: b, treatment: t });
+    } else {
+      const t = runOne(treatInst);
+      const b = runOne(baseInst);
+      pairs.push({ baseline: b, treatment: t });
+    }
+  }
+
+  const baseSum = summarizeSamples(pairs.map((p) => p.baseline));
+  const treatSum = summarizeSamples(pairs.map((p) => p.treatment));
+  const test = pairedTTest(pairs);
+  console.log(
+    JSON.stringify(
+      {
+        mode: "interleaved-abba-wasm",
+        bet: betName,
+        n: iters,
+        baselineMs: Number(baseSum.mean.toFixed(3)),
+        treatmentMs: Number(treatSum.mean.toFixed(3)),
+        deltaMs: Number((treatSum.mean - baseSum.mean).toFixed(3)),
+        deltaPct: test.pctDelta != null ? Number(test.pctDelta.toFixed(2)) : 0,
+        pValue: Number(test.pValue.toFixed(6)),
+        significant: test.significant,
+        ci95: test.ci95,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
 // CLI entrypoint (only runs when executed directly, not when imported as a module)
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1]!)).href;
 if (isMain) {
@@ -423,6 +483,14 @@ if (args[0] === "compare") {
   const betIdx = args.indexOf("--bet");
   const betName = betIdx >= 0 ? args[betIdx + 1]! : "unnamed";
   await compareArms(basePath, treatPath, betName);
+} else if (args[0] === "ab") {
+  const baseWasm = args[1]!;
+  const treatWasm = args[2]!;
+  const iterIdx = args.indexOf("--iters");
+  const iters = iterIdx >= 0 ? Number(args[iterIdx + 1]) : 15;
+  const betIdx = args.indexOf("--bet");
+  const betName = betIdx >= 0 ? args[betIdx + 1]! : "unnamed";
+  await runInterleavedWasmAb(baseWasm, treatWasm, iters, betName);
 } else {
   const armIdx = args.indexOf("--arm");
   const arm = armIdx >= 0 ? args[armIdx + 1]! : "baseline";
