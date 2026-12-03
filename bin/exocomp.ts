@@ -309,6 +309,25 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
       process.stdout.write(
         JSON.stringify({ id, ok: env.status === "completed", envelope: env, elapsedMs: Number(dt.toFixed(3)) }) + "\n",
       );
+    } else if (op === "batch") {
+      const scripts: string[] = Array.isArray(req.scripts) ? req.scripts.map((s: unknown) => String(s)) : [];
+      const hybrid = Boolean(req.hybrid);
+      const fuel = Number(req.fuel ?? defaultFuel);
+      const maxMem = Number(req.maxMem ?? defaultMaxMem);
+      const t0 = performance.now();
+      const results: any[] = [];
+      let allOk = true;
+      for (const s of scripts) {
+        const env = hybrid ? await evalHybrid(s, fuel, maxMem) : eng.evalJs(s, fuel, maxMem);
+        evals += 1;
+        totalFuel += env.fuelUsed ?? 0;
+        if (env.status !== "completed") allOk = false;
+        results.push(env);
+      }
+      const dt = performance.now() - t0;
+      process.stdout.write(
+        JSON.stringify({ id, ok: allOk, count: results.length, results, elapsedMs: Number(dt.toFixed(3)) }) + "\n",
+      );
     } else if (op === "dts") {
       const code = String(req.code ?? "");
       const chk = eng.checkJs(code);
@@ -441,7 +460,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
           id,
           ok: false,
           error: `Unknown op '${op}'`,
-          hint: "Supported ops: ping, eval, eval_hybrid, check, dts, inspect, aot, spawn, resume, snapshot, restore, stats, quit",
+          hint: "Supported ops: ping, eval, eval_hybrid, batch, check, dts, inspect, aot, spawn, resume, snapshot, restore, stats, quit",
         }) + "\n",
       );
     }

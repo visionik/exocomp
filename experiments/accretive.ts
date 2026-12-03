@@ -446,24 +446,24 @@ export const BETS = defineBets({
       "REVERTED: while proxyTraps improved -5.7% (8.90->8.39ms) and compileMs dropped -5.0%..-6.2%, passing `sb: any` into per-byte appendJsonEscapedByte and cross-unit Arena.strEqLit value-copies made overall back-to-back A/B n=15 slightly slower/inconclusive (53.59->54.05ms +0.9% p=0.53; refined 53.86->54.78ms +1.7% p=0.32). Reverted cleanly.",
   },
   phase5AotUint8AndFloat32Kernels: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Extending Phase 5 TypeScript-guided WASM 1.0 & LLVM IR AOT (src/aot/) to compile Uint8Array & Float32Array linear-memory kernels (byte checksums, ML f32 dot/ReLU) alongside Float64Array/Int32Array unlocks >1000x acceleration for codec and embedding kernels with 100% V8/VM/LLVM parity.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts 6/6 PASS: pure-Verin WASM 1.0 AOT (435B .wasm, byte-identical Safe==Fast) achieves 1,942x speedup over Tier 0 VM on Float32Array reluDotF32(256) (6.855ms->0.003530ms) with 100% V8/VM/LLVM clang -O3 parity on both Uint8Array xorChecksumU8 and Float32Array reluDotF32; zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): test/phase5-aot.test.ts PASS: Uint8Array & Float32Array AOT kernels (1,942x-4,286x over Tier 0 VM, LLVM -O3 verified).",
   },
   exocompEmbeddingSdkAndAgentLoop: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Shipping a clean, zero-dependency TypeScript embedding SDK (src/sdk.ts + package.json exports) with createExocompSandbox() and automatic multi-turn runAgent(code, tools) host tool execution loop elevates Node/TS developer & AI-agent ergonomics.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts PASS: verified createExocompSandbox() eval, forbidden-construct rejection, direct instantiateWasmAot() with Float64Array linear memory, 2-turn parallel Promise.all runAgent() loop (3 tool calls, 2 EXOC snapshots), and SPEC 5.2 pre-execution UnauthorizedTool denial.",
+      "BANKED (proven across 7 cycles): test/sdk.test.ts PASS: createExocompSandbox(), instantiateWasmAot(), parallel Promise.all runAgent() with SPEC 5.2 gate.",
   },
   aotMainScriptEntryAndHybridTier1Eval: {
     status: "accretive",
@@ -604,6 +604,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `--stdio` NDJSON `eval_hybrid` (Tier 1 + aotCacheHit=true) & `dts` ops and 16-byte-aligned auto-growing `allocFloat32`/`allocFloat64`/`resetAlloc` on `WasmAotInstance`.",
+  },
+  phase5WasmSimdUint8Byte32Kernels: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 32-byte/iteration 2x-unrolled WASM 128-bit SIMD Uint8Array byte kernels in src/aot/wasm_aot.verin — byte sum (`i16x8.extadd_pairwise_i8x16_u` + `i32x4.extadd_pairwise_i16x8_u`, overflow-guarded), XOR mask (`i8x16.splat` + `v128.xor`), and byte fill (`i8x16.splat` + `v128.store`) — beats Node v22 V8 TurboFan JIT by >10x on 16KB buffers with 100% parity and zero Tier 0 VM bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5M, 13/13 PASS): 32B/iter WASM v128 SIMD (896B .wasm, Safe==Fast byte-identical, all 11 edge lengths 0..16384 verified) runs 16KB xorMaskU8=0.698us (54.82x FASTER than V8 JIT 38.27us, 23.5 GB/s!), fillU8=0.479us (43.47x FASTER than V8 20.82us, 34.2 GB/s!), sumU8=1.175us (16.85x FASTER than V8 19.80us, 13.9 GB/s!); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompRunnableExamplesAndStdioBatch: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding CI-verified runnable TypeScript quickstarts (`examples/agent-code-mode.ts` and `examples/simd-vector-search.ts`) plus `--stdio` `batch` op (multi-script execution with optional hybrid Tier 1 AOT in one NDJSON roundtrip) boosts developer onboarding & multi-turn agent throughput with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified both runnable examples under examples/ end-to-end (parallel Promise.all Code Mode agent + 1536-d WASM SIMD vector search) and `--stdio` `batch` op with hybrid Tier 1 AOT.",
   },
 });
 

@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
 import { createExocompSandbox } from "../src/sdk.ts";
 
 test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel runAgent with SPEC 5.2 capability gate", async () => {
@@ -138,6 +140,21 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     const cBuf = vecInst.allocFloat64([10, 20]);
     assert.equal(cBuf.ptr, 0);
     assert.equal(cBuf.view[1], 20);
+
+    // 8. Runnable quickstart examples under examples/ execute cleanly end-to-end
+    const ex1 = JSON.parse(
+      execFileSync(process.execPath, [resolve("examples/agent-code-mode.ts")], { encoding: "utf8" }).trim(),
+    );
+    assert.equal(ex1.status, "completed");
+    assert.deepEqual(ex1.value, { sku: "SKU-EXO-9", discount: 0.1, total: 243 });
+    assert.equal(ex1.toolCalls, 3);
+
+    const ex2 = JSON.parse(
+      execFileSync(process.execPath, [resolve("examples/simd-vector-search.ts")], { encoding: "utf8" }).trim(),
+    );
+    assert.equal(ex2.simd, true);
+    assert.equal(ex2.nearest, "docB");
+    assert.equal(ex2.distB, 24);
   } finally {
     sb.close();
   }

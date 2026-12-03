@@ -35,6 +35,9 @@ impl {
   const SIMD_VEC_SUB: int = 12
   const SIMD_RELU: int = 13
   const SIMD_RELU_MATH: int = 14
+  const SIMD_U8_SUM: int = 15
+  const SIMD_U8_XOR: int = 16
+  const SIMD_U8_FILL: int = 17
 
   struct SimdLoopPlan {
     kind: int
@@ -58,6 +61,19 @@ impl {
         buf.push(b)
         break
       }
+    }
+  }
+
+  pure fn pushSleb(buf: u8[], valIn: int) {
+    v = valIn
+    while true {
+      b = v.and(127)
+      v = v.shr(7)
+      if (v == 0 && b.and(64) == 0) || (v == -1 && b.and(64) != 0) {
+        buf.push(b)
+        break
+      }
+      buf.push(b.or(128))
     }
   }
 
@@ -417,6 +433,26 @@ impl {
     return false
   }
 
+  fn matchU8Elem(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, idxSlot: int): int {
+    if (nodeId == parser.NO_NODE || ast.kind[nodeId] != parser.NK_MEMBER) { return -1 }
+    if (!isIdentSlot(ast, plan, ast.b[nodeId], idxSlot)) { return -1 }
+    obj = ast.a[nodeId]
+    if (obj == parser.NO_NODE || ast.kind[obj] != parser.NK_IDENT) { return -1 }
+    sl = guard.resolveVarSlot(ast, plan, ast.a[obj])
+    if (sl < 0 || plan.varTypes[sl] != guard.VT_U8_ARR) { return -1 }
+    return sl
+  }
+
+  fn isInvariantScalar(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, idxSlot: int): bool {
+    if (nodeId == parser.NO_NODE) { return false }
+    if ast.kind[nodeId] == parser.NK_NUM_LIT { return true }
+    if ast.kind[nodeId] == parser.NK_IDENT {
+      sl = guard.resolveVarSlot(ast, plan, ast.a[nodeId])
+      return sl >= 0 && sl != idxSlot && plan.varTypes[sl] == guard.VT_F64
+    }
+    return false
+  }
+
   fn matchArrElem(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, idxSlot: int): int {
     if (nodeId == parser.NO_NODE || ast.kind[nodeId] != parser.NK_MEMBER) { return -1 }
     if (!isIdentSlot(ast, plan, ast.b[nodeId], idxSlot)) { return -1 }
@@ -525,6 +561,26 @@ impl {
     //   - VEC_ADD:   y[i] += x[i]          (or y[i] = y[i] + x[i])
     //   - VEC_SCALE: y[i] *= alpha         (or y[i] = y[i] * alpha)
     if ast.kind[accLhs] == parser.NK_MEMBER {
+      // Patterns 16/17: Uint8Array 32-byte/iter SIMD XOR mask & fill
+      u8Sl = matchU8Elem(ast, plan, accLhs, idxSlot)
+      if u8Sl >= 0 {
+        if ast.a[asgn] == lexer.TK_ASSIGN && ast.c[asgn] != parser.NO_NODE {
+          rhsU = ast.c[asgn]
+          if isInvariantScalar(ast, plan, rhsU, idxSlot) {
+            return SimdLoopPlan { kind: SIMD_U8_FILL, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: -1, boundNode: boundNode, valNode: rhsU }
+          }
+          if ast.kind[rhsU] == parser.NK_BINARY && ast.a[rhsU] == lexer.TK_CARET {
+            mNode = parser.NO_NODE
+            if matchU8Elem(ast, plan, ast.b[rhsU], idxSlot) == u8Sl { mNode = ast.c[rhsU] }
+            else if matchU8Elem(ast, plan, ast.c[rhsU], idxSlot) == u8Sl { mNode = ast.b[rhsU] }
+            if isInvariantScalar(ast, plan, mNode, idxSlot) {
+              return SimdLoopPlan { kind: SIMD_U8_XOR, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: -1, boundNode: boundNode, valNode: mNode }
+            }
+          }
+        }
+        return none
+      }
+
       ySl = matchArrElem(ast, plan, accLhs, idxSlot)
       if (ySl < 0) { return none }
       yTy = plan.varTypes[ySl]
@@ -707,10 +763,14 @@ impl {
       }
       return none
     }
-    // Pattern 2: a[i] (vector sum)
+    // Pattern 2: a[i] (vector sum) or Pattern 15: u8[i] (32-byte/iter byte sum)
     sSl = matchArrElem(ast, plan, termNode, idxSlot)
     if sSl >= 0 {
       return SimdLoopPlan { kind: SIMD_SUM, arrTy: plan.varTypes[sSl], idxSlot: idxSlot, accSlot: accSlot, arrASlot: sSl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
+    }
+    u8SumSl = matchU8Elem(ast, plan, termNode, idxSlot)
+    if u8SumSl >= 0 {
+      return SimdLoopPlan { kind: SIMD_U8_SUM, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: accSlot, arrASlot: u8SumSl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
     }
     return none
   }
@@ -777,6 +837,88 @@ impl {
     acc0 = tmpAddrSlot + 5
     acc1 = tmpAddrSlot + 6
     vTmp = tmpAddrSlot + 7
+
+    // Dedicated 32-byte/iteration Uint8Array WASM 128-bit SIMD path (sum, xor, fill)
+    if sp.kind == SIMD_U8_SUM || sp.kind == SIMD_U8_XOR || sp.kind == SIMD_U8_FILL {
+      buf.push(32); pushUleb(buf, sp.idxSlot); emitToI32(buf); buf.push(33); pushUleb(buf, kI32)
+      emitExpr(ast, tbl, plan, fnIdx, sp.boundNode, buf, tmpSlot, tmpAddrSlot)
+      buf.push(34); pushUleb(buf, tmpSlot); emitToI32(buf); buf.push(33); pushUleb(buf, nI32)
+
+      // Guard: f64(kI32) == idx && kI32 >= 0 && f64(nI32) == bound && nI32 >= 32 && kI32 <= (nEnd = nI32 - 32)
+      buf.push(32); pushUleb(buf, kI32); emitBoolToF64(buf)
+      buf.push(32); pushUleb(buf, sp.idxSlot); buf.push(97)
+      buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(0); buf.push(78); buf.push(113)
+      buf.push(32); pushUleb(buf, nI32); emitBoolToF64(buf)
+      buf.push(32); pushUleb(buf, tmpSlot); buf.push(97); buf.push(113)
+      buf.push(32); pushUleb(buf, nI32); buf.push(65); buf.push(32); buf.push(78); buf.push(113)
+      if sp.kind == SIMD_U8_SUM {
+        // Overflow-free guard: nI32 <= 4194304 (4MB -> max i32 lane < 2^28)
+        buf.push(32); pushUleb(buf, nI32); buf.push(65); pushSleb(buf, 4194304); buf.push(76); buf.push(113)
+      }
+      buf.push(32); pushUleb(buf, kI32)
+      buf.push(32); pushUleb(buf, nI32); buf.push(65); buf.push(32); buf.push(107)
+      buf.push(34); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(113)
+
+      buf.push(4); buf.push(64) // if void
+      // pA = arrA + kI32
+      buf.push(32); pushUleb(buf, sp.arrASlot); buf.push(32); pushUleb(buf, kI32); buf.push(106); buf.push(33); pushUleb(buf, pA)
+
+      if sp.kind == SIMD_U8_SUM {
+        emitV128Zero(buf); buf.push(33); pushUleb(buf, acc0)
+        emitV128Zero(buf); buf.push(33); pushUleb(buf, acc1)
+        buf.push(3); buf.push(64) // loop void (32 bytes/iter)
+        for u in 0..2 {
+          offB = u == 0 ? 0 : 16
+          accL = u == 0 ? acc0 : acc1
+          buf.push(32); pushUleb(buf, accL)
+          buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB) // v128.load align=0
+          buf.push(253); buf.push(125) // 0x7D i16x8.extadd_pairwise_i8x16_u
+          buf.push(253); buf.push(127) // 0x7F i32x4.extadd_pairwise_i16x8_u
+          buf.push(253); buf.push(174); buf.push(1) // 0xAE i32x4.add
+          buf.push(33); pushUleb(buf, accL)
+        }
+        buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pA)
+        buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(32); buf.push(106); buf.push(34); pushUleb(buf, kI32)
+        buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(13); buf.push(0)
+        buf.push(11) // end loop
+
+        // Reduce 4 i32 lanes of (acc0 + acc1) into accSlot
+        buf.push(32); pushUleb(buf, acc0); buf.push(32); pushUleb(buf, acc1); buf.push(253); buf.push(174); buf.push(1); buf.push(33); pushUleb(buf, acc0)
+        buf.push(32); pushUleb(buf, sp.accSlot)
+        for lane in 0..4 {
+          buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(27); buf.push(lane); buf.push(184); buf.push(160) // extract_lane + f64.convert_i32_u + f64.add
+        }
+        buf.push(33); pushUleb(buf, sp.accSlot)
+      } else {
+        // SIMD_U8_XOR or SIMD_U8_FILL: acc0 = i8x16.splat(i32(val))
+        emitExpr(ast, tbl, plan, fnIdx, sp.valNode, buf, tmpSlot, tmpAddrSlot)
+        emitToI32(buf)
+        buf.push(253); buf.push(15) // 0x0F i8x16.splat
+        buf.push(33); pushUleb(buf, acc0)
+        buf.push(3); buf.push(64) // loop void (32 bytes/iter)
+        for u in 0..2 {
+          offB = u == 0 ? 0 : 16
+          buf.push(32); pushUleb(buf, pA)
+          if sp.kind == SIMD_U8_XOR {
+            buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB)
+            buf.push(32); pushUleb(buf, acc0)
+            buf.push(253); buf.push(81) // 0x51 v128.xor
+          } else {
+            buf.push(32); pushUleb(buf, acc0)
+          }
+          buf.push(253); buf.push(11); buf.push(0); pushUleb(buf, offB) // v128.store align=0
+        }
+        buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pA)
+        buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(32); buf.push(106); buf.push(34); pushUleb(buf, kI32)
+        buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(13); buf.push(0)
+        buf.push(11) // end loop
+      }
+
+      buf.push(32); pushUleb(buf, kI32); emitBoolToF64(buf)
+      buf.push(33); pushUleb(buf, sp.idxSlot)
+      buf.push(11) // end if
+      return
+    }
 
     shift = sp.arrTy == guard.VT_F64_ARR ? 3 : 2
     pairBytes = sp.arrTy == guard.VT_F64_ARR ? 16 : 8
