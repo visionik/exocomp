@@ -437,6 +437,48 @@ impl {
       return true
     }
     if k == parser.NK_VAR_DECL {
+      if d != parser.NO_NODE {
+        dk = ast.kind[d]
+        if dk == parser.NK_OBJECT_PAT {
+          objSl = guard.resolveVarSlot(ast, plan, ast.a[c])
+          pOffD = ast.a[d]; pLenD = ast.b[d]
+          for pi in 0..pLenD {
+            pN = ast.children[pOffD + pi]
+            fSl = guard.resolveObjFieldBySlot(ast, plan, objSl, ast.a[pN])
+            locSl = guard.resolveVarSlot(ast, plan, ast.b[pN])
+            rv = reg(nextId(st))
+            sb.push("  "); sb.push(rv); sb.push(" = load double, ptr "); sb.push(slotPtr(fSl)); sb.push("\n")
+            sb.push("  store double "); sb.push(rv); sb.push(", ptr "); sb.push(slotPtr(locSl)); sb.push("\n")
+          }
+          return false
+        }
+        if dk == parser.NK_ARRAY_PAT {
+          pOffA = ast.a[d]; pLenA = ast.b[d]
+          if ast.kind[c] == parser.NK_IDENT {
+            arrSl = guard.resolveVarSlot(ast, plan, ast.a[c])
+            vtA = plan.varTypes[arrSl]
+            elemTy = vtA == guard.VT_F64_ARR ? "double" : (vtA == guard.VT_I32_ARR ? "i32" : (vtA == guard.VT_U8_ARR ? "i8" : "float"))
+            arrPtr = arrSl < plan.paramCount ? paramReg(arrSl) : slotPtr(arrSl)
+            for pi in 0..pLenA {
+              elN = ast.children[pOffA + pi]
+              locSl = guard.resolveVarSlot(ast, plan, ast.a[elN])
+              gp = reg(nextId(st))
+              sb.push("  "); sb.push(gp); sb.push(" = getelementptr inbounds "); sb.push(elemTy); sb.push(", ptr "); sb.push(arrPtr); sb.push(", i64 "); sb.push(builtins.formatNum(pi + 0.0)); sb.push("\n")
+              lv = emitLlvmTypedLoad(vtA, gp, sb, st)
+              sb.push("  store double "); sb.push(lv); sb.push(", ptr "); sb.push(slotPtr(locSl)); sb.push("\n")
+            }
+          } else {
+            elOff = ast.a[c]
+            for pi in 0..pLenA {
+              elN = ast.children[pOffA + pi]
+              locSl = guard.resolveVarSlot(ast, plan, ast.a[elN])
+              ev = emitExpr(ast, tbl, plan, ast.children[elOff + pi], sb, st, usedMath)
+              sb.push("  store double "); sb.push(ev); sb.push(", ptr "); sb.push(slotPtr(locSl)); sb.push("\n")
+            }
+          }
+          return false
+        }
+      }
       sl = guard.resolveVarSlot(ast, plan, b)
       if plan.varTypes[sl] == guard.VT_OBJ {
         pOffO = ast.a[c]
@@ -641,6 +683,44 @@ impl {
       }
       sb.push(lblU); sb.push(":\n")
       if c != parser.NO_NODE { emitExpr(ast, tbl, plan, c, sb, st, usedMath) }
+      sb.push("  br label %"); sb.push(lblH); sb.push("\n")
+      sb.push(lblX); sb.push(":\n")
+      return false
+    }
+    if (k == parser.NK_FOR_OF) {
+      idxSl = guard.resolveForOfIdxSlot(plan, nodeId)
+      varSl = guard.resolveVarSlot(ast, plan, b)
+      arrSl = guard.resolveVarSlot(ast, plan, ast.a[c])
+      sLen = plan.varStaticLen[arrSl]
+      vt = plan.varTypes[arrSl]
+      elemTy = vt == guard.VT_F64_ARR ? "double" : (vt == guard.VT_I32_ARR ? "i32" : (vt == guard.VT_U8_ARR ? "i8" : "float"))
+      arrPtr = arrSl < plan.paramCount ? paramReg(arrSl) : slotPtr(arrSl)
+      sb.push("  store double 0.000000e+00, ptr "); sb.push(slotPtr(idxSl)); sb.push("\n")
+      lblH = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblB = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblU = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblX = "L" + builtins.formatNum(nextId(st) + 0.0)
+      sb.push("  br label %"); sb.push(lblH); sb.push("\n")
+      sb.push(lblH); sb.push(":\n")
+      iv = reg(nextId(st)); cv = reg(nextId(st))
+      fLen = sLen + 0.0
+      sb.push("  "); sb.push(iv); sb.push(" = load double, ptr "); sb.push(slotPtr(idxSl)); sb.push("\n")
+      sb.push("  "); sb.push(cv); sb.push(" = fcmp olt double "); sb.push(iv); sb.push(", "); sb.push(formatF64Llvm(f64.bitsLo(fLen), f64.bitsHi(fLen))); sb.push("\n")
+      sb.push("  br i1 "); sb.push(cv); sb.push(", label %"); sb.push(lblB); sb.push(", label %"); sb.push(lblX); sb.push("\n")
+      sb.push(lblB); sb.push(":\n")
+      i64v = reg(nextId(st)); gp = reg(nextId(st))
+      sb.push("  "); sb.push(i64v); sb.push(" = fptosi double "); sb.push(iv); sb.push(" to i64\n")
+      sb.push("  "); sb.push(gp); sb.push(" = getelementptr inbounds "); sb.push(elemTy); sb.push(", ptr "); sb.push(arrPtr); sb.push(", i64 "); sb.push(i64v); sb.push("\n")
+      lv = emitLlvmTypedLoad(vt, gp, sb, st)
+      sb.push("  store double "); sb.push(lv); sb.push(", ptr "); sb.push(slotPtr(varSl)); sb.push("\n")
+      if !emitStmt(ast, tbl, plan, d, sb, st, usedMath, lblX, lblU) {
+        sb.push("  br label %"); sb.push(lblU); sb.push("\n")
+      }
+      sb.push(lblU); sb.push(":\n")
+      iv2 = reg(nextId(st)); nx = reg(nextId(st))
+      sb.push("  "); sb.push(iv2); sb.push(" = load double, ptr "); sb.push(slotPtr(idxSl)); sb.push("\n")
+      sb.push("  "); sb.push(nx); sb.push(" = fadd double "); sb.push(iv2); sb.push(", 1.000000e+00\n")
+      sb.push("  store double "); sb.push(nx); sb.push(", ptr "); sb.push(slotPtr(idxSl)); sb.push("\n")
       sb.push("  br label %"); sb.push(lblH); sb.push("\n")
       sb.push(lblX); sb.push(":\n")
       return false

@@ -221,6 +221,19 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     assert.equal(h2.tier, 1);
     assert.equal(h2.value, 768);
 
+    // 11c. SDK `sandbox.profile()` unified Tier 0 + Tier 1 AOT/SIMD profiling
+    const profRes = await sb.profile(
+      `const u = new Uint8Array(256); for (let i = 0; i < u.length; i++) u[i] = 2; let s = 0; for (const b of u) s += b; return s;`,
+      { iters: 3 },
+    );
+    assert.equal(profRes.status, "completed");
+    assert.equal(profRes.caps, "none");
+    assert.equal(profRes.value, 512);
+    assert.ok(profRes.tier0.fuelUsed > 0);
+    assert.equal(profRes.tier1.eligible, true);
+    assert.equal(profRes.tier1.simd, true);
+    assert.equal(profRes.tier1.value, 512);
+
     // 12. SDK `runAgent()` lifecycle hooks (`onToolCall`, `onTurn`) & cooperative `AbortSignal` / `timeoutMs`
     const toolEvents: Array<{ name: string; turn: number }> = [];
     const turnEvents: Array<{ turn: number; toolCalls: number; hasSnap: boolean }> = [];
@@ -377,6 +390,11 @@ test("Exocomp Isolate Pool: createExocompPool bounded concurrency, evalAll hybri
     assert.equal(st.peakConcurrency, 2);
     assert.ok(st.tier1Evals >= 2);
     assert.equal(st.closed, false);
+
+    const poolProf = await pool.profile("const p = { x: 10, y: 32 }; const { x, y } = p; return x + y;", { iters: 2 });
+    assert.equal(poolProf.status, "completed");
+    assert.equal(poolProf.value, 42);
+    assert.equal(poolProf.tier1.eligible, true);
 
     pool.close();
     assert.equal(pool.stats().closed, true);

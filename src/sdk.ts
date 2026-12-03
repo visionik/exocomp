@@ -114,6 +114,28 @@ export interface SandboxStats {
   totalFuel: number;
 }
 
+export interface ProfileResult {
+  status: string;
+  engine: "fast" | "safe";
+  caps: "none";
+  iters: number;
+  value?: unknown;
+  tools: string[];
+  bytecode: { fnCount: number; codeCount: number; icCount: number; typeAnnotations: number };
+  tier0: { coldMs: number; medianMs: number; fuelUsed: number; memBytes: number };
+  tier1: {
+    eligible: boolean;
+    simd: boolean;
+    wasmBytes: number;
+    compileMs?: number;
+    medianMs?: number;
+    speedupVsTier0?: number;
+    value?: number;
+  };
+  kind?: string;
+  message?: string;
+}
+
 export interface ExocompSandbox {
   readonly mode: "fast" | "safe";
   readonly cacheHit: boolean;
@@ -127,6 +149,8 @@ export interface ExocompSandbox {
   dts(code: string): { status: string; tools: string[]; dts: string; kind?: string; message?: string };
   /** Explain Tier 1 WASM AOT/SIMD eligibility vs Tier 0 VM fallback with actionable hints. */
   explain(code: string): any;
+  /** Profile a TS/JS script across Tier 0 VM (fuel, memory, timing) and Tier 1 WASM AOT + 128-bit SIMD. */
+  profile(code: string, opts?: EvalOptions & { iters?: number }): Promise<ProfileResult>;
   inspect(code: string): any;
   aot(code: string, target?: "wasm" | "llvm"): any;
   instantiateWasmAot(code: string): Promise<WasmAotInstance>;
@@ -285,6 +309,85 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
 
     explain(code: string): any {
       return explainCode(eng, code);
+    },
+
+    async profile(code: string, opts?: EvalOptions & { iters?: number }): Promise<ProfileResult> {
+      const pIters = Math.max(1, Math.min(50, Math.floor(opts?.iters ?? 5)));
+      const pFuel = opts?.fuel ?? defaultFuel;
+      const pMem = opts?.maxMem ?? defaultMaxMem;
+      const rep = explainCode(eng, code) as any;
+      if (rep.status !== "completed") {
+        return {
+          status: rep.status,
+          engine: eng.mode,
+          caps: "none",
+          iters: pIters,
+          tools: [],
+          bytecode: { fnCount: 0, codeCount: 0, icCount: 0, typeAnnotations: 0 },
+          tier0: { coldMs: 0, medianMs: 0, fuelUsed: 0, memBytes: 0 },
+          tier1: { eligible: false, simd: false, wasmBytes: 0 },
+          kind: rep.kind,
+          message: rep.message,
+        };
+      }
+      const med = (xs: number[]): number => {
+        const s = [...xs].sort((a, b) => a - b);
+        return s[Math.floor(s.length / 2)] ?? 0;
+      };
+      const tc0 = performance.now();
+      const vmEnv = eng.evalJs(code, pFuel, pMem);
+      const t0Cold = performance.now() - tc0;
+      const t0s: number[] = [];
+      if (vmEnv.status === "completed") {
+        for (let k = 0; k < pIters; k++) {
+          const s0 = performance.now();
+          eng.evalJs(code, pFuel, pMem);
+          t0s.push(performance.now() - s0);
+        }
+      }
+      const t0Med = t0s.length > 0 ? med(t0s) : t0Cold;
+      let tier1: ProfileResult["tier1"] = { eligible: false, simd: false, wasmBytes: rep.wasmBytes ?? 0 };
+      if (rep.hasMain) {
+        const ac0 = performance.now();
+        const aot = eng.aotCompileJs(code, "wasm");
+        const { instance } = await WebAssembly.instantiate(Buffer.from(String(aot.wasmHex), "hex"));
+        const compileMs = performance.now() - ac0;
+        const mainFn = (instance.exports as Record<string, () => number>).__exo_main;
+        const val = mainFn();
+        const reps = 20;
+        const t1s: number[] = [];
+        for (let k = 0; k < pIters; k++) {
+          const s1 = performance.now();
+          for (let r = 0; r < reps; r++) mainFn();
+          t1s.push((performance.now() - s1) / reps);
+        }
+        const t1Med = med(t1s);
+        tier1 = {
+          eligible: true,
+          simd: Boolean(rep.mainSimd),
+          wasmBytes: Number(aot.wasmBytes ?? 0),
+          compileMs: Number(compileMs.toFixed(3)),
+          medianMs: Number(t1Med.toFixed(5)),
+          speedupVsTier0: t1Med > 0 ? Number((t0Med / t1Med).toFixed(2)) : undefined,
+          value: normAotNum(val),
+        };
+      }
+      return {
+        status: vmEnv.status,
+        engine: eng.mode,
+        caps: "none",
+        iters: pIters,
+        value: vmEnv.value,
+        tools: rep.tools,
+        bytecode: rep.bytecode,
+        tier0: {
+          coldMs: Number(t0Cold.toFixed(3)),
+          medianMs: Number(t0Med.toFixed(3)),
+          fuelUsed: vmEnv.fuelUsed ?? 0,
+          memBytes: vmEnv.memBytes ?? 0,
+        },
+        tier1,
+      };
     },
 
     inspect(code: string): any {
@@ -699,6 +802,7 @@ export interface ExocompPool {
   ): Promise<AgentRunResult>;
   check(code: string): Promise<ExocompEnvelope>;
   explain(code: string): Promise<any>;
+  profile(code: string, opts?: EvalOptions & { iters?: number }): Promise<ProfileResult>;
   /** Evaluate a batch of scripts with bounded concurrency (`pool.size`), preserving input order. */
   evalAll(
     scripts: string[],
@@ -788,6 +892,10 @@ export async function createExocompPool(opts?: ExocompPoolOptions): Promise<Exoc
 
     explain(code: string): Promise<any> {
       return pool.withWorker((sb) => sb.explain(code));
+    },
+
+    profile(code: string, profileOpts?: EvalOptions & { iters?: number }): Promise<ProfileResult> {
+      return pool.withWorker((sb) => sb.profile(code, profileOpts));
     },
 
     async evalAll(
