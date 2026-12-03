@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import vm from "node:vm";
@@ -193,9 +194,27 @@ export interface ExocompEnvelope {
   memBytes?: number;
 }
 
+function hashVerinTree(dir: string): string {
+  const h = createHash("sha256");
+  const walk = (d: string) => {
+    for (const name of readdirSync(d).sort()) {
+      const full = join(d, name);
+      const st = statSync(full);
+      if (st.isDirectory()) walk(full);
+      else if (name.endsWith(".verin")) {
+        h.update(full);
+        h.update(readFileSync(full));
+      }
+    }
+  };
+  walk(dir);
+  return h.digest("hex").slice(0, 16);
+}
+
 /**
  * Persistent 4-way differential test runner for Exocomp.
- * Compiles `src/exocomp.verin` ONCE to Safe WASM, Fast i64 WASM, and LLVM Native,
+ * Compiles `src/exocomp.verin` ONCE to Safe WASM, Fast i64 WASM, and LLVM Native
+ * (with content-addressed disk caching in `.exocomp-cache/` unless `noCache` or `asan` is set),
  * then executes any number of JS/TS guest programs across all 4 engines.
  */
 export class ExocompDiffRunner {
@@ -211,29 +230,60 @@ export class ExocompDiffRunner {
 
   constructor(
     entryPath: string,
-    opts: { asan?: boolean; profile?: "dev" | "fast" | "release" } = {},
+    opts: { asan?: boolean; profile?: "dev" | "fast" | "release"; noCache?: boolean } = {},
   ) {
     const absEntry = resolve(entryPath);
     const baseDir = dirname(absEntry);
     const src = readFileSync(absEntry, "utf8");
+    const profile = opts.profile ?? "dev";
+    const useCache = !opts.asan && !opts.noCache;
+    const cacheDir = resolve(baseDir, "..", ".exocomp-cache");
+    const srcHash = useCache ? hashVerinTree(baseDir) : "";
+    const safeCachePath = useCache ? join(cacheDir, `runner-safe-${srcHash}.wasm`) : "";
+    const llCachePath = useCache ? join(cacheDir, `runner-llvm-${srcHash}.ll`) : "";
+    const exeCachePath = useCache ? join(cacheDir, `runner-native-${profile}-${srcHash}`) : "";
 
     // 1. Safe WASM
-    const safeCompiled = compile(src, { baseDir, mode: "safe" });
-    this.safeWasm = safeCompiled.wasm;
+    if (useCache && existsSync(safeCachePath)) {
+      this.safeWasm = new Uint8Array(readFileSync(safeCachePath));
+    } else {
+      const safeCompiled = compile(src, { baseDir, mode: "safe" });
+      this.safeWasm = safeCompiled.wasm;
+      if (useCache) {
+        mkdirSync(cacheDir, { recursive: true });
+        const tmp = `${safeCachePath}.${process.pid}.tmp`;
+        writeFileSync(tmp, this.safeWasm);
+        renameSync(tmp, safeCachePath);
+      }
+    }
     this.safeMachine = createLiveMachine(this.safeWasm, {}, { fuelLimit: 50_000_000 });
 
-    // 2. Fast i64 WASM
+    // 2. Fast i64 WASM (always provides `checked` AST/manifest metadata)
     const fastCompiled = compile(src, { baseDir, mode: "fast", runtime: "wasm-rt" });
     this.fastWasm = fastCompiled.wasm;
     this.checked = fastCompiled.checked;
     this.fastMachine = createWasmRtMachine(this.fastWasm, {}, undefined, { fuelLimit: 50_000_000 });
 
     // 3. LLVM Native persistent worker process (zero ambient caps!)
-    this.llvmIr = emitLlvm(this.checked, { mode: "fast" });
+    if (useCache && existsSync(llCachePath)) {
+      this.llvmIr = readFileSync(llCachePath, "utf8");
+    } else {
+      this.llvmIr = emitLlvm(this.checked, { mode: "fast" });
+      if (useCache) {
+        mkdirSync(cacheDir, { recursive: true });
+        const tmp = `${llCachePath}.${process.pid}.tmp`;
+        writeFileSync(tmp, this.llvmIr, "utf8");
+        renameSync(tmp, llCachePath);
+      }
+    }
     if (llvmToolchain.available) {
-      this.nativeDir = mkdtempSync(join(tmpdir(), "exocomp-runner-"));
-      const exe = join(this.nativeDir, "exocomp_test_runner");
-      const driver = `#include "machine.h"
+      let exePath: string;
+      if (useCache && existsSync(exeCachePath)) {
+        exePath = exeCachePath;
+      } else {
+        this.nativeDir = mkdtempSync(join(tmpdir(), "exocomp-runner-"));
+        const exe = join(this.nativeDir, "exocomp_test_runner");
+        const driver = `#include "machine.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -291,18 +341,28 @@ int main(void) {
   return 0;
 }
 `;
-      buildNativeBinary(this.checked, {
-        mode: "fast",
-        kind: "exe",
-        outPath: exe,
-        profile: opts.profile ?? "dev",
-        allowCapabilities: [],
-        driverCSource: driver,
-        ...(opts.asan
-          ? { extraCFlags: ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"], noCache: true }
-          : {}),
-      });
-      this.nativeProc = spawn(exe, [], {
+        buildNativeBinary(this.checked, {
+          mode: "fast",
+          kind: "exe",
+          outPath: exe,
+          profile,
+          allowCapabilities: [],
+          driverCSource: driver,
+          ...(opts.asan
+            ? { extraCFlags: ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"], noCache: true }
+            : {}),
+        });
+        if (useCache) {
+          mkdirSync(cacheDir, { recursive: true });
+          const tmp = `${exeCachePath}.${process.pid}.tmp`;
+          writeFileSync(tmp, readFileSync(exe), { mode: 0o755 });
+          renameSync(tmp, exeCachePath);
+          exePath = exeCachePath;
+        } else {
+          exePath = exe;
+        }
+      }
+      this.nativeProc = spawn(exePath, [], {
         stdio: ["pipe", "pipe", "pipe"],
         env: { ...process.env, ASAN_OPTIONS: "detect_leaks=0" },
       });

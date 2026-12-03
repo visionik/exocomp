@@ -5,10 +5,10 @@
 
 | Stage | Count | Default |
 |---|---:|---|
-| **Accretive** (proven, live) | 13 | `true` |
+| **Accretive** (proven, live) | 16 | `true` |
 | **Banked** (folded into core) | 0 | core |
 | **Open Bets** (testing) | 0 | `false` |
-| **Dilutive** (rejected tombstones) | 2 | `false` |
+| **Dilutive** (rejected tombstones) | 3 | `false` |
 
 ## Unit Economics Scorecard
 
@@ -24,7 +24,7 @@
 | Objective | `compileMs` | lower | Verin + LLVM native build compile latency |
 | Objective | `dxAxScore` | higher | Automated DX/AX/CLI capability & ergonomics scorecard (0..100) |
 
-## Accretive (Live Defaults) (13)
+## Accretive (Live Defaults) (16)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -41,6 +41,9 @@
 | `phase5TsGuidedWasmAndLlvmAot` | benchMs, parityPassRate | test/phase5-aot.test.ts 3/3 PASS: pure-Verin WASM 1.0 AOT emits 504B .wasm (byte-identical Safe==Fast) achieving 549x-612x speedup over Tier 0 VM (67.1ms->0.12ms) with 100% V8/VM parity + sound Tier 0 fallback; LLVM IR passes opt -passes=verify & clang -O3 parity. Tier 0 sync bench non-inferior (paired n=15: 59.9->60.0ms, +0.2%, p=0.9200; Fast WASM -0.7%), parity 100%. |
 | `differentialAstFuzzer200` | parityPassRate | test/fuzz.test.ts 210/210 seeded programs PASS 4-way (Safe == Fast == Native == V8). Caught & fixed 2 real IR compiler bugs in src/ir.verin: per-iteration loop body let/const upvalue closing (emitCloseLoopLocals) and short-circuit &&/\|\|/?? local-register aliasing. |
 | `exocompAotAndDiffCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): added exocomp aot (wasm/llvm + --out + WebAssembly.instantiate verified), exocomp diff (Exocomp vs V8 TS-stripped parity), and --stdio aot op. |
+| `parserPrattAndZeroAllocFrontend` | benchMs, p95EvalUs, parityPassRate | Code simplification & frontend speedup: deleted 126 net LOC in src/parser.verin (12 recursive precedence functions -> 1 Pratt loop), zero-alloc matchKeyword in src/lexer.verin, zero-alloc internSlice in src/ir.verin. Paired n=15: lexerHeavy 12.67->11.36ms (-10.4%), compileMs 61451->59608ms (-3.0%, -77KB LLVM IR), p95Us -2.5%, Native -1.3%, overall benchMs 60.0->59.8ms (-0.2%, non-inferior), parity 100%. |
+| `vmColdArmsOutline` | benchMs, compileMs, p95EvalUs, parityPassRate | Outlined pushTrapFrame, findProtoAccessor, execHasPropObj, execSuperGet (~250 lines & 18 duplicated trap/accessor/sort frame-push loops removed from vm.executeWithTools; LLVM IR -547KB). Paired n=15 vs Cycle 5: LLVM Native 19.45->18.07ms (-7.1%, p=0.0035, CI95 [-2.22,-0.54]ms, new record!), compileMs 61451->55662ms (-9.4%), benchMs 60.0->58.4ms (-2.5%, Fast -0.3%), parity 100%. |
+| `distPackagingCAbiAndTestCache` | dxAxScore, parityPassRate | test/dist.test.ts PASS: npm run build:dist emits self-contained dist/exocomp.wasm (1003KB), dist/libexocomp.a (3538KB), dist/exocomp.h + verin_rt.h, and manifest.json; C11 FFI host binary links & runs TS natively with 0 ambient OS syscalls. Added content-addressed runner cache in test/diff-harness.ts (bypassed via noCache:true in bench.ts). |
 
 ## Banked (Permanent Core) (0)
 
@@ -50,9 +53,10 @@ _None._
 
 _None._
 
-## Dilutive (Rejected Tombstones) (2)
+## Dilutive (Rejected Tombstones) (3)
 
 | Bet | Metric | Evidence |
 |---|---|---|
 | `simdLexerAndBufCopy` | benchMs, lexerHeavy | FALSIFIED (paired n=15 vs Cycle 2B): benchMs 69.3->71.2ms (+2.7%, p=0.071; Fast WASM +1.5%, Native +5.2%, lexerHeavy +13%). Typical JS tokens have 1-byte space separators and short comments/strings where per-call SIMD helper + CPU-tier dispatch overhead outweighs 16B vector throughput. Reverted; reserve SIMD for >=64B bulk kernels. |
 | `zeroAllocArrAndKeywordLex` | benchMs, lexerHeavy | FALSIFIED (paired n=15 vs Bet 3A): benchMs 60.7->61.8ms (+1.8%, p=0.32; Fast WASM +1.5%, Native +2.4%, lexerHeavy +2.8%, proxyTraps +7.0%). Inlining extra branches into vm.execute bloated I-cache and eager O(N^2) IC dedup added compile overhead. Reverted (retained only >=240 IC overflow safety guard). |
+| `vmCallDstReuseAndLoopCmpJmp` | benchMs, p95EvalUs, parityPassRate | REVERTED: adding 2 new compare-jump arms + in-place frame-cache mutations to the already-large vm.executeWithTools hit LLVM register-spilling / I-cache cliff (paired n=15: 60.0->63.4ms, +5.8%, p=0.0377; Fast +5.5%, Native +6.4%, compileMs +11.5%; duplicated OP_CALL variant was inconclusive at -3.4%, p=0.0839, compileMs +7.3%). Lesson: shrink/outline vm.executeWithTools before adding hot-loop opcodes. |

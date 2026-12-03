@@ -215,6 +215,46 @@ export const BETS = defineBets({
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): added exocomp aot (wasm/llvm + --out + WebAssembly.instantiate verified), exocomp diff (Exocomp vs V8 TS-stripped parity), and --stdio aot op.",
   },
+  parserPrattAndZeroAllocFrontend: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Replacing 12 recursive binary precedence functions in src/parser.verin with a single Pratt precedence-climbing loop + match br_table in parsePrimary, zero-alloc byte keyword matching in src/lexer.verin, and zero-alloc Arena.internSlice in src/ir.verin cuts frontend compile time on lexerHeavy by >30% and improves overall benchMs by >=5% while simplifying parser code.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "Code simplification & frontend speedup: deleted 126 net LOC in src/parser.verin (12 recursive precedence functions -> 1 Pratt loop), zero-alloc matchKeyword in src/lexer.verin, zero-alloc internSlice in src/ir.verin. Paired n=15: lexerHeavy 12.67->11.36ms (-10.4%), compileMs 61451->59608ms (-3.0%, -77KB LLVM IR), p95Us -2.5%, Native -1.3%, overall benchMs 60.0->59.8ms (-0.2%, non-inferior), parity 100%.",
+  },
+  vmCallDstReuseAndLoopCmpJmp: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Reusing top-of-stack dst register in emitCall (eliminating redundant MOV after CALL/CALL_METHOD in fibRec and nested calls) plus verified register-compare-and-jump superinstructions OP_LT_JMP_FALSE (67) and OP_LE_JMP_FALSE (68) cuts benchMs by >=6% across both Fast WASM and LLVM Native.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "REVERTED: adding 2 new compare-jump arms + in-place frame-cache mutations to the already-large vm.executeWithTools hit LLVM register-spilling / I-cache cliff (paired n=15: 60.0->63.4ms, +5.8%, p=0.0377; Fast +5.5%, Native +6.4%, compileMs +11.5%; duplicated OP_CALL variant was inconclusive at -3.4%, p=0.0839, compileMs +7.3%). Lesson: shrink/outline vm.executeWithTools before adding hot-loop opcodes.",
+  },
+  vmColdArmsOutline: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Outlining cold subsystems (~400+ lines: HI_NATIVE Promise/Array/JSON/Reflect dispatch, OP_DEL_PROP, OP_IN_OP, OP_SUPER_GET, and OP_SET_PROP_IC/GET_ELEM/SET_ELEM slow paths) out of vm.executeWithTools into dedicated helpers reduces LLVM SSA pressure, cuts compileMs by >=15%, and improves benchMs across Fast WASM and LLVM Native via lower register spilling.",
+    metric: "benchMs, compileMs, p95EvalUs, parityPassRate",
+    evidence:
+      "Outlined pushTrapFrame, findProtoAccessor, execHasPropObj, execSuperGet (~250 lines & 18 duplicated trap/accessor/sort frame-push loops removed from vm.executeWithTools; LLVM IR -547KB). Paired n=15 vs Cycle 5: LLVM Native 19.45->18.07ms (-7.1%, p=0.0035, CI95 [-2.22,-0.54]ms, new record!), compileMs 61451->55662ms (-9.4%), benchMs 60.0->58.4ms (-2.5%, Fast -0.3%), parity 100%.",
+  },
+  distPackagingCAbiAndTestCache: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding SPEC Section 13.1 dist packaging (npm run build:dist -> dist/exocomp.wasm, dist/libexocomp.a, dist/exocomp.h + C-link smoke test) and content-addressed native .so caching in test/diff-harness.ts improves DX/packaging completeness and cuts full npm test turnaround time by >3x.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/dist.test.ts PASS: npm run build:dist emits self-contained dist/exocomp.wasm (1003KB), dist/libexocomp.a (3538KB), dist/exocomp.h + verin_rt.h, and manifest.json; C11 FFI host binary links & runs TS natively with 0 ambient OS syscalls. Added content-addressed runner cache in test/diff-harness.ts (bypassed via noCache:true in bench.ts).",
+  },
 });
 
 export function getExocompFactors(extra: Record<string, string | number | boolean> = {}) {

@@ -169,103 +169,105 @@ impl {
     return -1
   }
 
-  pure fn matchKeyword(src: str, start: int, n: int): int {
+  pure fn bytesEq(b: u8[], start: int, s: str): bool {
+    for i in 0..s.len {
+      if b[start + i] != s.byte(i) { return false }
+    }
+    return true
+  }
+
+  pure fn matchKeyword(b: u8[], start: int, n: int): int {
     if n < 2 || n > 10 { return TK_IDENT }
-    c0 = src.byte(start)
+    c0 = b[start]
     return match c0 {
       98 => { // b: break
-        if n == 5 && src.slice(start, start + n) == "break" { return TK_BREAK }
+        if n == 5 && bytesEq(b, start, "break") { return TK_BREAK }
         return TK_IDENT
       }
       99 => { // c: case, catch, class, const, continue
-        s = src.slice(start, start + n)
-        if s == "const" { return TK_CONST }
-        if s == "case" { return TK_CASE }
-        if s == "catch" { return TK_CATCH }
-        if s == "continue" { return TK_CONTINUE }
-        if s == "class" { return TK_CLASS }
+        if n == 5 {
+          if bytesEq(b, start, "const") { return TK_CONST }
+          if bytesEq(b, start, "catch") { return TK_CATCH }
+          if bytesEq(b, start, "class") { return TK_CLASS }
+        } else if n == 4 {
+          if bytesEq(b, start, "case") { return TK_CASE }
+        } else if n == 8 {
+          if bytesEq(b, start, "continue") { return TK_CONTINUE }
+        }
         return TK_IDENT
       }
       100 => { // d: default, delete, do
-        s = src.slice(start, start + n)
-        if s == "do" { return TK_DO }
-        if s == "default" { return TK_DEFAULT }
-        if s == "delete" { return TK_DELETE }
+        if n == 2 && b[start + 1] == 111 { return TK_DO }
+        if n == 7 && bytesEq(b, start, "default") { return TK_DEFAULT }
+        if n == 6 && bytesEq(b, start, "delete") { return TK_DELETE }
         return TK_IDENT
       }
       101 => { // e: else, enum, export, extends
-        s = src.slice(start, start + n)
-        if s == "else" { return TK_ELSE }
-        if s == "enum" { return TK_ENUM }
-        if s == "export" { return TK_EXPORT }
-        if s == "extends" { return TK_EXTENDS }
+        if n == 4 {
+          if bytesEq(b, start, "else") { return TK_ELSE }
+          if bytesEq(b, start, "enum") { return TK_ENUM }
+        } else if n == 6 && bytesEq(b, start, "export") { return TK_EXPORT }
+        else if n == 7 && bytesEq(b, start, "extends") { return TK_EXTENDS }
         return TK_IDENT
       }
       102 => { // f: false, finally, for, function
-        s = src.slice(start, start + n)
-        if s == "for" { return TK_FOR }
-        if s == "false" { return TK_FALSE }
-        if s == "function" { return TK_FUNCTION }
-        if s == "finally" { return TK_FINALLY }
+        if n == 3 && bytesEq(b, start, "for") { return TK_FOR }
+        if n == 5 && bytesEq(b, start, "false") { return TK_FALSE }
+        if n == 8 && bytesEq(b, start, "function") { return TK_FUNCTION }
+        if n == 7 && bytesEq(b, start, "finally") { return TK_FINALLY }
         return TK_IDENT
       }
       105 => { // i: if, import, in, instanceof
-        s = src.slice(start, start + n)
-        if s == "if" { return TK_IF }
-        if s == "in" { return TK_IN }
-        if s == "instanceof" { return TK_INSTANCEOF }
-        if s == "import" { return TK_IMPORT }
+        if n == 2 {
+          if b[start + 1] == 102 { return TK_IF }
+          if b[start + 1] == 110 { return TK_IN }
+        } else if n == 6 && bytesEq(b, start, "import") { return TK_IMPORT }
+        else if n == 10 && bytesEq(b, start, "instanceof") { return TK_INSTANCEOF }
         return TK_IDENT
       }
       108 => { // l: let
-        if n == 3 && src.slice(start, start + n) == "let" { return TK_LET }
+        if n == 3 && bytesEq(b, start, "let") { return TK_LET }
         return TK_IDENT
       }
       110 => { // n: new, null
-        s = src.slice(start, start + n)
-        if s == "new" { return TK_NEW }
-        if s == "null" { return TK_NULL }
+        if n == 3 && bytesEq(b, start, "new") { return TK_NEW }
+        if n == 4 && bytesEq(b, start, "null") { return TK_NULL }
         return TK_IDENT
       }
       114 => { // r: return
-        if n == 6 && src.slice(start, start + n) == "return" { return TK_RETURN }
+        if n == 6 && bytesEq(b, start, "return") { return TK_RETURN }
         return TK_IDENT
       }
       115 => { // s: super, switch
-        s = src.slice(start, start + n)
-        if s == "switch" { return TK_SWITCH }
-        if s == "super" { return TK_SUPER }
+        if n == 6 && bytesEq(b, start, "switch") { return TK_SWITCH }
+        if n == 5 && bytesEq(b, start, "super") { return TK_SUPER }
         return TK_IDENT
       }
       116 => { // t: this, throw, true, try, typeof
-        s = src.slice(start, start + n)
-        if s == "true" { return TK_TRUE }
-        if s == "this" { return TK_THIS }
-        if s == "try" { return TK_TRY }
-        if s == "throw" { return TK_THROW }
-        if s == "typeof" { return TK_TYPEOF }
+        if n == 4 {
+          if bytesEq(b, start, "true") { return TK_TRUE }
+          if bytesEq(b, start, "this") { return TK_THIS }
+        } else if n == 3 && bytesEq(b, start, "try") { return TK_TRY }
+        else if n == 5 && bytesEq(b, start, "throw") { return TK_THROW }
+        else if n == 6 && bytesEq(b, start, "typeof") { return TK_TYPEOF }
         return TK_IDENT
       }
       118 => { // v: var, void
-        s = src.slice(start, start + n)
-        if s == "var" { return TK_VAR }
-        if s == "void" { return TK_VOID }
+        if n == 3 && bytesEq(b, start, "var") { return TK_VAR }
+        if n == 4 && bytesEq(b, start, "void") { return TK_VOID }
         return TK_IDENT
       }
       119 => { // w: while, with
-        s = src.slice(start, start + n)
-        if s == "while" { return TK_WHILE }
-        if s == "with" { return TK_WITH }
+        if n == 5 && bytesEq(b, start, "while") { return TK_WHILE }
+        if n == 4 && bytesEq(b, start, "with") { return TK_WITH }
         return TK_IDENT
       }
       97 => { // a: await
-        s = src.slice(start, start + n)
-        if s == "await" { return TK_AWAIT }
+        if n == 5 && bytesEq(b, start, "await") { return TK_AWAIT }
         return TK_IDENT
       }
       121 => { // y: yield
-        s = src.slice(start, start + n)
-        if s == "yield" { return TK_YIELD }
+        if n == 5 && bytesEq(b, start, "yield") { return TK_YIELD }
         return TK_IDENT
       }
       _ => TK_IDENT
@@ -1054,7 +1056,7 @@ impl {
           colNo = i - lineStart + 1
           i += 1
           while i < n && isIdentCont(b[i]) { i += 1 }
-          kw = matchKeyword(src, st, i - st)
+          kw = matchKeyword(b, st, i - st)
           pushTok(ts, kw, st, i - st, lineNo, colNo, seenNl, 0)
           seenNl = 0; continue
         }

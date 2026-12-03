@@ -14,6 +14,7 @@
     "test:phase2": "node --test test/phase2.test.ts",
     "test:corpus": "node --test test/corpus.test.ts",
     "bench": "node experiments/bench.ts",
+    "build:dist": "node scripts/build-dist.ts",
     "accretive:check": "node /home/visionik/projects/deftco/accretive/dist/cli.js check ./experiments/accretive.ts --src ./src --base main",
     "accretive:ledger": "node /home/visionik/projects/deftco/accretive/dist/cli.js ledger ./experiments/accretive.ts --title 'Exocomp Accretive Ledger' --env EXOCOMP_BETS --out ./LEDGER.md"
   },

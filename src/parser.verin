@@ -662,7 +662,8 @@ impl {
 
   fn parseAssign(ctx: ParseCtx): int {
     if ctx.st[ST_ERR_KIND] != ERR_NONE { return NO_NODE }
-    if curKind(ctx) == lexer.TK_YIELD {
+    k0 = curKind(ctx)
+    if k0 == lexer.TK_YIELD {
       ln = ctx.ts.line[ctx.st[ST_POS]]
       cl = ctx.ts.col[ctx.st[ST_POS]]
       adv(ctx, 1)
@@ -680,7 +681,7 @@ impl {
       }
       return addNode(ctx, NK_YIELD, arg, isDel, 0, 0, ln, cl)
     }
-    if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "async") && ctx.st[ST_POS] + 1 < ctx.ts.count && ctx.ts.hadNewline[ctx.st[ST_POS] + 1] == 0 {
+    if k0 == lexer.TK_IDENT && curTextIs(ctx, "async") && ctx.st[ST_POS] + 1 < ctx.ts.count && ctx.ts.hadNewline[ctx.st[ST_POS] + 1] == 0 {
       savePos = ctx.st[ST_POS]
       adv(ctx, 1)
       if curKind(ctx) == lexer.TK_LT && peekKind(ctx, 1) == lexer.TK_IDENT {
@@ -694,10 +695,10 @@ impl {
       ctx.st[ST_POS] = savePos
       ctx.st[ST_ERR_KIND] = ERR_NONE
     }
-    if looksLikeArrow(ctx) {
+    if (k0 == lexer.TK_IDENT || k0 == lexer.TK_LPAREN) && looksLikeArrow(ctx) {
       return parseArrowFn(ctx)
     }
-    if curKind(ctx) == lexer.TK_LT && peekKind(ctx, 1) == lexer.TK_IDENT {
+    if k0 == lexer.TK_LT && peekKind(ctx, 1) == lexer.TK_IDENT {
       savePos = ctx.st[ST_POS]
       skipBalancedAngles(ctx)
       if ctx.st[ST_ERR_KIND] == ERR_NONE && looksLikeArrow(ctx) {
@@ -731,8 +732,26 @@ impl {
     return lhs
   }
 
+  pure fn binPrec(k: int): int {
+    return match k {
+      42 => 1                 // ??
+      41 => 2                 // ||
+      40 => 3                 // &&
+      33 => 4                 // |
+      34 => 5                 // ^
+      32 => 6                 // &
+      43 | 44 | 45 | 46 => 7  // == != === !==
+      47 | 48 | 49 | 50 | 93 | 94 => 8 // < <= > >= in instanceof
+      36 | 37 | 38 => 9       // << >> >>>
+      24 | 25 => 10           // + -
+      26 | 27 | 28 => 11      // * / %
+      29 => 12                // ** (right-associative)
+      _ => 0
+    }
+  }
+
   fn parseConditional(ctx: ParseCtx): int {
-    cond = parseNullish(ctx)
+    cond = parseBinary(ctx, 1)
     if curKind(ctx) == lexer.TK_QUESTION {
       ln = ctx.ts.line[ctx.st[ST_POS]]
       cl = ctx.ts.col[ctx.st[ST_POS]]
@@ -745,179 +764,34 @@ impl {
     return cond
   }
 
-  fn parseNullish(ctx: ParseCtx): int {
-    lhs = parseLogicalOr(ctx)
-    while curKind(ctx) == lexer.TK_QQ {
-      ln = ctx.ts.line[ctx.st[ST_POS]]
-      cl = ctx.ts.col[ctx.st[ST_POS]]
-      adv(ctx, 1)
-      rhs = parseLogicalOr(ctx)
-      lhs = addNode(ctx, NK_LOGICAL, lexer.TK_QQ, lhs, rhs, 0, ln, cl)
-    }
-    return lhs
-  }
-
-  fn parseLogicalOr(ctx: ParseCtx): int {
-    lhs = parseLogicalAnd(ctx)
-    while curKind(ctx) == lexer.TK_OR {
-      ln = ctx.ts.line[ctx.st[ST_POS]]
-      cl = ctx.ts.col[ctx.st[ST_POS]]
-      adv(ctx, 1)
-      rhs = parseLogicalAnd(ctx)
-      lhs = addNode(ctx, NK_LOGICAL, lexer.TK_OR, lhs, rhs, 0, ln, cl)
-    }
-    return lhs
-  }
-
-  fn parseLogicalAnd(ctx: ParseCtx): int {
-    lhs = parseBitOr(ctx)
-    while curKind(ctx) == lexer.TK_AND {
-      ln = ctx.ts.line[ctx.st[ST_POS]]
-      cl = ctx.ts.col[ctx.st[ST_POS]]
-      adv(ctx, 1)
-      rhs = parseBitOr(ctx)
-      lhs = addNode(ctx, NK_LOGICAL, lexer.TK_AND, lhs, rhs, 0, ln, cl)
-    }
-    return lhs
-  }
-
-  fn parseBitOr(ctx: ParseCtx): int {
-    lhs = parseBitXor(ctx)
-    while curKind(ctx) == lexer.TK_PIPE {
-      ln = ctx.ts.line[ctx.st[ST_POS]]
-      cl = ctx.ts.col[ctx.st[ST_POS]]
-      adv(ctx, 1)
-      rhs = parseBitXor(ctx)
-      lhs = addNode(ctx, NK_BINARY, lexer.TK_PIPE, lhs, rhs, 0, ln, cl)
-    }
-    return lhs
-  }
-
-  fn parseBitXor(ctx: ParseCtx): int {
-    lhs = parseBitAnd(ctx)
-    while curKind(ctx) == lexer.TK_CARET {
-      ln = ctx.ts.line[ctx.st[ST_POS]]
-      cl = ctx.ts.col[ctx.st[ST_POS]]
-      adv(ctx, 1)
-      rhs = parseBitAnd(ctx)
-      lhs = addNode(ctx, NK_BINARY, lexer.TK_CARET, lhs, rhs, 0, ln, cl)
-    }
-    return lhs
-  }
-
-  fn parseBitAnd(ctx: ParseCtx): int {
-    lhs = parseEquality(ctx)
-    while curKind(ctx) == lexer.TK_AMP {
-      ln = ctx.ts.line[ctx.st[ST_POS]]
-      cl = ctx.ts.col[ctx.st[ST_POS]]
-      adv(ctx, 1)
-      rhs = parseEquality(ctx)
-      lhs = addNode(ctx, NK_BINARY, lexer.TK_AMP, lhs, rhs, 0, ln, cl)
-    }
-    return lhs
-  }
-
-  fn parseEquality(ctx: ParseCtx): int {
-    lhs = parseRelational(ctx)
-    while true {
-      k = curKind(ctx)
-      if k == lexer.TK_EQ || k == lexer.TK_NEQ || k == lexer.TK_EQEQ || k == lexer.TK_NEQEQ {
-        ln = ctx.ts.line[ctx.st[ST_POS]]
-        cl = ctx.ts.col[ctx.st[ST_POS]]
-        adv(ctx, 1)
-        rhs = parseRelational(ctx)
-        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
-      } else {
-        break
-      }
-    }
-    return lhs
-  }
-
-  fn parseRelational(ctx: ParseCtx): int {
-    lhs = parseShift(ctx)
-    while true {
-      k = curKind(ctx)
-      if k == lexer.TK_LT || k == lexer.TK_LE || k == lexer.TK_GT || k == lexer.TK_GE || k == lexer.TK_IN || k == lexer.TK_INSTANCEOF {
-        ln = ctx.ts.line[ctx.st[ST_POS]]
-        cl = ctx.ts.col[ctx.st[ST_POS]]
-        adv(ctx, 1)
-        rhs = parseShift(ctx)
-        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
-      } else if k == lexer.TK_IDENT && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 && (curTextIs(ctx, "as") || curTextIs(ctx, "satisfies")) {
-        adv(ctx, 1)
-        if curKind(ctx) == lexer.TK_CONST {
-          adv(ctx, 1)
-          recordType(ctx, lhs, TY_ANY, NO_NODE)
-        } else {
-          parseTypeExpr(ctx, lhs)
-        }
-      } else {
-        break
-      }
-    }
-    return lhs
-  }
-
-  fn parseShift(ctx: ParseCtx): int {
-    lhs = parseAdditive(ctx)
-    while true {
-      k = curKind(ctx)
-      if k == lexer.TK_SHL || k == lexer.TK_SHR || k == lexer.TK_USHR {
-        ln = ctx.ts.line[ctx.st[ST_POS]]
-        cl = ctx.ts.col[ctx.st[ST_POS]]
-        adv(ctx, 1)
-        rhs = parseAdditive(ctx)
-        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
-      } else {
-        break
-      }
-    }
-    return lhs
-  }
-
-  fn parseAdditive(ctx: ParseCtx): int {
-    lhs = parseMultiplicative(ctx)
-    while true {
-      k = curKind(ctx)
-      if k == lexer.TK_PLUS || k == lexer.TK_MINUS {
-        ln = ctx.ts.line[ctx.st[ST_POS]]
-        cl = ctx.ts.col[ctx.st[ST_POS]]
-        adv(ctx, 1)
-        rhs = parseMultiplicative(ctx)
-        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
-      } else {
-        break
-      }
-    }
-    return lhs
-  }
-
-  fn parseMultiplicative(ctx: ParseCtx): int {
-    lhs = parseExponent(ctx)
-    while true {
-      k = curKind(ctx)
-      if k == lexer.TK_STAR || k == lexer.TK_SLASH || k == lexer.TK_PERCENT {
-        ln = ctx.ts.line[ctx.st[ST_POS]]
-        cl = ctx.ts.col[ctx.st[ST_POS]]
-        adv(ctx, 1)
-        rhs = parseExponent(ctx)
-        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
-      } else {
-        break
-      }
-    }
-    return lhs
-  }
-
-  fn parseExponent(ctx: ParseCtx): int {
+  /// Pratt precedence-climbing expression loop (replaces 12 recursive precedence functions).
+  fn parseBinary(ctx: ParseCtx, minPrec: int): int {
     lhs = parseUnary(ctx)
-    if curKind(ctx) == lexer.TK_STARSTAR {
+    while true {
+      k = curKind(ctx)
+      // Fast exit on non-operator tokens (comma, semicolon, brackets, parens, braces, colon, assign)
+      if k < 24 {
+        if k == lexer.TK_IDENT && minPrec <= 8 && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 && (curTextIs(ctx, "as") || curTextIs(ctx, "satisfies")) {
+          adv(ctx, 1)
+          if curKind(ctx) == lexer.TK_CONST {
+            adv(ctx, 1)
+            recordType(ctx, lhs, TY_ANY, NO_NODE)
+          } else {
+            parseTypeExpr(ctx, lhs)
+          }
+          continue
+        }
+        break
+      }
+      prec = binPrec(k)
+      if prec < minPrec { break }
       ln = ctx.ts.line[ctx.st[ST_POS]]
       cl = ctx.ts.col[ctx.st[ST_POS]]
       adv(ctx, 1)
-      rhs = parseExponent(ctx)
-      return addNode(ctx, NK_BINARY, lexer.TK_STARSTAR, lhs, rhs, 0, ln, cl)
+      nextMin = prec == 12 ? 12 : (prec + 1)
+      rhs = parseBinary(ctx, nextMin)
+      nk = prec <= 3 ? NK_LOGICAL : NK_BINARY
+      lhs = addNode(ctx, nk, k, lhs, rhs, 0, ln, cl)
     }
     return lhs
   }

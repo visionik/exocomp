@@ -1025,6 +1025,105 @@ impl {
     }
   }
 
+  /// Outlined helper replacing 20+ duplicated Proxy/Accessor/Reflect/Callback frame pushes in vm.executeWithTools.
+  fn pushTrapFrame(
+    mod: bytecode.BytecodeModule, a: arena.Arena, closH: int,
+    thisH: int, thisL: int,
+    a1H: int, a1L: int, a2H: int, a2L: int, a3H: int, a3L: int, a4H: int, a4L: int,
+    nArgs: int, retReg: int, cBase: int, fpNew: int,
+    regsHi: u32[], regsLo: u32[],
+    frFn: u32[], frClos: u32[], frBase: u32[], frPc: u32[],
+    frRetReg: u32[], frIsCtor: u8[], frCbKind: u8[]
+  ): int {
+    tFn = a.closFnId[closH]
+    needR = mod.fnNumRegs[tFn]
+    for r in 0..needR {
+      regsHi[cBase + r] = val.HI_PRIM
+      regsLo[cBase + r] = val.PRIM_UNDEFINED
+    }
+    pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+    if pB == 1 {
+      regsHi[cBase] = thisH
+      regsLo[cBase] = thisL
+    }
+    np = mod.fnNumParams[tFn]
+    if nArgs >= 1 && np >= 1 { regsHi[cBase + pB] = a1H; regsLo[cBase + pB] = a1L }
+    if nArgs >= 2 && np >= 2 { regsHi[cBase + pB + 1] = a2H; regsLo[cBase + pB + 1] = a2L }
+    if nArgs >= 3 && np >= 3 { regsHi[cBase + pB + 2] = a3H; regsLo[cBase + pB + 2] = a3L }
+    if nArgs >= 4 && np >= 4 { regsHi[cBase + pB + 3] = a4H; regsLo[cBase + pB + 3] = a4L }
+    frFn[fpNew] = tFn
+    frClos[fpNew] = closH
+    frBase[fpNew] = cBase
+    frPc[fpNew] = 0
+    frRetReg[fpNew] = retReg
+    frIsCtor[fpNew] = 0
+    frCbKind[fpNew] = CB_NONE
+    return cBase + needR
+  }
+
+  /// Outlined prototype-chain accessor lookup (shared by GET_PROP_IC, SET_PROP_IC, GET_ELEM).
+  pure fn findProtoAccessor(a: arena.Arena, ol: int, kh: int): int {
+    curO = ol
+    steps = 0
+    while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
+      ai = a.findAccessor(curO, kh)
+      if ai >= 0 { return ai }
+      if a.hasOwnProp(curO, kh) { return -1 }
+      curO = a.objProto[curO]
+      steps += 1
+    }
+    return -1
+  }
+
+  /// Outlined non-proxy `in` operator check across arrays & object prototype chains.
+  fn execHasPropObj(var a: arena.Arena, oh: int, ol: int, kh: int, kl: int): bool {
+    if oh == val.HI_ARR {
+      if val.isNum(kh) {
+        idx = int(val.toFloat(kh, kl))
+        return idx >= 0 && idx < a.arrLength(ol)
+      }
+      if kh == val.HI_STR && a.strToVerin(kl) == "length" { return true }
+      return false
+    }
+    if oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
+      ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+      cur = ol
+      while cur != arena.NULL_HANDLE {
+        if a.hasOwnProp(cur, ks) || a.findAccessor(cur, ks) >= 0 { return true }
+        if val.isRomHandle(cur) { break }
+        cur = a.objProto[cur]
+      }
+    }
+    return false
+  }
+
+  /// Outlined `super.prop` lookup walking the prototype chain for the active closure's holder.
+  pure fn execSuperGet(a: arena.Arena, oh: int, ol: int, curClos: int, kh: int): val.JSVal {
+    if oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
+      holder = a.objProto[ol]
+      curP = holder
+      steps = 0
+      while curP != arena.NULL_HANDLE && !val.isRomHandle(curP) && steps < 32 {
+        if a.hasOwnProp(curP, kh) {
+          mv = a.getObjPropByKey(curP, kh)
+          if mv.hi == val.HI_CLOSURE && mv.lo == curClos {
+            holder = curP
+            break
+          }
+        }
+        curP = a.objProto[curP]
+        steps += 1
+      }
+      if holder != arena.NULL_HANDLE && !val.isRomHandle(holder) {
+        supProto = a.objProto[holder]
+        if supProto != arena.NULL_HANDLE {
+          return a.getObjPropByKey(supProto, kh)
+        }
+      }
+    }
+    return val.mkUndefined()
+  }
+
   fn execute {
     return executeWithTools(mod, a, fuelLimit, "")
   }
@@ -1761,8 +1860,7 @@ impl {
             } else {
               hH = a.proxyHandlerHi[ol]; hL = a.proxyHandlerLo[ol]
               tH = a.proxyTargetHi[ol]; tL = a.proxyTargetLo[ol]
-              hasKh = val.mkRomHandle(arena.ROM_STR_HAS)
-              trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, hasKh) : val.mkUndefined()
+              trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, val.mkRomHandle(arena.ROM_STR_HAS)) : val.mkUndefined()
               if trapV.hi == val.HI_CLOSURE {
                 if fp + 2 >= MAX_CALL_DEPTH {
                   err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
@@ -1770,27 +1868,11 @@ impl {
                 } else {
                   ks = regsHi[base + rb] == val.HI_STR ? regsLo[base + rb] : a.internStr(builtins.valToStr(a, regsHi[base + rb], regsLo[base + rb]))
                   fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
-                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
-                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, tH, tL, val.HI_STR, ks, 0, 0, 0, 0, 2, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
                 }
               } else {
-                // Forward `in` to target
-                found = false
-                if tH == val.HI_OBJ && !val.isRomHandle(tL) && tL < builtins.NS_BASE {
-                  ks = a.internStr(builtins.valToStr(a, regsHi[base + rb], regsLo[base + rb]))
-                  cur = tL
-                  while cur != arena.NULL_HANDLE {
-                    if a.hasOwnProp(cur, ks) { found = true; break }
-                    if val.isRomHandle(cur) { break }
-                    cur = a.objProto[cur]
-                  }
-                }
+                found = execHasPropObj(a, tH, tL, regsHi[base + rb], regsLo[base + rb])
                 regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = found ? val.PRIM_TRUE : val.PRIM_FALSE
               }
             }
@@ -1798,24 +1880,7 @@ impl {
             err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot use 'in' operator on non-object")
             throwHi = err.hi; throwLo = err.lo; throwing = true
           } else {
-            found = false
-            if oh == val.HI_ARR {
-              kh = regsHi[base + rb]; kl = regsLo[base + rb]
-              if val.isNum(kh) {
-                idx = int(val.toFloat(kh, kl))
-                found = idx >= 0 && idx < a.arrLength(ol)
-              } else if kh == val.HI_STR && a.strToVerin(kl) == "length" {
-                found = true
-              }
-            } else if !val.isRomHandle(ol) && ol < builtins.NS_BASE {
-              ks = a.internStr(builtins.valToStr(a, regsHi[base + rb], regsLo[base + rb]))
-              cur = ol
-              while cur != arena.NULL_HANDLE {
-                if a.hasOwnProp(cur, ks) || a.findAccessor(cur, ks) >= 0 { found = true; break }
-                if val.isRomHandle(cur) { break }
-                cur = a.objProto[cur]
-              }
-            }
+            found = execHasPropObj(a, oh, ol, regsHi[base + rb], regsLo[base + rb])
             regsHi[base + ra] = val.HI_PRIM
             regsLo[base + ra] = found ? val.PRIM_TRUE : val.PRIM_FALSE
           }
@@ -1976,15 +2041,8 @@ impl {
                   err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
                   throwHi = err.hi; throwLo = err.lo; throwing = true
                 } else {
-                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
-                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = kh }
-                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = oh; regsLo[cBase + pB + 2] = ol }
-                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, tH, tL, val.HI_STR, kh, oh, ol, 0, 0, 3, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
                 }
                 proxyHandled = true
               } else {
@@ -2003,28 +2061,14 @@ impl {
               regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
             } else {
               // Check property getters only if isolate has defined any accessors (unlocks O(1) PIC!)
-              accIdx = -1
-              if a.accCount > 0 {
-                curO = ol
-                steps = 0
-                while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
-                  ai = a.findAccessor(curO, kh)
-                  if ai >= 0 { accIdx = ai; break }
-                  if a.hasOwnProp(curO, kh) { break }
-                  curO = a.objProto[curO]
-                  steps += 1
-                }
-              }
+              accIdx = a.accCount > 0 ? findProtoAccessor(a, ol, kh) : -1
               if accIdx >= 0 && a.accGetHi[accIdx] == val.HI_CLOSURE {
                 if fp + 1 >= MAX_CALL_DEPTH {
                   err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
                   throwHi = err.hi; throwLo = err.lo; throwing = true
                 } else {
-                  gClos = a.accGetLo[accIdx]; gFn = a.closFnId[gClos]; needR = mod.fnNumRegs[gFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  if mod.fnIsArrow[gFn] == 0 { regsHi[cBase] = oh; regsLo[cBase] = ol }
-                  fp += 1; frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, a.accGetLo[accIdx], oh, ol, 0, 0, 0, 0, 0, 0, 0, 0, 0, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
                 }
               } else if accIdx >= 0 {
                 regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
@@ -2094,11 +2138,8 @@ impl {
               if cpObj != arena.NULL_HANDLE {
                 ai = a.findAccessor(cpObj, kh)
                 if ai >= 0 && a.accGetHi[ai] == val.HI_CLOSURE {
-                  gClos = a.accGetLo[ai]; gFn = a.closFnId[gClos]; needR = mod.fnNumRegs[gFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  if mod.fnIsArrow[gFn] == 0 { regsHi[cBase] = oh; regsLo[cBase] = ol }
-                  fp += 1; frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, a.accGetLo[ai], oh, ol, 0, 0, 0, 0, 0, 0, 0, 0, 0, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
                 } else if a.hasOwnProp(cpObj, kh) {
                   pv = a.getObjPropByKey(cpObj, kh)
                   regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
@@ -2153,16 +2194,8 @@ impl {
                   throwHi = err.hi; throwLo = err.lo; throwing = true
                 } else {
                   fp += 1; frCbKind[fp] = CB_PROXY_SET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
-                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = kh }
-                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = vh; regsLo[cBase + pB + 2] = vl }
-                  if mod.fnNumParams[tFn] >= 4 { regsHi[cBase + pB + 3] = oh; regsLo[cBase + pB + 3] = ol }
-                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, tH, tL, val.HI_STR, kh, vh, vl, oh, ol, 4, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
                 }
                 proxyHandled = true
               } else {
@@ -2183,13 +2216,8 @@ impl {
             ai = a.findAccessor(cpObj, kh)
             if ai >= 0 && a.accSetHi[ai] == val.HI_CLOSURE {
               fp += 1; frCbKind[fp] = CB_IGNORE_RET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-              sClos = a.accSetLo[ai]; sFn = a.closFnId[sClos]; needR = mod.fnNumRegs[sFn]; cBase = sp
-              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-              pB = mod.fnIsArrow[sFn] == 1 ? 0 : 1
-              if pB == 1 { regsHi[cBase] = oh; regsLo[cBase] = ol }
-              if mod.fnNumParams[sFn] >= 1 { regsHi[cBase + pB] = vh; regsLo[cBase + pB] = vl }
-              fp += 1; frFn[fp] = sFn; frClos[fp] = sClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-              sp = cBase + needR
+              fp += 1
+              sp = pushTrapFrame(mod, a, a.accSetLo[ai], oh, ol, vh, vl, 0, 0, 0, 0, 0, 0, 1, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
             } else {
               a.setObjProp(cpObj, kh, vh, vl)
             }
@@ -2201,18 +2229,7 @@ impl {
             throwHi = err.hi; throwLo = err.lo; throwing = true
           } else {
             // Check property setters only if isolate has defined any accessors (unlocks O(1) PIC!)
-            accIdx = -1
-            if a.accCount > 0 {
-              curO = ol
-              steps = 0
-              while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
-                ai = a.findAccessor(curO, kh)
-                if ai >= 0 { accIdx = ai; break }
-                if a.hasOwnProp(curO, kh) { break }
-                curO = a.objProto[curO]
-                steps += 1
-              }
-            }
+            accIdx = a.accCount > 0 ? findProtoAccessor(a, ol, kh) : -1
             if accIdx >= 0 {
               if a.accSetHi[accIdx] == val.HI_CLOSURE {
                 if fp + 2 >= MAX_CALL_DEPTH {
@@ -2220,13 +2237,8 @@ impl {
                   throwHi = err.hi; throwLo = err.lo; throwing = true
                 } else {
                   fp += 1; frCbKind[fp] = CB_IGNORE_RET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-                  sClos = a.accSetLo[accIdx]; sFn = a.closFnId[sClos]; needR = mod.fnNumRegs[sFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pB = mod.fnIsArrow[sFn] == 1 ? 0 : 1
-                  if pB == 1 { regsHi[cBase] = oh; regsLo[cBase] = ol }
-                  if mod.fnNumParams[sFn] >= 1 { regsHi[cBase + pB] = vh; regsLo[cBase + pB] = vl }
-                  fp += 1; frFn[fp] = sFn; frClos[fp] = sClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, a.accSetLo[accIdx], oh, ol, vh, vl, 0, 0, 0, 0, 0, 0, 1, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
                 }
               } else {
                 err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot set property which has only a getter")
@@ -2264,15 +2276,8 @@ impl {
                   throwHi = err.hi; throwLo = err.lo; throwing = true
                 } else {
                   ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
-                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
-                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
-                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = oh; regsLo[cBase + pB + 2] = ol }
-                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, tH, tL, val.HI_STR, ks, oh, ol, 0, 0, 3, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
                 }
                 proxyHandled = true
               } else {
@@ -2339,22 +2344,10 @@ impl {
               nv = builtins.lookupNamespaceProp(a, ol, ks)
               regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
             } else {
-              accIdx = -1
-              curO = ol
-              steps = 0
-              while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
-                ai = a.findAccessor(curO, ks)
-                if ai >= 0 { accIdx = ai; break }
-                if a.hasOwnProp(curO, ks) { break }
-                curO = a.objProto[curO]
-                steps += 1
-              }
+              accIdx = a.accCount > 0 ? findProtoAccessor(a, ol, ks) : -1
               if accIdx >= 0 && a.accGetHi[accIdx] == val.HI_CLOSURE {
-                gClos = a.accGetLo[accIdx]; gFn = a.closFnId[gClos]; needR = mod.fnNumRegs[gFn]; cBase = sp
-                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                if mod.fnIsArrow[gFn] == 0 { regsHi[cBase] = oh; regsLo[cBase] = ol }
-                fp += 1; frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                sp = cBase + needR
+                fp += 1
+                sp = pushTrapFrame(mod, a, a.accGetLo[accIdx], oh, ol, 0, 0, 0, 0, 0, 0, 0, 0, 0, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
               } else {
                 pv = a.getObjPropByKey(ol, ks)
                 regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
@@ -2398,16 +2391,8 @@ impl {
               if trapV.hi == val.HI_CLOSURE {
                 ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
                 fp += 1; frCbKind[fp] = CB_PROXY_SET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-                tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
-                if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
-                if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = vh; regsLo[cBase + pB + 2] = vl }
-                if mod.fnNumParams[tFn] >= 4 { regsHi[cBase + pB + 3] = oh; regsLo[cBase + pB + 3] = ol }
-                fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                sp = cBase + needR
+                fp += 1
+                sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, tH, tL, val.HI_STR, ks, vh, vl, oh, ol, 4, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
                 proxyHandled = true
               } else {
                 oh = tH; ol = tL
@@ -2438,13 +2423,8 @@ impl {
               accIdx = a.findAccessor(ol, ks)
               if accIdx >= 0 && a.accSetHi[accIdx] == val.HI_CLOSURE {
                 fp += 1; frCbKind[fp] = CB_IGNORE_RET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-                sClos = a.accSetLo[accIdx]; sFn = a.closFnId[sClos]; needR = mod.fnNumRegs[sFn]; cBase = sp
-                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                pB = mod.fnIsArrow[sFn] == 1 ? 0 : 1
-                if pB == 1 { regsHi[cBase] = oh; regsLo[cBase] = ol }
-                if mod.fnNumParams[sFn] >= 1 { regsHi[cBase + pB] = vh; regsLo[cBase + pB] = vl }
-                fp += 1; frFn[fp] = sFn; frClos[fp] = sClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                sp = cBase + needR
+                fp += 1
+                sp = pushTrapFrame(mod, a, a.accSetLo[accIdx], oh, ol, vh, vl, 0, 0, 0, 0, 0, 0, 1, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
               } else {
                 rcSet = a.setObjProp(ol, ks, vh, vl)
                 if rcSet == arena.ERR_ROM_IMMUTABLE || rcSet == arena.ERR_FROZEN || rcSet == arena.ERR_NOT_EXTENSIBLE {
@@ -2477,14 +2457,8 @@ impl {
               ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
               if trapV.hi == val.HI_CLOSURE {
                 fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-                tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
-                if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
-                fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                sp = cBase + needR
+                fp += 1
+                sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, tH, tL, val.HI_STR, ks, 0, 0, 0, 0, 2, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
               } else {
                 if tH == val.HI_OBJ { a.delObjProp(tL, ks) }
                 regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_TRUE
@@ -2611,21 +2585,13 @@ impl {
             if trapV.hi == val.HI_CLOSURE {
               argArr = a.allocArr(argc)
               for ai in 0..argc { a.arrPush(argArr, regsHi[argStart + ai], regsLo[argStart + ai]) }
-              tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = isSpread ? (sp + argc) : sp
-              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-              pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-              if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+              cBase = isSpread ? (sp + argc) : sp
+              fp += 1
               if isCtor {
-                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
-                if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_ARR; regsLo[cBase + pB + 1] = argArr }
-                if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = fnHi; regsLo[cBase + pB + 2] = fnLo }
+                sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, tH, tL, val.HI_ARR, argArr, fnHi, fnLo, 0, 0, 3, base + ra, cBase, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
               } else {
-                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
-                if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = thisHi; regsLo[cBase + pB + 1] = thisLo }
-                if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = val.HI_ARR; regsLo[cBase + pB + 2] = argArr }
+                sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, tH, tL, thisHi, thisLo, val.HI_ARR, argArr, 0, 0, 3, base + ra, cBase, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
               }
-              fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-              sp = cBase + needR
               continue
             }
             // No trap: unwrap to target
@@ -3014,15 +2980,9 @@ impl {
                 trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, getKh) : val.mkUndefined()
                 if trapV.hi == val.HI_CLOSURE {
                   recH = argc >= 3 ? regsHi[argStart + 2] : tH; recL = argc >= 3 ? regsLo[argStart + 2] : tL
-                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = a.proxyTargetHi[tL]; regsLo[cBase + pB] = a.proxyTargetLo[tL] }
-                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
-                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = recH; regsLo[cBase + pB + 2] = recL }
-                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR; continue
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, a.proxyTargetHi[tL], a.proxyTargetLo[tL], val.HI_STR, ks, recH, recL, 0, 0, 3, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
+                  continue
                 }
                 tH = a.proxyTargetHi[tL]; tL = a.proxyTargetLo[tL]
               }
@@ -3050,16 +3010,9 @@ impl {
                 if trapV.hi == val.HI_CLOSURE {
                   recH = argc >= 4 ? regsHi[argStart + 3] : tH; recL = argc >= 4 ? regsLo[argStart + 3] : tL
                   fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = a.proxyTargetHi[tL]; regsLo[cBase + pB] = a.proxyTargetLo[tL] }
-                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
-                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = vH; regsLo[cBase + pB + 2] = vL }
-                  if mod.fnNumParams[tFn] >= 4 { regsHi[cBase + pB + 3] = recH; regsLo[cBase + pB + 3] = recL }
-                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR; continue
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, a.proxyTargetHi[tL], a.proxyTargetLo[tL], val.HI_STR, ks, vH, vL, recH, recL, 4, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
+                  continue
                 }
                 tH = a.proxyTargetHi[tL]; tL = a.proxyTargetLo[tL]
               }
@@ -3083,14 +3036,9 @@ impl {
                 trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, hasKh) : val.mkUndefined()
                 if trapV.hi == val.HI_CLOSURE {
                   fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = a.proxyTargetHi[tL]; regsLo[cBase + pB] = a.proxyTargetLo[tL] }
-                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
-                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR; continue
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, a.proxyTargetHi[tL], a.proxyTargetLo[tL], val.HI_STR, ks, 0, 0, 0, 0, 2, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
+                  continue
                 }
                 tH = a.proxyTargetHi[tL]; tL = a.proxyTargetLo[tL]
               }
@@ -3117,14 +3065,9 @@ impl {
                 trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, delKh) : val.mkUndefined()
                 if trapV.hi == val.HI_CLOSURE {
                   fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
-                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = a.proxyTargetHi[tL]; regsLo[cBase + pB] = a.proxyTargetLo[tL] }
-                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
-                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR; continue
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, a.proxyTargetHi[tL], a.proxyTargetLo[tL], val.HI_STR, ks, 0, 0, 0, 0, 2, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
+                  continue
                 }
                 tH = a.proxyTargetHi[tL]; tL = a.proxyTargetLo[tL]
               }
@@ -3140,13 +3083,9 @@ impl {
               okKh = val.mkRomHandle(arena.ROM_STR_OWN_KEYS)
               trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, okKh) : val.mkUndefined()
               if trapV.hi == val.HI_CLOSURE {
-                tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
-                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
-                if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
-                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
-                fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                sp = cBase + needR; continue
+                fp += 1
+                sp = pushTrapFrame(mod, a, trapV.lo, hH, hL, tH, tL, 0, 0, 0, 0, 0, 0, 1, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
+                continue
               }
               // Forward to target
               regsHi[argStart] = tH; regsLo[argStart] = tL
@@ -3286,14 +3225,9 @@ impl {
                 sj -= 1
                 if sj >= 0 {
                   frSortJ[fp] = sj
-                  cbClos = frCbFnLo[fp]; cbFnId = a.closFnId[cbClos]; needR = mod.fnNumRegs[cbFnId]; cBase = frBase[fp]
-                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-                  pBase = mod.fnIsArrow[cbFnId] == 1 ? 0 : 1
                   ej = a.getArrElem(arrH, sj)
-                  if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = ej.hi; regsLo[cBase + pBase] = ej.lo }
-                  if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = frCbAccHi[fp]; regsLo[cBase + pBase + 1] = frCbAccLo[fp] }
-                  fp += 1; frFn[fp] = cbFnId; frClos[fp] = cbClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = frRetReg[fp - 1]; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-                  sp = cBase + needR
+                  fp += 1
+                  sp = pushTrapFrame(mod, a, frCbFnLo[fp - 1], val.HI_PRIM, val.PRIM_UNDEFINED, ej.hi, ej.lo, frCbAccHi[fp - 1], frCbAccLo[fp - 1], 0, 0, 0, 0, 2, frRetReg[fp - 1], frBase[fp - 1], fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
                   continue
                 }
               }
@@ -3314,13 +3248,8 @@ impl {
               frSortJ[fp] = si - 1
               frCbAccHi[fp] = kNext.hi
               frCbAccLo[fp] = kNext.lo
-              cbClos = frCbFnLo[fp]; cbFnId = a.closFnId[cbClos]; needR = mod.fnNumRegs[cbFnId]; cBase = frBase[fp]
-              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
-              pBase = mod.fnIsArrow[cbFnId] == 1 ? 0 : 1
-              if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = ePrev.hi; regsLo[cBase + pBase] = ePrev.lo }
-              if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = kNext.hi; regsLo[cBase + pBase + 1] = kNext.lo }
-              fp += 1; frFn[fp] = cbFnId; frClos[fp] = cbClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = frRetReg[fp - 1]; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
-              sp = cBase + needR
+              fp += 1
+              sp = pushTrapFrame(mod, a, frCbFnLo[fp - 1], val.HI_PRIM, val.PRIM_UNDEFINED, ePrev.hi, ePrev.lo, kNext.hi, kNext.lo, 0, 0, 0, 0, 2, frRetReg[fp - 1], frBase[fp - 1], fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
               continue
             }
 
@@ -3533,32 +3462,7 @@ impl {
         53 => {
           oh = regsHi[base + rb]; ol = regsLo[base + rb]
           kh = a.ics.keyHandle[rc]
-          resV = val.mkUndefined()
-          if oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
-            // Walk prototype chain to find holder prototype owning the currently executing method closure,
-            // then start super lookup from holder's prototype (supports arbitrary-depth class hierarchies!).
-            curClos = frClos[fp]
-            holder = a.objProto[ol]
-            curP = holder
-            steps = 0
-            while curP != arena.NULL_HANDLE && !val.isRomHandle(curP) && steps < 32 {
-              if a.hasOwnProp(curP, kh) {
-                mv = a.getObjPropByKey(curP, kh)
-                if mv.hi == val.HI_CLOSURE && mv.lo == curClos {
-                  holder = curP
-                  break
-                }
-              }
-              curP = a.objProto[curP]
-              steps += 1
-            }
-            if holder != arena.NULL_HANDLE && !val.isRomHandle(holder) {
-              supProto = a.objProto[holder]
-              if supProto != arena.NULL_HANDLE {
-                resV = a.getObjPropByKey(supProto, kh)
-              }
-            }
-          }
+          resV = execSuperGet(a, oh, ol, frClos[fp], kh)
           regsHi[base + ra] = resV.hi
           regsLo[base + ra] = resV.lo
         }

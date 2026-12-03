@@ -204,7 +204,7 @@ function p95(values: number[]): number {
 
 export async function runArmBenchmark(arm: string, iters = 15, engine: "fast" | "native" | "both" = "both"): Promise<ArmMeasurement> {
   const tCompile0 = performance.now();
-  const runner = new ExocompDiffRunner(resolve(process.cwd(), "src/exocomp.verin"));
+  const runner = new ExocompDiffRunner(resolve(process.cwd(), "src/exocomp.verin"), { noCache: true });
   const compileMs = performance.now() - tCompile0;
   const artifactBytes = runner.fastWasm.length;
 
