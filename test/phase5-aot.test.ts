@@ -4122,3 +4122,106 @@ return acc;
     assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
   }
 });
+
+test("Phase 5AP: Exact IEEE-754 Math.round, Overflow-Safe Math.hypot, Number.isNaN/isFinite/isInteger/isSafeInteger & Number.* Constants (WASM + LLVM -O3)", async () => {
+  const MATH_NUM_TS = `
+function roundExact(x: number): number { return Math.round(x); }
+function hypot2(a: number, b: number): number { return Math.hypot(a, b); }
+function numChecks(x: number): number {
+  let mask: number = 0;
+  if (Number.isNaN(x)) mask += 1;
+  if (isNaN(x)) mask += 2;
+  if (Number.isFinite(x)) mask += 4;
+  if (isFinite(x)) mask += 8;
+  if (Number.isInteger(x)) mask += 16;
+  if (Number.isSafeInteger(x)) mask += 32;
+  return mask;
+}
+function numConsts(): number {
+  return Number.EPSILON + (Number.MAX_SAFE_INTEGER - 9007199254740900) + (Number.MIN_SAFE_INTEGER + 9007199254740900) + (Number.isFinite(Number.MAX_VALUE) ? 1 : 0) + (Number.MIN_VALUE > 0 ? 2 : 0) + (Number.isNaN(Number.NaN) ? 4 : 0) + (Number.POSITIVE_INFINITY > 1e300 ? 8 : 0) + (Number.NEGATIVE_INFINITY < -1e300 ? 16 : 0);
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", MATH_NUM_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", MATH_NUM_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 4);
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+
+  // 1. 0-ULP Object.is exactness for Math.round across EVERY tricky IEEE-754 edge case!
+  const roundInputs = [
+    0, -0, 0.5, -0.5, 0.49999999999999994, -0.5000000000000001, -0.49999999999999994,
+    -1.5, 1.5, -2.5, 2.5, 4503599627370495.5, 4503599627370496, 4503599627370497,
+    -4503599627370497, 1e20, -1e20, Infinity, -Infinity, NaN,
+  ];
+  for (const x of roundInputs) {
+    const got = exp.roundExact(x);
+    const want = Math.round(x);
+    if (Number.isNaN(want)) assert.ok(Number.isNaN(got), `round(${x}) should be NaN`);
+    else assert.ok(Object.is(got, want), `round(${x}): got ${Object.is(got, -0) ? "-0" : got} vs want ${Object.is(want, -0) ? "-0" : want}`);
+  }
+
+  // 2. Overflow-safe & ECMA-262 NaN/Inf exactness for Math.hypot(a, b)
+  const hypotPairs: Array<[number, number]> = [
+    [3, 4], [0, 0], [-0, -0], [-3, 4], [1e300, 1e300], [1e-300, 1e-300],
+    [Infinity, NaN], [NaN, -Infinity], [NaN, 1], [1, NaN], [Infinity, Infinity],
+  ];
+  for (const [a, b] of hypotPairs) {
+    const got = exp.hypot2(a, b);
+    const want = Math.hypot(a, b);
+    if (Number.isNaN(want)) assert.ok(Number.isNaN(got), `hypot(${a},${b}) should be NaN`);
+    else if (!Number.isFinite(want)) assert.equal(got, want, `hypot(${a},${b})`);
+    else if (want === 0) assert.ok(Object.is(got, 0), `hypot(${a},${b}) must be +0`);
+    else assert.ok(Math.abs(got - want) / want < 1e-14, `hypot(${a},${b}): ${got} vs ${want}`);
+  }
+
+  // 3. Number.isNaN / isFinite / isInteger / isSafeInteger + global isNaN / isFinite
+  const checkInputs = [0, -0, 42, -42, 1.5, -0.25, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1, Infinity, -Infinity, NaN];
+  for (const x of checkInputs) {
+    const want =
+      (Number.isNaN(x) ? 1 : 0) +
+      (isNaN(x) ? 2 : 0) +
+      (Number.isFinite(x) ? 4 : 0) +
+      (isFinite(x) ? 8 : 0) +
+      (Number.isInteger(x) ? 16 : 0) +
+      (Number.isSafeInteger(x) ? 32 : 0);
+    assert.equal(exp.numChecks(x), want, `numChecks(${x})`);
+  }
+  const wantC =
+    Number.EPSILON +
+    (Number.MAX_SAFE_INTEGER - 9007199254740900) +
+    (Number.MIN_SAFE_INTEGER + 9007199254740900) +
+    1 + 2 + 4 + 8 + 16;
+  assert.equal(exp.numConsts(), wantC);
+
+  // 4. LLVM IR parity (opt -passes=verify + clang -O3 native)
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", MATH_NUM_TS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  const llPath = join(tmpDir, "c50_mathnum.ll");
+  const drvPath = join(tmpDir, "c50_mathnum.c");
+  const binPath = join(tmpDir, "c50_mathnum.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(
+    drvPath,
+    `#include <stdio.h>\n#include <math.h>\nextern double exo_aot_roundExact(double);\nextern double exo_aot_hypot2(double,double);\nextern double exo_aot_numChecks(double);\nextern double exo_aot_numConsts(void);\nint main(void){ printf("%.1f,%.1f,%.0f,%.0f,%.0f\\n", exo_aot_roundExact(0.49999999999999994), exo_aot_roundExact(-1.5), exo_aot_hypot2(3.0,4.0), exo_aot_numChecks(9007199254740992.0), exo_aot_numConsts()); return 0; }\n`,
+    "utf8",
+  );
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  assert.equal(execFileSync(binPath, { encoding: "utf8" }).trim(), `0.0,-1.0,5,28,${Math.round(wantC)}`);
+
+  // 5. Soundness negative guards: returning boolean Number.is* directly MUST fall back to Tier 0!
+  const negNumCases: Array<[string, string]> = [
+    ["retBoolIsNaN", `return Number.isNaN(NaN);`],
+    ["retBoolIsFinite", `return isFinite(42);`],
+    ["retBoolIsInteger", `return Number.isInteger(5);`],
+    ["retBoolIsSafeInt", `return Number.isSafeInteger(5);`],
+  ];
+  for (const [label, src] of negNumCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed");
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
+  }
+});
