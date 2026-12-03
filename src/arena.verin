@@ -50,6 +50,13 @@ interface {
   const ROM_STR_NEG_INF: int = 21
   const ROM_STR_PROTOTYPE: int = 22
   const ROM_STR_CONSTRUCTOR: int = 23
+  const ROM_STR_GET: int = 24
+  const ROM_STR_SET: int = 25
+  const ROM_STR_HAS: int = 26
+  const ROM_STR_DEL_PROP: int = 27
+  const ROM_STR_OWN_KEYS: int = 28
+  const ROM_STR_APPLY: int = 29
+  const ROM_STR_CONSTRUCT: int = 30
 
   // Standard ROM frozen object indices (handle = idx + val.ROM_BIT)
   const ROM_OBJ_OBJECT_PROTO: int = 0
@@ -623,6 +630,13 @@ impl {
     addRomStr(a, "-Infinity")      // 21: ROM_STR_NEG_INF
     addRomStr(a, "prototype")      // 22: ROM_STR_PROTOTYPE
     addRomStr(a, "constructor")    // 23: ROM_STR_CONSTRUCTOR
+    addRomStr(a, "get")            // 24: ROM_STR_GET
+    addRomStr(a, "set")            // 25: ROM_STR_SET
+    addRomStr(a, "has")            // 26: ROM_STR_HAS
+    addRomStr(a, "deleteProperty") // 27: ROM_STR_DEL_PROP
+    addRomStr(a, "ownKeys")        // 28: ROM_STR_OWN_KEYS
+    addRomStr(a, "apply")          // 29: ROM_STR_APPLY
+    addRomStr(a, "construct")      // 30: ROM_STR_CONSTRUCT
 
     // Populate frozen ROM prototype objects (indices match ROM_OBJ_*)
     objProto = addRomObj(a, NULL_HANDLE) // 0: Object.prototype

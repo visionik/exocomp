@@ -10,3 +10,4 @@ build/
 .accretive/*.db-wal
 .accretive/*.db-shm
 .accretive/runs/
+.exocomp-cache/

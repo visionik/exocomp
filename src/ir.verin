@@ -28,6 +28,7 @@ interface {
   const HELPER_DEFINE_SETTER: int = 11
   const HELPER_SET_SUPER_CTOR: int = 12
   const HELPER_GET_SUPER_CTOR: int = 13
+  const HELPER_LOAD_SELF_CLOS: int = 14
 
   /// Compile AST + ScopeInfo into a verified-ready BytecodeModule and register ICs/strings in `a`.
   fn compile(ast: parser.AstPool, sc: scope.ScopeInfo, var a: arena.Arena): bytecode.BytecodeModule
@@ -1511,10 +1512,10 @@ impl {
       }
     }
 
-    // Named function expression self-binding
+    // Named function expression self-binding (zero-allocation load of active closure!)
     if k == parser.NK_FUNC_EXPR && ctx.ast.a[astNode] != parser.NO_NODE {
       selfSlot = ctx.sc.resSlot[astNode]
-      emitABx(ctx, bytecode.OP_NEW_CLOSURE, selfSlot, fid, ln)
+      emitABx(ctx, bytecode.OP_NEW_CLASS, selfSlot, HELPER_LOAD_SELF_CLOS, ln)
     }
 
     // Emit body
@@ -1653,7 +1654,7 @@ impl {
     return bytecode.BytecodeModule.makeFull(
       ctx.code, ctx.codeLine, ctx.constHi, ctx.constLo,
       ctx.fnCodeOff, ctx.fnCodeLen, ctx.fnNumRegs, ctx.fnNumParams,
-      ctx.fnIsArrow, ctx.fnIsAsync, ctx.fnIsGen, ctx.fnHasRest, ctx.fnRestSlot,
+      ctx.fnIsArrow, ctx.fnIsAsync, ctx.fnIsGen, sc.fnHasCaptured, ctx.fnHasRest, ctx.fnRestSlot,
       ctx.fnUpvalOff, ctx.fnUpvalCount, ctx.fnExOff, ctx.fnExLen,
       sc.upvalIsLocal, sc.upvalIndex,
       ctx.exTryStart, ctx.exTryEnd, ctx.exCatchPc, ctx.exCatchReg,

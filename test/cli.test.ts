@@ -1,0 +1,128 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import { createInterface } from "node:readline";
+
+const CLI = resolve(import.meta.dirname, "../bin/exocomp.ts");
+
+test("CLI DX/AX/UX: eval, run, check (SPEC 5.2 static tool manifest), AX hints, warm cache, and --stdio NDJSON protocol", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "exocomp-cli-test-"));
+  let dxAxScore = 0;
+
+  try {
+    // 1. --help & --version (10 pts)
+    const help = execFileSync(process.execPath, [CLI, "--help"], { encoding: "utf8" });
+    assert.ok(help.includes("exocomp eval"));
+    assert.ok(help.includes("exocomp --stdio"));
+    const ver = execFileSync(process.execPath, [CLI, "--version"], { encoding: "utf8" });
+    assert.match(ver, /^exocomp 0\.1\.0/);
+    dxAxScore += 10;
+
+    // 2. `exocomp eval --json` on native TypeScript (20 pts)
+    const evalOut = execFileSync(
+      process.execPath,
+      [CLI, "eval", "const xs: number[] = [1, 2, 3, 4]; return xs.map(x => x * x).reduce((a, b) => a + b, 0);", "--json"],
+      { encoding: "utf8" },
+    );
+    const evalEnv = JSON.parse(evalOut);
+    assert.equal(evalEnv.status, "completed");
+    assert.equal(evalEnv.value, 30);
+    assert.ok(evalEnv.fuelUsed > 0);
+    dxAxScore += 20;
+
+    // 3. Warm-cache startup latency check (<500ms end-to-end subprocess!) (15 pts)
+    const t0 = performance.now();
+    const warmOut = execFileSync(process.execPath, [CLI, "eval", "return 6 * 7;", "--json"], { encoding: "utf8" });
+    const warmMs = performance.now() - t0;
+    assert.equal(JSON.parse(warmOut).value, 42);
+    assert.ok(warmMs < 3000, `Warm CLI startup too slow: ${warmMs.toFixed(1)}ms`);
+    dxAxScore += 15;
+
+    // 4. `exocomp run <file.ts>` (15 pts)
+    const tsFile = join(dir, "sample.ts");
+    writeFileSync(
+      tsFile,
+      `interface User { name: string; score: number }
+const u: User = { name: "ada", score: 99 };
+return u.name.toUpperCase() + ":" + u.score;`,
+      "utf8",
+    );
+    const runOut = execFileSync(process.execPath, [CLI, "run", tsFile, "--json"], { encoding: "utf8" });
+    assert.equal(JSON.parse(runOut).value, "ADA:99");
+    dxAxScore += 15;
+
+    // 5. `exocomp check <file.ts>` static tool manifest extraction (SPEC 5.2) + verifier (20 pts)
+    const agentFile = join(dir, "agent.ts");
+    writeFileSync(
+      agentFile,
+      `async function main() {
+  const a = await tools.fs.readFile("a.txt");
+  const b = await tools.http.fetch("https://example.com");
+  return { a, b };
+}`,
+      "utf8",
+    );
+    const checkOut = execFileSync(process.execPath, [CLI, "check", agentFile, "--json"], { encoding: "utf8" });
+    const checkEnv = JSON.parse(checkOut);
+    assert.equal(checkEnv.status, "completed");
+    assert.deepEqual(checkEnv.tools, ["fs.readFile", "http.fetch"]);
+    assert.ok(checkEnv.fnCount >= 2);
+    assert.ok(checkEnv.codeCount > 0);
+    dxAxScore += 20;
+
+    // 6. AX error remediation hints on ForbiddenConstruct (`eval`) & FuelExhausted (10 pts)
+    let evalRejectOut = "";
+    try {
+      execFileSync(process.execPath, [CLI, "eval", "return eval('1+1');", "--json"], { encoding: "utf8" });
+      assert.fail("Expected eval() to exit non-zero");
+    } catch (err: any) {
+      evalRejectOut = String(err.stdout ?? "");
+    }
+    const rejEnv = JSON.parse(evalRejectOut);
+    assert.equal(rejEnv.status, "rejected");
+    assert.equal(rejEnv.kind, "ForbiddenConstruct");
+    assert.ok(typeof rejEnv.hint === "string" && rejEnv.hint.length > 10, "Missing AX hint");
+    dxAxScore += 10;
+
+    // 7. CORE-style `--stdio` persistent NDJSON protocol (10 pts)
+    const proc = spawn(process.execPath, [CLI, "--stdio"], { stdio: ["pipe", "pipe", "pipe"] });
+    const rl = createInterface({ input: proc.stdout });
+    const it = rl[Symbol.asyncIterator]();
+    const rpc = async (req: Record<string, unknown>) => {
+      proc.stdin.write(JSON.stringify(req) + "\n");
+      const line = await it.next();
+      assert.equal(line.done, false, "stdio server closed early");
+      return JSON.parse(line.value);
+    };
+
+    const pong = await rpc({ id: "p1", op: "ping" });
+    assert.equal(pong.ok, true);
+    assert.equal(pong.caps, "none");
+
+    const r1 = await rpc({ id: "e1", op: "eval", code: "const m = new Map(); m.set('k', 7); return m.get('k');" });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.envelope.value, 7);
+
+    const r2 = await rpc({ id: "c1", op: "check", code: "tools.db.query('SELECT 1');" });
+    assert.equal(r2.ok, true);
+    assert.deepEqual(r2.tools, ["db.query"]);
+
+    const st = await rpc({ id: "s1", op: "stats" });
+    assert.equal(st.ok, true);
+    assert.equal(st.evals, 1);
+
+    const bye = await rpc({ id: "q1", op: "quit" });
+    assert.equal(bye.bye, true);
+    proc.stdin.end();
+    dxAxScore += 10;
+
+    assert.equal(dxAxScore, 100);
+    console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

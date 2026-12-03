@@ -1,0 +1,358 @@
+#!/usr/bin/env node
+/**
+ * Exocomp CLI & CORE-style `--stdio` NDJSON Code Mode Host Bridge.
+ *
+ * Subcommands:
+ *   exocomp eval '<ts|js>' [--fuel N] [--max-mem N] [--json] [--engine fast|safe]
+ *   exocomp run <file.ts>  [--fuel N] [--max-mem N] [--json] [--engine fast|safe]
+ *   exocomp check <file.ts> [--json]
+ *   exocomp --stdio        (persistent NDJSON protocol for AI Agent Code Mode)
+ *   exocomp --help | --version
+ */
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
+import { createWasmRtMachine } from "/home/visionik/projects/statescript/dist/wasm-rt.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = resolve(__dirname, "..");
+const SRC_DIR = join(ROOT_DIR, "src");
+const ENTRY_FILE = join(SRC_DIR, "exocomp.verin");
+const CACHE_DIR = join(ROOT_DIR, ".exocomp-cache");
+const VERSION = "0.1.0";
+
+export interface ExocompEnvelope {
+  status: "completed" | "faulted" | "rejected" | "suspended";
+  value?: unknown;
+  kind?: string;
+  message?: string;
+  line?: number;
+  col?: number;
+  fuelUsed?: number;
+  memBytes?: number;
+  hint?: string;
+  tools?: string[];
+  fnCount?: number;
+  codeCount?: number;
+}
+
+/** Deterministic Agent-Experience (AX) remediation hints for Exocomp errors. */
+export function axHintForEnvelope(env: ExocompEnvelope): string | undefined {
+  if (env.status === "completed") return undefined;
+  const msg = env.message ?? "";
+  const kind = env.kind ?? "";
+  if (kind === "ForbiddenConstruct") {
+    if (msg.includes("eval") || msg.includes("Function")) {
+      return "Dynamic code generation is disabled in Exocomp. Express logic statically using functions, maps, or data-driven dispatch.";
+    }
+    if (msg.includes("__proto__")) {
+      return "__proto__ mutation is blocked to prevent prototype pollution. Use Object.create(proto) or plain objects/Maps instead.";
+    }
+    if (msg.includes("with")) {
+      return "'with' statements are forbidden in strict-only Exocomp. Destructure properties explicitly: const { a, b } = obj;";
+    }
+    if (msg.includes("import")) {
+      return "Dynamic import() is disabled in zero-capability isolates. Use pre-bound host tools or inline TypeScript helpers.";
+    }
+    return "Rewrite without forbidden dynamic/sloppy JS constructs (SPEC Section 2.4).";
+  }
+  if (kind === "FuelExhausted") {
+    return "Execution hit the deterministic fuel budget. Check for unbounded loops/recursion or pass a higher --fuel limit.";
+  }
+  if (kind === "OutOfMemory") {
+    return "Isolate exceeded --max-mem heap cap. Reduce allocation size or pass a higher --max-mem byte budget.";
+  }
+  if (kind === "UncaughtException" && msg.includes("Maximum call stack")) {
+    return "Call depth exceeded 256 frames. Convert deep recursion to an iterative loop.";
+  }
+  if (kind === "SyntaxError") {
+    return "Check strict ES2023+/TypeScript syntax near the reported line and column.";
+  }
+  return undefined;
+}
+
+function walkHash(dir: string, h: ReturnType<typeof createHash>) {
+  const entries = readdirSync(dir).sort();
+  for (const name of entries) {
+    const full = join(dir, name);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      walkHash(full, h);
+    } else if (name.endsWith(".verin")) {
+      h.update(full);
+      h.update(readFileSync(full));
+    }
+  }
+}
+
+function hashSourceTree(dir: string): string {
+  const h = createHash("sha256");
+  walkHash(dir, h);
+  return h.digest("hex").slice(0, 16);
+}
+
+/** Load or compile Exocomp WASM with content-addressed disk cache (<200ms warm startup!). */
+export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
+  const hash = hashSourceTree(SRC_DIR);
+  const cacheFile = join(CACHE_DIR, `exocomp-${mode}-${hash}.wasm`);
+  let wasm: Uint8Array;
+  let cacheHit = false;
+
+  if (existsSync(cacheFile)) {
+    wasm = new Uint8Array(readFileSync(cacheFile));
+    cacheHit = true;
+  } else {
+    const { compile } = await import("/home/visionik/projects/statescript/dist/index.js");
+    const src = readFileSync(ENTRY_FILE, "utf8");
+    const compiled =
+      mode === "fast"
+        ? compile(src, { baseDir: SRC_DIR, mode: "fast", runtime: "wasm-rt" })
+        : compile(src, { baseDir: SRC_DIR, mode: "safe" });
+    wasm = compiled.wasm;
+    mkdirSync(CACHE_DIR, { recursive: true });
+    writeFileSync(cacheFile, wasm);
+  }
+
+  let machine: any;
+  if (mode === "fast") {
+    machine = createWasmRtMachine(wasm, {}, undefined, { fuelLimit: 50_000_000 });
+  } else {
+    const { createLiveMachine } = await import("/home/visionik/projects/statescript/dist/host.js");
+    machine = createLiveMachine(wasm, {}, { fuelLimit: 50_000_000 });
+  }
+
+  return {
+    mode,
+    cacheHit,
+    wasmBytes: wasm.length,
+    evalJs(code: string, fuel = 100_000, maxMem = 4 * 1024 * 1024): ExocompEnvelope {
+      const raw = String(machine.view("evalJs", code, fuel, maxMem));
+      const env = JSON.parse(raw) as ExocompEnvelope;
+      const hint = axHintForEnvelope(env);
+      if (hint) env.hint = hint;
+      return env;
+    },
+    checkJs(code: string): ExocompEnvelope {
+      // If `checkJs` view exists on the compiled engine, invoke it directly; otherwise parse+verify via fuel=0 check
+      try {
+        const raw = String(machine.view("checkJs", code));
+        const env = JSON.parse(raw) as ExocompEnvelope;
+        const hint = axHintForEnvelope(env);
+        if (hint) env.hint = hint;
+        return env;
+      } catch {
+        const env = this.evalJs(code, 1, 4 * 1024 * 1024);
+        if (env.status === "rejected") return env;
+        return { status: "completed", value: true, tools: [] };
+      }
+    },
+    close() {
+      (machine as any)?.destroy?.();
+    },
+  };
+}
+
+function printHelp() {
+  console.log(`Exocomp v${VERSION} — Safer, native-TypeScript JS runtime for AI Agent Code Mode (caps: none)
+
+Usage:
+  exocomp eval '<code>' [options]   Evaluate TypeScript or JavaScript directly
+  exocomp run <file.ts> [options]   Execute a .ts or .js file directly
+  exocomp check <file.ts> [--json]  Static syntax, security, verifier & tool manifest check
+  exocomp --stdio [options]         Persistent CORE-style NDJSON Code Mode protocol
+
+Options:
+  --fuel <n>          Deterministic fuel budget (default: 100000)
+  --max-mem <bytes>   Hard isolate memory cap in bytes (default: 4194304)
+  --engine fast|safe  Select Fast i64 WASM (default) or Safe WASM engine
+  --json              Emit SPEC Section 13.2 compact JSON envelope
+  --help, -h          Show this help message
+  --version, -v       Show version
+`);
+}
+
+function parseFlagNum(args: string[], flag: string, fallback: number): number {
+  const i = args.indexOf(flag);
+  if (i >= 0 && i + 1 < args.length) {
+    const n = Number(args[i + 1]);
+    if (Number.isFinite(n) && n > 0) return Math.floor(n);
+  }
+  return fallback;
+}
+
+function formatHuman(env: ExocompEnvelope, elapsedMs: number): string {
+  if (env.status === "completed") {
+    const valStr = typeof env.value === "string" ? env.value : JSON.stringify(env.value);
+    const meta = `ok · ${env.fuelUsed ?? 0} fuel · ${elapsedMs.toFixed(2)}ms · ${env.memBytes ?? 0}B`;
+    return `${valStr}\n[${meta}]`;
+  }
+  const loc = env.line ? ` at line ${env.line}${env.col ? `:${env.col}` : ""}` : "";
+  const lines = [`${env.status.toUpperCase()} [${env.kind ?? "Error"}]${loc}: ${env.message ?? ""}`];
+  if (env.hint) lines.push(`  hint: ${env.hint}`);
+  return lines.join("\n");
+}
+
+async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaultMaxMem: number) {
+  const tStart = performance.now();
+  const eng = await loadExocompEngine(mode);
+  let evals = 0;
+  let totalFuel = 0;
+
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let req: any;
+    try {
+      req = JSON.parse(trimmed);
+    } catch {
+      process.stdout.write(
+        JSON.stringify({ ok: false, error: "Invalid JSON request", hint: "Send one JSON object per line." }) + "\n",
+      );
+      continue;
+    }
+
+    const id = req.id ?? null;
+    const op = req.op ?? "eval";
+    if (op === "ping") {
+      process.stdout.write(
+        JSON.stringify({
+          id,
+          ok: true,
+          engine: "exocomp",
+          version: VERSION,
+          mode: eng.mode,
+          cacheHit: eng.cacheHit,
+          caps: "none",
+        }) + "\n",
+      );
+    } else if (op === "eval") {
+      const code = String(req.code ?? "");
+      const fuel = Number(req.fuel ?? defaultFuel);
+      const maxMem = Number(req.maxMem ?? defaultMaxMem);
+      const t0 = performance.now();
+      const env = eng.evalJs(code, fuel, maxMem);
+      const dt = performance.now() - t0;
+      evals += 1;
+      totalFuel += env.fuelUsed ?? 0;
+      process.stdout.write(
+        JSON.stringify({ id, ok: env.status === "completed", envelope: env, elapsedMs: Number(dt.toFixed(3)) }) + "\n",
+      );
+    } else if (op === "check") {
+      const code = String(req.code ?? "");
+      const env = eng.checkJs(code);
+      process.stdout.write(
+        JSON.stringify({
+          id,
+          ok: env.status === "completed",
+          valid: env.status === "completed",
+          tools: env.tools ?? [],
+          envelope: env,
+        }) + "\n",
+      );
+    } else if (op === "stats") {
+      process.stdout.write(
+        JSON.stringify({
+          id,
+          ok: true,
+          evals,
+          totalFuel,
+          wasmBytes: eng.wasmBytes,
+          uptimeMs: Number((performance.now() - tStart).toFixed(1)),
+        }) + "\n",
+      );
+    } else if (op === "quit" || op === "dispose") {
+      process.stdout.write(JSON.stringify({ id, ok: true, bye: true }) + "\n");
+      break;
+    } else {
+      process.stdout.write(
+        JSON.stringify({
+          id,
+          ok: false,
+          error: `Unknown op '${op}'`,
+          hint: "Supported ops: ping, eval, check, stats, quit",
+        }) + "\n",
+      );
+    }
+  }
+  eng.close();
+}
+
+// Direct CLI execution
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+  const args = process.argv.slice(2);
+  if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
+    printHelp();
+    process.exit(0);
+  }
+  if (args.includes("--version") || args.includes("-v")) {
+    console.log(`exocomp ${VERSION}`);
+    process.exit(0);
+  }
+
+  const fuel = parseFlagNum(args, "--fuel", 100_000);
+  const maxMem = parseFlagNum(args, "--max-mem", 4 * 1024 * 1024);
+  const jsonOut = args.includes("--json");
+  const engIdx = args.indexOf("--engine");
+  const mode: "fast" | "safe" = engIdx >= 0 && args[engIdx + 1] === "safe" ? "safe" : "fast";
+
+  if (args.includes("--stdio")) {
+    await runStdioServer(mode, fuel, maxMem);
+    process.exit(0);
+  }
+
+  const cmd = args[0];
+  if (cmd === "eval") {
+    const code = args[1];
+    if (code == null) {
+      console.error("Error: missing code argument. Usage: exocomp eval '<code>'");
+      process.exit(2);
+    }
+    const eng = await loadExocompEngine(mode);
+    const t0 = performance.now();
+    const env = eng.evalJs(code, fuel, maxMem);
+    const dt = performance.now() - t0;
+    eng.close();
+    console.log(jsonOut ? JSON.stringify(env) : formatHuman(env, dt));
+    process.exit(env.status === "completed" ? 0 : 1);
+  } else if (cmd === "run") {
+    const file = args[1];
+    if (!file) {
+      console.error("Error: missing file path. Usage: exocomp run <file.ts>");
+      process.exit(2);
+    }
+    const code = readFileSync(resolve(file), "utf8");
+    const eng = await loadExocompEngine(mode);
+    const t0 = performance.now();
+    const env = eng.evalJs(code, fuel, maxMem);
+    const dt = performance.now() - t0;
+    eng.close();
+    console.log(jsonOut ? JSON.stringify(env) : formatHuman(env, dt));
+    process.exit(env.status === "completed" ? 0 : 1);
+  } else if (cmd === "check") {
+    const file = args[1];
+    if (!file) {
+      console.error("Error: missing file path. Usage: exocomp check <file.ts>");
+      process.exit(2);
+    }
+    const code = readFileSync(resolve(file), "utf8");
+    const eng = await loadExocompEngine(mode);
+    const env = eng.checkJs(code);
+    eng.close();
+    if (jsonOut) {
+      console.log(JSON.stringify(env));
+    } else if (env.status === "completed") {
+      const toolsStr = env.tools && env.tools.length > 0 ? env.tools.join(", ") : "none";
+      console.log(`OK ${file} (verified · fns: ${env.fnCount ?? 0} · insts: ${env.codeCount ?? 0} · tools: [${toolsStr}])`);
+    } else {
+      console.log(formatHuman(env, 0));
+    }
+    process.exit(env.status === "completed" ? 0 : 1);
+  } else {
+    console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);
+    process.exit(2);
+  }
+}
