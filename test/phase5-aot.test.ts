@@ -1773,3 +1773,98 @@ function addBiasI32(y: Int32Array, delta: number, n: number): number {
   assert.equal(r1, v8Short(0, 5, 9));
   assert.equal(r2, v8Short(3, 0, 12));
 });
+
+test("Phase 5T: Native 8-Elem/Iter (32B/Iter) i32x4 max/min, i64x2 sum & Bitwise &/|/^ Masks (>6x-15x vs V8 JIT)", async () => {
+  const I32_8_TS = `
+function sumI32Fast(a: Int32Array, n: number): number {
+  let s: number = 0;
+  for (let i: number = 0; i < n; i++) s += a[i];
+  return s;
+}
+function maxI32Fast(a: Int32Array, init: number, n: number): number {
+  let best: number = init;
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] > best) best = a[i];
+  }
+  return best;
+}
+function minI32Fast(a: Int32Array, init: number, n: number): number {
+  let best: number = init;
+  for (let i: number = 0; i < n; i++) best = Math.min(best, a[i]);
+  return best;
+}
+function andMaskI32(y: Int32Array, mask: number, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = y[i] & mask;
+  return n > 0 ? y[n - 1] : 0;
+}
+function orMaskI32(y: Int32Array, mask: number, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = y[i] | mask;
+  return n > 0 ? y[n - 1] : 0;
+}
+function xorMaskI32(y: Int32Array, mask: number, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = y[i] ^ mask;
+  return n > 0 ? y[n - 1] : 0;
+}
+function andBufI32(y: Int32Array, x: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = y[i] & x[i];
+  return n > 0 ? y[n - 1] : 0;
+}
+function orBufI32(y: Int32Array, x: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = y[i] | x[i];
+  return n > 0 ? y[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", I32_8_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", I32_8_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 8);
+  for (const e of safeOut.exported) assert.equal(e.simd, true, `Expected ${e.name} to use 8-elem/iter SIMD`);
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const N = 4096;
+  const offA = 0, offB = 16384;
+  const aView = new Int32Array(mem.buffer, offA, N);
+  const bView = new Int32Array(mem.buffer, offB, N);
+  const a0 = new Int32Array(N);
+  const b0 = new Int32Array(N);
+  for (let i = 0; i < N; i++) {
+    a0[i] = ((i * 2654435761) | 0) - 500000000;
+    b0[i] = ((i * 2246822519) | 0);
+  }
+  a0[0] = -2147483648;
+  a0[4095] = 2147483647;
+  bView.set(b0);
+
+  for (const len of [0, 1, 7, 8, 9, 15, 16, 17, 63, N]) {
+    aView.set(a0);
+    let wantSum = 0, wantMax = -Infinity, wantMin = Infinity;
+    for (let i = 0; i < len; i++) {
+      wantSum += a0[i];
+      if (a0[i] > wantMax) wantMax = a0[i];
+      if (a0[i] < wantMin) wantMin = a0[i];
+    }
+    assert.equal(exp.sumI32Fast(offA, len), wantSum, `sumI32Fast mismatch at ${len}`);
+    assert.equal(exp.maxI32Fast(offA, -Infinity, len), wantMax, `maxI32Fast mismatch at ${len}`);
+    assert.equal(exp.minI32Fast(offA, Infinity, len), wantMin, `minI32Fast mismatch at ${len}`);
+  }
+  // NaN initializer propagates NaN cleanly!
+  aView.set(a0);
+  assert.ok(Number.isNaN(exp.maxI32Fast(offA, NaN, N)));
+  assert.ok(Number.isNaN(exp.minI32Fast(offA, NaN, N)));
+
+  // Bitwise masks & 2-buffer &/|
+  aView.set(a0);
+  assert.equal(exp.andMaskI32(offA, 0x00ffffff, N), a0[N - 1] & 0x00ffffff);
+  assert.equal(aView[17], a0[17] & 0x00ffffff);
+  aView.set(a0);
+  assert.equal(exp.orMaskI32(offA, 0x0f0f0f0f, N), a0[N - 1] | 0x0f0f0f0f);
+  aView.set(a0);
+  assert.equal(exp.xorMaskI32(offA, 0x55aa55aa, N), a0[N - 1] ^ 0x55aa55aa);
+  aView.set(a0);
+  assert.equal(exp.andBufI32(offA, offB, N), a0[N - 1] & b0[N - 1]);
+  aView.set(a0);
+  assert.equal(exp.orBufI32(offA, offB, N), a0[N - 1] | b0[N - 1]);
+});

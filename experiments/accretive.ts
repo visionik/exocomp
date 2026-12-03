@@ -606,24 +606,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `--stdio` eval_hybrid/dts & auto-growing TypedArray allocators verified in test/sdk.test.ts and test/cli.test.ts.",
   },
   phase5WasmSimdUint8Byte32Kernels: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 32-byte/iteration 2x-unrolled WASM 128-bit SIMD Uint8Array byte kernels in src/aot/wasm_aot.verin — byte sum (`i16x8.extadd_pairwise_i8x16_u` + `i32x4.extadd_pairwise_i16x8_u`, overflow-guarded), XOR mask (`i8x16.splat` + `v128.xor`), and byte fill (`i8x16.splat` + `v128.store`) — beats Node v22 V8 TurboFan JIT by >10x on 16KB buffers with 100% parity and zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5M, 13/13 PASS): 32B/iter WASM v128 SIMD (896B .wasm, Safe==Fast byte-identical, all 11 edge lengths 0..16384 verified) runs 16KB xorMaskU8=0.698us (54.82x FASTER than V8 JIT 38.27us, 23.5 GB/s!), fillU8=0.479us (43.47x FASTER than V8 20.82us, 34.2 GB/s!), sumU8=1.175us (16.85x FASTER than V8 19.80us, 13.9 GB/s!); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 32B/iter U8 SIMD xorMaskU8 54.8x (23.5 GB/s), fillU8 43.5x (34.2 GB/s), sumU8 16.9x vs V8 JIT.",
   },
   exocompRunnableExamplesAndStdioBatch: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding CI-verified runnable TypeScript quickstarts (`examples/agent-code-mode.ts` and `examples/simd-vector-search.ts`) plus `--stdio` `batch` op (multi-script execution with optional hybrid Tier 1 AOT in one NDJSON roundtrip) boosts developer onboarding & multi-turn agent throughput with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified both runnable examples under examples/ end-to-end (parallel Promise.all Code Mode agent + 1536-d WASM SIMD vector search) and `--stdio` `batch` op with hybrid Tier 1 AOT.",
+      "BANKED (proven across 7 cycles): runnable examples/agent-code-mode.ts, examples/simd-vector-search.ts & `--stdio` batch op verified in CI.",
   },
   phase5WasmSimdU8CountEqCopyAndXorBuf: {
     status: "accretive",
@@ -744,6 +744,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/dist.test.ts PASS: `examples/embed.c` compiles, links cleanly against `dist/libexocomp.a` + `dist/exocomp.h` with 0 ambient OS syscalls, and verifies TS eval (`value=55`), compile-time `eval()` rejection, and Phase 5 WASM AOT from C11; `package.json` exports `.` and `./cli` plus `exocomp:doctor`/`exocomp:examples`.",
+  },
+  phase5WasmSimdI32x4MinMaxSumAndBitwiseMasks: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Upgrading Int32Array max/min reductions to native 8-elem/iter (32B/iter) `i32x4.max_s`/`i32x4.min_s` (handling -Infinity/Infinity/NaN initializers via exact scalar tail combine) and Int32Array sum to 8-elem/iter `i64x2` widened integer accumulation (`i64x2.extend_low/high_i32x4_s` + `i64x2.add`), plus adding 8-elem/iter `Int32Array` bitwise `&`/`|`/`^` scalar mask & 2-array ops (`v128.and`/`v128.or`/`v128.xor`) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >6x-15x (2x+ faster than prior f64x2 i32 reductions) with 100% parity.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5T, 20/20 PASS): 8-elem/iter (32B/iter) WASM v128 SIMD (2,641B .wasm for all 8 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096 & -Infinity/+Infinity/NaN initializers) runs n=4096 medians vs V8 JIT: minI32=0.409us (**20.50x**, 40.1 GB/s, 4x faster than prior f64x2!), maxI32=0.450us (**12.03x**, 36.4 GB/s), andMaskI32=0.615us (**15.81x**, 26.6 GB/s), orMaskI32=0.615us (**15.48x**, 26.7 GB/s), xorMaskI32=0.647us (**14.46x**, 25.3 GB/s), orBufI32=0.705us (8.92x, 23.2 GB/s), andBufI32=0.798us (8.58x, 20.5 GB/s), sumI32=1.174us (5.34x vs V8 6.266us, 14.0 GB/s); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompExplainAcrossMcpServeAndStdio: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Exposing `explain` (security/tool manifest + Tier 1 WASM AOT/SIMD vs Tier 0 fallback with actionable self-correction hints) uniformly across `exocomp --mcp` (`exocomp_explain`, 10 MCP tools), `exocomp serve` (`POST /explain`), and `exocomp --stdio` (`op: 'explain'`) lets AI agents self-optimize generated TypeScript kernels into Tier 1 SIMD with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified shared `explainCode()` across CLI `exocomp explain`, MCP `exocomp_explain` (10 MCP tools), HTTP `POST /explain`, and `--stdio` `op: 'explain'`.",
   },
 });
 

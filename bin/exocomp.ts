@@ -329,6 +329,10 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
       process.stdout.write(
         JSON.stringify({ id, ok: allOk, count: results.length, results, elapsedMs: Number(dt.toFixed(3)) }) + "\n",
       );
+    } else if (op === "explain") {
+      const code = String(req.code ?? "");
+      const report = explainCode(eng, code);
+      process.stdout.write(JSON.stringify({ id, ok: report.status === "completed", ...report }) + "\n");
     } else if (op === "dts") {
       const code = String(req.code ?? "");
       const chk = eng.checkJs(code);
@@ -467,6 +471,51 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
     }
   }
   eng.close();
+}
+
+export function explainCode(eng: Awaited<ReturnType<typeof loadExocompEngine>>, code: string) {
+  const hintForAotReason = (reason: string): string => {
+    const r = reason.toLowerCase();
+    if (r.includes("return") || r.includes("param") || r.includes("type")) {
+      return "Add explicit ': number' or TypedArray ('Float64Array'|'Float32Array'|'Int32Array'|'Uint8Array') parameter and return annotations.";
+    }
+    if (r.includes("stmt") || r.includes("expr") || r.includes("body") || r.includes("unsupported")) {
+      return "Keep hot numeric loops pure (numbers, TypedArrays, Math.*, arithmetic/branches); move string/object work to outer Tier 0 wrapper.";
+    }
+    return "Function safely runs on Tier 0 Register Bytecode VM (with 4-way PIC & superinstructions).";
+  };
+
+  const chk = eng.checkJs(code);
+  if (chk.status !== "completed") return chk;
+  const inspect = eng.inspectJs(code);
+  const wasmAot = eng.aotCompileJs(code, "wasm");
+  const llvmAot = eng.aotCompileJs(code, "llvm");
+  const exported: Array<{ name: string; params: number; locals: number; usesMemory?: boolean; simd?: boolean }> =
+    Array.isArray(wasmAot.exported) ? wasmAot.exported : [];
+  const skipped: Array<{ name: string; reason: string; hint: string }> = (
+    Array.isArray(wasmAot.skipped) ? wasmAot.skipped : []
+  ).map((s: any) => ({
+    name: String(s.name ?? ""),
+    reason: String(s.reason ?? ""),
+    hint: hintForAotReason(String(s.reason ?? "")),
+  }));
+  return {
+    status: "completed" as const,
+    engine: eng.mode,
+    caps: "none" as const,
+    tools: Array.isArray(chk.tools) ? chk.tools : [],
+    hasMainTier1: Boolean(wasmAot.hasMain),
+    wasmBytes: wasmAot.wasmBytes ?? 0,
+    llvmIrBytes: typeof llvmAot.llvmIr === "string" ? Buffer.byteLength(llvmAot.llvmIr) : 0,
+    bytecode: {
+      fnCount: inspect.fnCount ?? 0,
+      codeCount: inspect.codeCount ?? 0,
+      icCount: inspect.icCount ?? 0,
+      typeAnnotations: inspect.typeAnnotations ?? 0,
+    },
+    tier1Functions: exported,
+    tier0Fallbacks: skipped,
+  };
 }
 
 export function renderToolsDts(tools: string[]): string {
@@ -668,6 +717,15 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
         required: ["scripts"],
       },
     },
+    {
+      name: "exocomp_explain",
+      description: "Analyze TypeScript code for Tier 1 WASM AOT & 128-bit SIMD eligibility vs Tier 0 VM fallback with actionable optimization hints and SPEC 5.2 static tool manifest.",
+      inputSchema: {
+        type: "object",
+        properties: { code: { type: "string" } },
+        required: ["code"],
+      },
+    },
   ];
 
   const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\n");
@@ -750,6 +808,9 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
         }
         payload = { status: "completed", results };
         isError = false;
+      } else if (name === "exocomp_explain") {
+        payload = explainCode(eng, code);
+        isError = payload.status !== "completed";
       } else {
         send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool '${name}'` } });
         continue;
@@ -1337,56 +1398,14 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       console.error("Error: missing file or -e '<code>'. Usage: exocomp explain <file.ts|-e 'code'> [--json]");
       process.exit(2);
     }
-    const hintForAotReason = (reason: string): string => {
-      const r = reason.toLowerCase();
-      if (r.includes("return") || r.includes("param") || r.includes("type")) {
-        return "Add explicit ': number' or TypedArray ('Float64Array'|'Float32Array'|'Int32Array'|'Uint8Array') parameter and return annotations.";
-      }
-      if (r.includes("stmt") || r.includes("expr") || r.includes("body") || r.includes("unsupported")) {
-        return "Keep hot numeric loops pure (numbers, TypedArrays, Math.*, arithmetic/branches); move string/object work to outer Tier 0 wrapper.";
-      }
-      return "Function safely runs on Tier 0 Register Bytecode VM (with 4-way PIC & superinstructions).";
-    };
-
     const eng = await loadExocompEngine(mode);
-    const chk = eng.checkJs(code);
-    if (chk.status !== "completed") {
-      eng.close();
-      if (jsonOut) console.log(JSON.stringify(chk));
-      else console.error(formatHuman(chk, 0));
+    const report = explainCode(eng, code) as any;
+    eng.close();
+    if (report.status !== "completed") {
+      if (jsonOut) console.log(JSON.stringify(report));
+      else console.error(formatHuman(report, 0));
       process.exit(1);
     }
-    const inspect = eng.inspectJs(code);
-    const wasmAot = eng.aotCompileJs(code, "wasm");
-    const llvmAot = eng.aotCompileJs(code, "llvm");
-    eng.close();
-
-    const exported: Array<{ name: string; params: number; locals: number; usesMemory?: boolean; simd?: boolean }> =
-      Array.isArray(wasmAot.exported) ? wasmAot.exported : [];
-    const skipped: Array<{ name: string; reason: string; hint: string }> = (
-      Array.isArray(wasmAot.skipped) ? wasmAot.skipped : []
-    ).map((s: any) => ({
-      name: String(s.name ?? ""),
-      reason: String(s.reason ?? ""),
-      hint: hintForAotReason(String(s.reason ?? "")),
-    }));
-    const report = {
-      status: "completed",
-      engine: mode,
-      caps: "none",
-      tools: Array.isArray(chk.tools) ? chk.tools : [],
-      hasMainTier1: Boolean(wasmAot.hasMain),
-      wasmBytes: wasmAot.wasmBytes ?? 0,
-      llvmIrBytes: typeof llvmAot.llvmIr === "string" ? Buffer.byteLength(llvmAot.llvmIr) : 0,
-      bytecode: {
-        fnCount: inspect.fnCount ?? 0,
-        codeCount: inspect.codeCount ?? 0,
-        icCount: inspect.icCount ?? 0,
-        typeAnnotations: inspect.typeAnnotations ?? 0,
-      },
-      tier1Functions: exported,
-      tier0Fallbacks: skipped,
-    };
     if (jsonOut) {
       console.log(JSON.stringify(report));
     } else {
@@ -1684,6 +1703,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
             { method: "POST", path: "/batch", description: "Execute multiple scripts in one request ({ scripts: string[], hybrid?, fuel?, maxMem? })" },
             { method: "POST", path: "/check", description: "Static security check + SPEC 5.2 tool manifest ({ code })" },
             { method: "POST", path: "/dts", description: "Generate ambient `declare const tools` TypeScript types ({ code })" },
+            { method: "POST", path: "/explain", description: "Explain Tier 1 WASM AOT/SIMD eligibility vs Tier 0 fallback + hints ({ code })" },
             { method: "POST", path: "/aot", description: "Phase 5 TS-guided AOT compile ({ code, target?: 'wasm'|'llvm' })" },
             { method: "POST", path: "/snapshot", description: "Run & capture SPEC 12 EXOC binary snapshot ({ code, results? })" },
             { method: "POST", path: "/resume", description: "Verify SHA-256 & resume EXOC snapshot ({ snapshot, results? })" },
@@ -1798,6 +1818,9 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
           const toolList: string[] = Array.isArray(chk.tools) ? chk.tools : [];
           sendJson(res, 200, { status: "completed", tools: toolList, dts: renderToolsDts(toolList) });
         }
+      } else if (urlPath === "/explain") {
+        const rep = explainCode(eng, String(body.code ?? ""));
+        sendJson(res, rep.status === "completed" ? 200 : 422, rep);
       } else if (urlPath === "/aot") {
         const target: "wasm" | "llvm" = body.target === "llvm" ? "llvm" : "wasm";
         const env = eng.aotCompileJs(String(body.code ?? ""), target);
