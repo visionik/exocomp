@@ -236,7 +236,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const listRes = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     assert.deepEqual(
       listRes.result.tools.map((t: any) => t.name),
-      ["exocomp_eval", "exocomp_check", "exocomp_trace", "exocomp_aot"],
+      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot"],
     );
     const evalCall = await mcpRpc({
       jsonrpc: "2.0",
@@ -246,6 +246,37 @@ return u.name.toUpperCase() + ":" + u.score;`,
     });
     assert.equal(evalCall.result.isError, false);
     assert.equal(JSON.parse(evalCall.result.content[0].text).value, 42);
+    const hybCode = "let s: number = 0; for (let i: number = 1; i <= 100; i++) s += i; return s;";
+    const hybCall1 = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 31,
+      method: "tools/call",
+      params: { name: "exocomp_eval_hybrid", arguments: { code: hybCode } },
+    });
+    const hybP1 = JSON.parse(hybCall1.result.content[0].text);
+    assert.equal(hybP1.tier, 1);
+    assert.equal(hybP1.value, 5050);
+    assert.equal(hybP1.aotCacheHit, false);
+    const hybCall2 = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 32,
+      method: "tools/call",
+      params: { name: "exocomp_eval_hybrid", arguments: { code: hybCode } },
+    });
+    const hybP2 = JSON.parse(hybCall2.result.content[0].text);
+    assert.equal(hybP2.tier, 1);
+    assert.equal(hybP2.value, 5050);
+    assert.equal(hybP2.aotCacheHit, true);
+    const dtsCall = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 33,
+      method: "tools/call",
+      params: { name: "exocomp_dts", arguments: { code: "return await tools.net.fetch('u');" } },
+    });
+    const dtsP = JSON.parse(dtsCall.result.content[0].text);
+    assert.equal(dtsCall.result.isError, false);
+    assert.deepEqual(dtsP.tools, ["net.fetch"]);
+    assert.match(dtsP.dts, /readonly fetch:/);
     const aotCall = await mcpRpc({
       jsonrpc: "2.0",
       id: 4,
@@ -351,11 +382,38 @@ return u.name.toUpperCase() + ":" + u.score;`,
       assert.ok(mUrl, `Expected HTTP listen banner, got: ${firstLine}`);
       const baseUrl = `http://127.0.0.1:${mUrl![1]}`;
 
+      const discRes = await fetch(`${baseUrl}/`);
+      assert.equal(discRes.status, 200);
+      const disc = (await discRes.json()) as any;
+      assert.equal(disc.caps, "none");
+      assert.ok(disc.endpoints.some((e: any) => e.path === "/eval-hybrid"));
+      assert.ok(disc.endpoints.some((e: any) => e.path === "/dts"));
+
       const healthRes = await fetch(`${baseUrl}/health`);
       assert.equal(healthRes.status, 200);
       const health = (await healthRes.json()) as any;
       assert.equal(health.ok, true);
       assert.equal(health.caps, "none");
+
+      const hybHttpRes = await fetch(`${baseUrl}/eval-hybrid`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "let s: number = 0; for (let i: number = 1; i <= 50; i++) s += i; return s;" }),
+      });
+      assert.equal(hybHttpRes.status, 200);
+      const hybHttpBody = (await hybHttpRes.json()) as any;
+      assert.equal(hybHttpBody.tier, 1);
+      assert.equal(hybHttpBody.value, 1275);
+
+      const dtsHttpRes = await fetch(`${baseUrl}/dts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "return await tools.db.query('SELECT 1');" }),
+      });
+      assert.equal(dtsHttpRes.status, 200);
+      const dtsHttpBody = (await dtsHttpRes.json()) as any;
+      assert.deepEqual(dtsHttpBody.tools, ["db.query"]);
+      assert.match(dtsHttpBody.dts, /readonly query:/);
 
       const evalRes = await fetch(`${baseUrl}/eval`, {
         method: "POST",

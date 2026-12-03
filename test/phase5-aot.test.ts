@@ -766,3 +766,88 @@ test("Phase 5G: Top-level __exo_main() script AOT (arithLoop + fibRec across WAS
   const objOut = JSON.parse(String(fastM.view("aotCompileJs", OBJ_SCRIPT, "wasm")));
   assert.equal(objOut.hasMain, false, "Object script must fall back to Tier 0");
 });
+
+test("Phase 5H: WebAssembly 128-bit SIMD (v128 f64x2) Vector Reduction Kernels (Float64Array & Float32Array parity + beats V8 JIT)", async () => {
+  const SIMD_TS = `
+function dotF64(a: Float64Array, b: Float64Array, n: number): number {
+  let s: number = 0;
+  let i: number = 0;
+  while (i < n) {
+    s = s + a[i] * b[i];
+    i = i + 1;
+  }
+  return s;
+}
+function sumF64(a: Float64Array, n: number): number {
+  let s: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    s += a[i];
+  }
+  return s;
+}
+function dotF32(a: Float32Array, b: Float32Array, n: number): number {
+  let s: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    s += a[i] * b[i];
+  }
+  return s;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", SIMD_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", SIMD_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex, "WASM SIMD binary must be byte-identical Safe == Fast");
+  for (const e of safeOut.exported) {
+    assert.equal(e.simd, true, `Expected ${e.name} to auto-vectorize with WASM v128 SIMD`);
+  }
+
+  const wasmBytes = Buffer.from(safeOut.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const N = 4096;
+  mem.grow(2);
+  const fa64 = new Float64Array(N);
+  const fb64 = new Float64Array(N);
+  const fa32 = new Float32Array(N);
+  const fb32 = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    fa64[i] = (i % 17) * 0.5;
+    fb64[i] = ((i * 3) % 13) * 0.25;
+    fa32[i] = (i % 17) * 0.5;
+    fb32[i] = ((i * 3) % 13) * 0.25;
+  }
+  new Float64Array(mem.buffer, 0, N).set(fa64);
+  new Float64Array(mem.buffer, N * 8, N).set(fb64);
+  const f32Base = N * 16;
+  new Float32Array(mem.buffer, f32Base, N).set(fa32);
+  new Float32Array(mem.buffer, f32Base + N * 4, N).set(fb32);
+
+  const v8Dot64 = new Function("a", "b", "n", "let s=0,i=0;while(i<n){s=s+a[i]*b[i];i=i+1;}return s;");
+  const v8Sum64 = new Function("a", "n", "let s=0;for(let i=0;i<n;i++){s+=a[i];}return s;");
+  const v8Dot32 = new Function("a", "b", "n", "let s=0;for(let i=0;i<n;i++){s+=a[i]*b[i];}return s;");
+
+  // Verify exact parity across edge lengths (0, 1, 2, 3, 4, 5, 7, 15, 255, 4096) AND fractional/negative bounds!
+  for (const len of [-2, 0, 1, 2, 3, 4, 5, 5.5, 7, 15, 255, 4096]) {
+    assert.equal(exp.dotF64(0, N * 8, len), v8Dot64(fa64, fb64, len), `dotF64 mismatch at n=${len}`);
+    assert.equal(exp.sumF64(0, len), v8Sum64(fa64, len), `sumF64 mismatch at n=${len}`);
+    assert.equal(exp.dotF32(f32Base, f32Base + N * 4, len), v8Dot32(fa32, fb32, len), `dotF32 mismatch at n=${len}`);
+  }
+
+  // Steady-state benchmark: WASM SIMD dotF64(4096) vs V8 TurboFan JIT
+  for (let i = 0; i < 200; i++) {
+    v8Dot64(fa64, fb64, N);
+    exp.dotF64(0, N * 8, N);
+  }
+  const t0V8 = performance.now();
+  for (let i = 0; i < 2000; i++) v8Dot64(fa64, fb64, N);
+  const v8Us = ((performance.now() - t0V8) * 1000) / 2000;
+
+  const t0Simd = performance.now();
+  for (let i = 0; i < 2000; i++) exp.dotF64(0, N * 8, N);
+  const simdUs = ((performance.now() - t0Simd) * 1000) / 2000;
+  console.log(
+    `  [Phase 5H WASM SIMD] dotF64(4096): V8 JIT=${v8Us.toFixed(2)}us vs Exocomp WASM SIMD=${simdUs.toFixed(2)}us (${(v8Us / simdUs).toFixed(2)}x faster than V8, ${wasmBytes.length}B .wasm)`
+  );
+  assert.ok(simdUs < v8Us, `Expected WASM SIMD (${simdUs.toFixed(2)}us) to beat V8 JIT (${v8Us.toFixed(2)}us)`);
+});

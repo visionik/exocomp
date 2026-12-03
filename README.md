@@ -78,12 +78,14 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
 | Cycle 10–12 (Lazy Clos, Hashed Map/Set, Regex Prefilter) | **`51.33 ms`** (`34.73` + `16.60 ms` `-O1`) | **`3.57x`** | **`100%`** |
 | Cycle 14 Production Native (`--profile fast`, LLVM `-O2`) | **`14.85 ms`** Native only (`1.19x` faster than Node v22 cold TS `17.70 ms`) | **`3.66x` Native** | **`100%`** |
 
-**Phase 5 Tier 1 AOT Speedups (over Tier 0 VM, 100% V8/LLVM parity):**
-- Cold end-to-end hybrid `evalHybrid()` / `--aot` (`fib(20)` compile + instantiate + run): `48.64 ms -> 0.86 ms` (**`56.4x`**)
+**Phase 5 Tier 1 AOT Speedups (over Tier 0 VM & vs Node.js v22 V8 TurboFan JIT, 100% parity):**
+- Hybrid `evalHybrid()` / `--aot` (`fib(20)`): cold `48.64 ms -> 0.86 ms` (**`56.4x`**), cached **`0.106 ms`** (**`~460x`** over Tier 0 VM)
 - `arithLoop(4000) + fib(20)`: `60.4 ms -> 0.109 ms` (**`552x–850x`**, 507B `.wasm`)
 - Recursive `fib(26)` vs Node v22 V8 TurboFan JIT (`2.59 ms`): WASM AOT **`1.22 ms` (`2.1x` faster than V8)**, LLVM `-O3` **`0.78 ms` (`3.3x` faster than V8)**
 - Cross-function prime sieve (`isPrime` + `Math.sqrt` + `break`/`continue`): `3.88 ms -> 0.00388 ms` (**`999x–1,785x`**, 726B `.wasm`)
-- `Float64Array` vector dot product (`dot(256)`): `9.80 ms -> 0.00276 ms` (**`3,552x–5,017x`**, 448B `.wasm`); `dot(4096)` LLVM `-O3` **`8.1 µs` (`1.46x` faster than V8 JIT `11.8 µs`)**
+- **WASM 128-bit SIMD (`v128 f64x2`) `Float64Array`/`Float32Array` vector reductions:**
+  - `dotF64(256)`: `10.8–15.1 ms -> 0.00053–0.00063 ms` (**`20,518x–23,943x` over Tier 0 VM**, 667B `.wasm`)
+  - `dotF64(4096)`: **`1.92 µs`** (**`5.39x–6.17x` FASTER than Node v22 V8 TurboFan JIT `10.3–14.6 µs`**); `sumF64(4096)` **`1.64 µs` (`3.99x` vs V8)**; `dotF32(4096)` **`1.93 µs` (`4.61x` vs V8)**
 - `Float32Array` ReLU+dot & `Uint8Array` XOR checksum (`reluDotF32(256)`): `6.86 ms -> 0.00353 ms` (**`1,942x`**, 435B `.wasm`)
 
 ## TypeScript Embedding SDK
