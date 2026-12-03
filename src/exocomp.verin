@@ -68,7 +68,95 @@ pure fn checkGuest(src: str): str {
   return sb.str()
 }
 
+pure fn inspectGuest(src: str): str {
+  ast = parser.parse(src)
+  if ast.errKind != parser.ERR_NONE {
+    ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol)
+  }
+  sc = scope.resolve(ast)
+  if sc.errKind != parser.ERR_NONE {
+    ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol)
+  }
+  a = arena.Arena.new(2097152)
+  mod = ir.compile(ast, sc, a)
+  if mod.errKind != parser.ERR_NONE {
+    ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol)
+  }
+  vr = bytecode.verify(mod, 50)
+  if !vr.ok {
+    return builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0)
+  }
+  sb = str.builder(cap: 512)
+  sb.push("{\"status\":\"completed\",\"verified\":true,\"fnCount\":")
+  sb.push(builtins.formatNum(mod.fnCount + 0.0))
+  sb.push(",\"codeCount\":")
+  sb.push(builtins.formatNum(mod.codeCount + 0.0))
+  sb.push(",\"constCount\":")
+  sb.push(builtins.formatNum(mod.constCount + 0.0))
+  sb.push(",\"icCount\":")
+  sb.push(builtins.formatNum(mod.icCount + 0.0))
+  sb.push(",\"typeAnnotations\":")
+  sb.push(builtins.formatNum(ast.typeCount + 0.0))
+  sb.push(",\"tools\":[")
+  for i in 0..mod.staticToolCount {
+    if i > 0 { sb.push(",") }
+    sb.push(builtins.jsonQuote(a.strToVerin(mod.staticTools[i])))
+  }
+  sb.push("],\"functions\":[")
+  for f in 0..mod.fnCount {
+    if f > 0 { sb.push(",") }
+    sb.push("{\"id\":")
+    sb.push(builtins.formatNum(f + 0.0))
+    sb.push(",\"params\":")
+    sb.push(builtins.formatNum(mod.fnNumParams[f] + 0.0))
+    sb.push(",\"regs\":")
+    sb.push(builtins.formatNum(mod.fnNumRegs[f] + 0.0))
+    sb.push(",\"upvals\":")
+    sb.push(builtins.formatNum(mod.fnUpvalCount[f] + 0.0))
+    sb.push(",\"isArrow\":")
+    sb.push(mod.fnIsArrow[f] == 1 ? "true" : "false")
+    sb.push(",\"isAsync\":")
+    sb.push(mod.fnIsAsync[f] == 1 ? "true" : "false")
+    sb.push(",\"isGen\":")
+    sb.push(mod.fnIsGen[f] == 1 ? "true" : "false")
+    sb.push(",\"hasCaptured\":")
+    sb.push(mod.fnHasCaptured[f] == 1 ? "true" : "false")
+    sb.push(",\"codeLen\":")
+    sb.push(builtins.formatNum(mod.fnCodeLen[f] + 0.0))
+    sb.push(",\"ops\":[")
+    off = mod.fnCodeOff[f]
+    ln = mod.fnCodeLen[f]
+    maxShow = ln < 64 ? ln : 64
+    for pc in 0..maxShow {
+      if pc > 0 { sb.push(",") }
+      w = mod.code[off + pc]
+      op = w.and(255)
+      ra = w.shr.u(8).and(255)
+      rb = w.shr.u(16).and(255)
+      rc = w.shr.u(24).and(255)
+      sb.push("\"")
+      sb.push(builtins.formatNum(pc + 0.0))
+      sb.push(":")
+      sb.push(bytecode.opcodeName(op))
+      sb.push(" r")
+      sb.push(builtins.formatNum(ra + 0.0))
+      sb.push(",")
+      sb.push(builtins.formatNum(rb + 0.0))
+      sb.push(",")
+      sb.push(builtins.formatNum(rc + 0.0))
+      sb.push("\"")
+    }
+    sb.push("]}")
+  }
+  sb.push("]}")
+  return sb.str()
+}
+
 view evalJs(src: str, fuel: int, maxMem: int): str = runGuest(src, fuel, maxMem)
 view checkJs(src: str): str = checkGuest(src)
+view inspectJs(src: str): str = inspectGuest(src)
 
 final state ready

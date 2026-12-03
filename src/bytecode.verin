@@ -158,6 +158,7 @@ interface {
   // Fixed-width 32-bit instruction encoders & decoders (SPEC Section 10)
   pure fn encABC(op: int, a: int, b: int, c: int): int
   pure fn encABx(op: int, a: int, bx: int): int
+  pure fn opcodeName(op: int): str
   pure fn encAsBx(op: int, a: int, sbx: int): int
   pure fn decOp(word: int): int
   pure fn decA(word: int): int
@@ -452,5 +453,69 @@ impl {
     }
 
     return VerifyResult { ok: true, message: "", fnId: 0, pc: 0 }
+  }
+
+  fn opcodeName {
+    return match op {
+      0 => "NOP"
+      1 => "LOAD_CONST"
+      2 => "LOAD_PRIM"
+      3 => "LOAD_SMI"
+      4 => "MOV"
+      5 => "GET_UPVAL"
+      6 => "SET_UPVAL"
+      7 => "CLOSE_UPVAL"
+      8 => "GET_GLOBAL"
+      9 => "ADD"
+      10 => "SUB"
+      11 => "MUL"
+      12 => "DIV"
+      13 => "MOD"
+      14 => "POW"
+      15 => "NEG"
+      16 => "BAND"
+      17 => "BOR"
+      18 => "BXOR"
+      19 => "SHL"
+      20 => "SHR"
+      21 => "USHR"
+      22 => "NOT"
+      23 => "TYPEOF"
+      24 => "EQ_STRICT"
+      25 => "EQ_LOOSE"
+      26 => "LT"
+      27 => "LE"
+      28 => "IN_OP"
+      29 => "INSTANCEOF"
+      30 => "JMP"
+      31 => "JMP_IF_FALSE"
+      32 => "JMP_IF_TRUE"
+      33 => "JMP_IF_NULLISH"
+      34 => "NEW_OBJECT"
+      35 => "NEW_ARRAY"
+      36 => "NEW_CLOSURE"
+      37 => "GET_PROP_IC"
+      38 => "SET_PROP_IC"
+      39 => "GET_ELEM"
+      40 => "SET_ELEM"
+      41 => "DEL_PROP"
+      42 => "CALL"
+      43 => "CALL_METHOD"
+      44 => "CONSTRUCT"
+      45 => "CALL_SPREAD"
+      46 => "RETURN"
+      47 => "THROW"
+      48 => "AWAIT"
+      49 => "YIELD"
+      50 => "ITER_INIT"
+      51 => "ITER_NEXT"
+      52 => "NEW_CLASS"
+      53 => "SUPER_GET"
+      54 => "NEW_PROXY"
+      55 => "TOOL_CALL"
+      56 => "ENTER_FINALLY"
+      57 => "EXIT_FINALLY"
+      _ => "UNKNOWN"
+    }
   }
 }

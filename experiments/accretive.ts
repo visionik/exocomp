@@ -85,6 +85,46 @@ export const BETS = defineBets({
     evidence:
       "test/cli.test.ts 7/7 checks PASS: dxAxScore 0->100/100 (eval, run, check+static tool manifest, AX hints, content-addressed cache, --stdio NDJSON), parity 100%.",
   },
+  vmSmiFastOpsAndLazyLine: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding Smi fast paths on MUL/MOD/bitwise/branch ops, caching active frame scalars (fid/base/cOff), computing curLine lazily on fault, collapsing fuel/fuelUsed, and skipping redundant arg register zeroing in OP_CALL will cut arithLoop & fibRec >20% and overall benchMs >15%.",
+    metric: "benchMs, p95EvalUs",
+    evidence:
+      "paired n=15 (warmup=1, alpha=0.05) vs Cycle 1: benchMs 94.6->74.2ms (-21.5%, 95% CI [-27.5,-13.3]ms, p=0.000024; Fast WASM -22.1%, Native -20.4%), p95EvalUs -43.3%, arithLoop -39%, fibRec -22%, compileMs -0.4%, parity 100%.",
+  },
+  polymorphicIc4Slot: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Upgrading IcTable from 1-slot monomorphic IC to an unrolled 4-slot Polymorphic Inline Cache (PIC) inlined in OP_GET_PROP_IC + guarding accessor walks on a.accCount > 0 eliminates shape-tree walks and struct returns on polymorphic sites.",
+    metric: "benchMs, polyShapes",
+    evidence:
+      "paired n=15 (warmup=1, alpha=0.05) vs Cycle 2A: benchMs 74.2->69.3ms (-6.7%, 95% CI [-6.9,-3.0]ms, p=0.000071; Fast WASM -5.5%, Native -9.2%), polyShapes -21.7%, compileMs -6.0%, parity 100%.",
+  },
+  simdLexerAndBufCopy: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Using Verin u8x16/boolx16 SIMD helpers for 16-byte comment/string/whitespace scanning in lexer.verin and bulk copy in typed_array.verin reduces lexerHeavy & typedArraySum latency across all 3 engines.",
+    metric: "benchMs, lexerHeavy",
+    evidence:
+      "FALSIFIED (paired n=15 vs Cycle 2B): benchMs 69.3->71.2ms (+2.7%, p=0.071; Fast WASM +1.5%, Native +5.2%, lexerHeavy +13%). Typical JS tokens have 1-byte space separators and short comments/strings where per-call SIMD helper + CPU-tier dispatch overhead outweighs 16B vector throughput. Reverted; reserve SIMD for >=64B bulk kernels.",
+  },
+  exocompInspectAndBenchCli: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding inspectJs view + opcodeName disassembler + `exocomp inspect` (bytecode/Type Sidecar/tool manifest) + `exocomp bench` (min/p50/p95/ops/s) + `--stdio inspect` improves DX/AX diagnostics with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none.",
+  },
 });
 
 export function getExocompFactors(extra: Record<string, string | number | boolean> = {}) {
