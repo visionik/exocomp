@@ -156,6 +156,20 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
       if (hint) env.hint = hint;
       return env;
     },
+    snapshotJs(code: string, toolResultsJson = "[]", fuel = 100_000, maxMem = 4 * 1024 * 1024): any {
+      const raw = String(machine.view("snapshotJs", code, toolResultsJson, fuel, maxMem));
+      const env = JSON.parse(raw);
+      const hint = axHintForEnvelope(env);
+      if (hint) env.hint = hint;
+      return env;
+    },
+    resumeJs(snapHex: string, newToolResultsJson = "[]", fuel = 100_000, maxMem = 4 * 1024 * 1024): any {
+      const raw = String(machine.view("resumeJs", snapHex, newToolResultsJson, fuel, maxMem));
+      const env = JSON.parse(raw);
+      const hint = axHintForEnvelope(env);
+      if (hint) env.hint = hint;
+      return env;
+    },
     close() {
       (machine as any)?.destroy?.();
     },
@@ -210,6 +224,8 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
   const eng = await loadExocompEngine(mode);
   let evals = 0;
   let totalFuel = 0;
+  let nextSessionId = 1;
+  const sessions = new Map<string, { snapshot: string; fuel: number; maxMem: number }>();
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of rl) {
@@ -269,6 +285,83 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
       process.stdout.write(
         JSON.stringify({ id, ok: info.status === "completed", inspect: info }) + "\n",
       );
+    } else if (op === "spawn") {
+      // Phase 3 Code Mode multi-turn session spawn (returns completed or suspended+calls+sessionId)
+      const code = String(req.code ?? "");
+      const fuel = Number(req.fuel ?? defaultFuel);
+      const maxMem = Number(req.maxMem ?? defaultMaxMem);
+      const env = eng.snapshotJs(code, "[]", fuel, maxMem);
+      evals += 1;
+      totalFuel += env.fuelUsed ?? 0;
+      let sessionId: string | undefined;
+      if (env.status === "suspended" && typeof env.snapshot === "string") {
+        sessionId = `s${nextSessionId++}`;
+        sessions.set(sessionId, { snapshot: env.snapshot, fuel, maxMem });
+      }
+      process.stdout.write(
+        JSON.stringify({
+          id,
+          ok: env.status === "completed" || env.status === "suspended",
+          sessionId,
+          envelope: env,
+        }) + "\n",
+      );
+    } else if (op === "resume") {
+      const sid = String(req.sessionId ?? "");
+      const sess = sessions.get(sid);
+      if (!sess) {
+        process.stdout.write(
+          JSON.stringify({ id, ok: false, error: `Unknown session '${sid}'` }) + "\n",
+        );
+      } else {
+        const resJson = JSON.stringify(req.results ?? []);
+        const env = eng.resumeJs(sess.snapshot, resJson, sess.fuel, sess.maxMem);
+        totalFuel += env.fuelUsed ?? 0;
+        if (env.status === "suspended" && typeof env.snapshot === "string") {
+          sess.snapshot = env.snapshot;
+        } else {
+          sessions.delete(sid);
+        }
+        process.stdout.write(
+          JSON.stringify({
+            id,
+            ok: env.status === "completed" || env.status === "suspended",
+            sessionId: sessions.has(sid) ? sid : undefined,
+            envelope: env,
+          }) + "\n",
+        );
+      }
+    } else if (op === "snapshot") {
+      const sid = String(req.sessionId ?? "");
+      const sess = sessions.get(sid);
+      if (!sess) {
+        process.stdout.write(
+          JSON.stringify({ id, ok: false, error: `Unknown session '${sid}'` }) + "\n",
+        );
+      } else {
+        process.stdout.write(
+          JSON.stringify({ id, ok: true, sessionId: sid, snapshot: sess.snapshot, bytes: sess.snapshot.length / 2 }) + "\n",
+        );
+      }
+    } else if (op === "restore") {
+      const snapHex = String(req.snapshot ?? "");
+      const fuel = Number(req.fuel ?? defaultFuel);
+      const maxMem = Number(req.maxMem ?? defaultMaxMem);
+      const resJson = JSON.stringify(req.results ?? []);
+      const env = eng.resumeJs(snapHex, resJson, fuel, maxMem);
+      let sessionId: string | undefined;
+      if (env.status === "suspended" && typeof env.snapshot === "string") {
+        sessionId = `s${nextSessionId++}`;
+        sessions.set(sessionId, { snapshot: env.snapshot, fuel, maxMem });
+      }
+      process.stdout.write(
+        JSON.stringify({
+          id,
+          ok: env.status === "completed" || env.status === "suspended",
+          sessionId,
+          envelope: env,
+        }) + "\n",
+      );
     } else if (op === "stats") {
       process.stdout.write(
         JSON.stringify({
@@ -276,6 +369,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
           ok: true,
           evals,
           totalFuel,
+          activeSessions: sessions.size,
           wasmBytes: eng.wasmBytes,
           uptimeMs: Number((performance.now() - tStart).toFixed(1)),
         }) + "\n",
@@ -289,7 +383,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
           id,
           ok: false,
           error: `Unknown op '${op}'`,
-          hint: "Supported ops: ping, eval, check, inspect, stats, quit",
+          hint: "Supported ops: ping, eval, check, inspect, spawn, resume, snapshot, restore, stats, quit",
         }) + "\n",
       );
     }

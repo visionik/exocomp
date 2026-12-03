@@ -63,14 +63,18 @@ interface {
   const OP_ENTER_FINALLY: int = 56 // 0x38 ABx: push finally handler
   const OP_EXIT_FINALLY: int = 57  // 0x39 ABC: resume pending abrupt completion (a=reg)
 
-  // Phase 4 Verified Superinstructions (0x3A..0x3E)
+  // Phase 4 Verified Superinstructions (0x3A..0x42)
   const OP_ADD_SMI: int = 58       // 0x3A ABC: R[a] = R[b] + signed8(c) (JS + semantics)
   const OP_MUL_SMI: int = 59       // 0x3B ABC: R[a] = R[b] * signed8(c)
   const OP_LT_SMI: int = 60        // 0x3C ABC: R[a] = R[b] < signed8(c)
   const OP_LE_SMI: int = 61        // 0x3D ABC: R[a] = R[b] <= signed8(c)
   const OP_INC_SMI: int = 62       // 0x3E ABC: R[a] = ToNumber(R[b]) + signed8(c) (++, --, -k)
+  const OP_SHR_SMI: int = 63       // 0x3F ABC: R[a] = toInt32(R[b]) >> (c & 31)
+  const OP_BOR_SMI: int = 64       // 0x40 ABC: R[a] = toInt32(R[b]) | signed8(c)
+  const OP_BAND_SMI: int = 65      // 0x41 ABC: R[a] = toInt32(R[b]) & c
+  const OP_LE_SMI_JMP_FALSE: int = 66 // 0x42 ABC: if !(R[a] <= signed8(b)) pc += c
 
-  const MAX_OPCODE: int = 62
+  const MAX_OPCODE: int = 66
   const MAX_REGS_PER_FN: int = 250
 
   /// Compiled register bytecode module (flat typed slabs, zero pointers).
@@ -452,8 +456,13 @@ impl {
           55 | 56 => { // TOOL_CALL / ENTER_FINALLY ABx
             if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
           }
-          58 | 59 | 60 | 61 | 62 => { // Phase 4 Superinstructions: ADD_SMI, MUL_SMI, LT_SMI, LE_SMI, INC_SMI
+          58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 => { // Phase 4 Smi superinstructions
             if a >= nRegs || b >= nRegs { return failVerify("Superinstruction register out of bounds", f, pc) }
+          }
+          66 => { // OP_LE_SMI_JMP_FALSE ABC: if !(R[a] <= s8(b)) pc += c
+            if a >= nRegs { return failVerify("Superinstruction register out of bounds", f, pc) }
+            target = pc + 1 + c
+            if target < 0 || target >= cLen { return failVerify("Fused jump target out of bounds", f, pc) }
           }
           _ => {
             return failVerify("Unhandled opcode", f, pc)
@@ -530,6 +539,10 @@ impl {
       60 => "LT_SMI"
       61 => "LE_SMI"
       62 => "INC_SMI"
+      63 => "SHR_SMI"
+      64 => "BOR_SMI"
+      65 => "BAND_SMI"
+      66 => "LE_SMI_JMP_FALSE"
       _ => "UNKNOWN"
     }
   }

@@ -25,6 +25,14 @@ interface {
   const ERR_NOT_EXTENSIBLE: int = 3
   const ERR_OOM: int = 4
 
+  // Phase 3 Promise states & combinator kinds
+  const PROM_PENDING: int = 0
+  const PROM_FULFILLED: int = 1
+  const PROM_REJECTED: int = 2
+  const COMB_ALL: int = 1
+  const COMB_RACE: int = 2
+  const COMB_ALL_SETTLED: int = 3
+
   // Standard ROM string indices (handle = idx + val.ROM_BIT)
   const ROM_STR_EMPTY: int = 0
   const ROM_STR_UNDEFINED: int = 1
@@ -250,6 +258,13 @@ interface {
     toolResolved: u8[]
     toolCount: int
 
+    // Phase 3 Promise combinators (Promise.all / race / allSettled)
+    combKind: u8[]
+    combPromId: u32[]
+    combSrcArr: u32[]
+    combDone: u8[]
+    combCount: int
+
     // Iterative GC mark worklist (zero host stack recursion)
     gcWorkHi: u32[]
     gcWorkLo: u32[]
@@ -324,6 +339,10 @@ interface {
     fn allocBoundFn(var self, fnHi: int, fnLo: int, thisHi: int, thisLo: int, argsArr: int): int
     fn nextRngU32(var self): int
     fn allocPromise(var self): int
+    fn settlePromise(var self, promId: int, state: int, vHi: int, vLo: int)
+    fn addReaction(var self, promId: int, onFulHi: int, onFulLo: int, onRejHi: int, onRejLo: int, childProm: int, frameId: int): int
+    fn allocCombinator(var self, kind: int, promId: int, srcArr: int): int
+    fn drainCombinators(var self): bool
     fn allocFrame(var self, fnId: int, closId: int, pc: int, regCount: int, dstReg: int, promId: int, isGen: int, thisHi: int, thisLo: int): int
     fn allocToolCall(var self, nameH: int, argsJsonH: int, promId: int): int
 
@@ -601,6 +620,11 @@ impl {
       toolPromId: u32[](cap: 16),
       toolResolved: u8[](cap: 16),
       toolCount: 0,
+      combKind: u8[](cap: 8),
+      combPromId: u32[](cap: 8),
+      combSrcArr: u32[](cap: 8),
+      combDone: u8[](cap: 8),
+      combCount: 0,
       gcWorkHi: u32[](cap: 128),
       gcWorkLo: u32[](cap: 128),
     }
@@ -1434,6 +1458,161 @@ impl {
     self.promValLo.push(val.PRIM_UNDEFINED)
     self.promCount += 1
     return id
+  }
+
+  fn Arena.settlePromise {
+    if promId < 0 || promId >= self.promCount { return }
+    if (self.promState[promId] != PROM_PENDING) { return }
+    // Unwrap if resolving with an already-settled Promise
+    if state == PROM_FULFILLED && vHi == val.HI_PROMISE && vLo < self.promCount && vLo != promId {
+      st2 = self.promState[vLo]
+      if st2 != PROM_PENDING {
+        self.promState[promId] = st2
+        self.promValHi[promId] = self.promValHi[vLo]
+        self.promValLo[promId] = self.promValLo[vLo]
+        return
+      }
+      // Chain pending inner promise -> outer promise via reaction
+      self.addReaction(vLo, val.HI_PRIM, val.PRIM_UNDEFINED, val.HI_PRIM, val.PRIM_UNDEFINED, promId, -1)
+      return
+    }
+    self.promState[promId] = state
+    self.promValHi[promId] = vHi
+    self.promValLo[promId] = vLo
+  }
+
+  fn Arena.addReaction {
+    if !self.chargeMem(32) { return NULL_HANDLE }
+    id = self.reactCount
+    self.reactPromId.push(promId)
+    self.reactOnFulHi.push(onFulHi)
+    self.reactOnFulLo.push(onFulLo)
+    self.reactOnRejHi.push(onRejHi)
+    self.reactOnRejLo.push(onRejLo)
+    self.reactChildProm.push(childProm)
+    self.reactFrameId.push(frameId)
+    self.reactFired.push(0)
+    self.reactCount += 1
+    return id
+  }
+
+  fn Arena.allocCombinator {
+    if !self.chargeMem(24) { return NULL_HANDLE }
+    id = self.combCount
+    self.combKind.push(kind)
+    self.combPromId.push(promId)
+    self.combSrcArr.push(srcArr)
+    self.combDone.push(0)
+    self.combCount += 1
+    return id
+  }
+
+  fn Arena.drainCombinators {
+    progressed = false
+    for ci in 0..self.combCount {
+      if self.combDone[ci] == 1 { continue }
+      kind = self.combKind[ci]
+      pid = self.combPromId[ci]
+      srcA = self.combSrcArr[ci]
+      n = self.arrLength(srcA)
+      if kind == COMB_ALL {
+        if n == 0 {
+          out = self.allocArr(0)
+          self.settlePromise(pid, PROM_FULFILLED, val.HI_ARR, out)
+          self.combDone[ci] = 1
+          progressed = true
+          continue
+        }
+        allFul = true
+        rejFound = false
+        rejHi = val.HI_PRIM; rejLo = val.PRIM_UNDEFINED
+        for j in 0..n {
+          el = self.getArrElem(srcA, j)
+          if el.hi == val.HI_PROMISE && el.lo < self.promCount {
+            ps = self.promState[el.lo]
+            if ps == PROM_REJECTED {
+              rejFound = true
+              rejHi = self.promValHi[el.lo]
+              rejLo = self.promValLo[el.lo]
+              break
+            }
+            if ps == PROM_PENDING { allFul = false }
+          }
+        }
+        if rejFound {
+          self.settlePromise(pid, PROM_REJECTED, rejHi, rejLo)
+          self.combDone[ci] = 1
+          progressed = true
+        } else if allFul {
+          out = self.allocArr(n)
+          for j in 0..n {
+            el = self.getArrElem(srcA, j)
+            if el.hi == val.HI_PROMISE && el.lo < self.promCount {
+              self.arrPush(out, self.promValHi[el.lo], self.promValLo[el.lo])
+            } else {
+              self.arrPush(out, el.hi, el.lo)
+            }
+          }
+          self.settlePromise(pid, PROM_FULFILLED, val.HI_ARR, out)
+          self.combDone[ci] = 1
+          progressed = true
+        }
+      } else if kind == COMB_RACE {
+        for j in 0..n {
+          el = self.getArrElem(srcA, j)
+          if el.hi == val.HI_PROMISE && el.lo < self.promCount {
+            ps = self.promState[el.lo]
+            if ps != PROM_PENDING {
+              self.settlePromise(pid, ps, self.promValHi[el.lo], self.promValLo[el.lo])
+              self.combDone[ci] = 1
+              progressed = true
+              break
+            }
+          } else {
+            self.settlePromise(pid, PROM_FULFILLED, el.hi, el.lo)
+            self.combDone[ci] = 1
+            progressed = true
+            break
+          }
+        }
+      } else if kind == COMB_ALL_SETTLED {
+        allSet = true
+        for j in 0..n {
+          el = self.getArrElem(srcA, j)
+          if el.hi == val.HI_PROMISE && el.lo < self.promCount && self.promState[el.lo] == PROM_PENDING {
+            allSet = false
+            break
+          }
+        }
+        if allSet {
+          out = self.allocArr(n)
+          stKh = self.internStr("status")
+          valKh = self.internStr("value")
+          rsnKh = self.internStr("reason")
+          fulStr = self.internStr("fulfilled")
+          rejStr = self.internStr("rejected")
+          for j in 0..n {
+            el = self.getArrElem(srcA, j)
+            rec = self.allocObj(val.mkRomHandle(ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+            if el.hi == val.HI_PROMISE && el.lo < self.promCount && self.promState[el.lo] == PROM_REJECTED {
+              self.setObjProp(rec, stKh, val.HI_STR, rejStr)
+              self.setObjProp(rec, rsnKh, self.promValHi[el.lo], self.promValLo[el.lo])
+            } else if el.hi == val.HI_PROMISE && el.lo < self.promCount {
+              self.setObjProp(rec, stKh, val.HI_STR, fulStr)
+              self.setObjProp(rec, valKh, self.promValHi[el.lo], self.promValLo[el.lo])
+            } else {
+              self.setObjProp(rec, stKh, val.HI_STR, fulStr)
+              self.setObjProp(rec, valKh, el.hi, el.lo)
+            }
+            self.arrPush(out, val.HI_OBJ, rec)
+          }
+          self.settlePromise(pid, PROM_FULFILLED, val.HI_ARR, out)
+          self.combDone[ci] = 1
+          progressed = true
+        }
+      }
+    }
+    return progressed
   }
 
   fn Arena.allocFrame {

@@ -1,0 +1,252 @@
+/// SPEC Section 12 Binary Snapshot Wire Format (`EXOC` magic, v1, ROM SHA-256,
+/// typed sections, trailing SHA-256 tamper-detection digest).
+unit snapshot
+
+use ./arena
+use ./builtins
+
+interface {
+  // SPEC Section 12.1 Magic ("EXOC") and Version
+  const MAGIC_0: int = 69 // 'E'
+  const MAGIC_1: int = 88 // 'X'
+  const MAGIC_2: int = 79 // 'O'
+  const MAGIC_3: int = 67 // 'C'
+  const SNAPSHOT_VERSION: int = 1
+
+  // Typed section tags
+  const SEC_META: int = 1
+  const SEC_SOURCE: int = 2
+  const SEC_TOOL_LOG: int = 3
+  const SEC_HEAP_STATS: int = 4
+
+  struct RestoreResult {
+    ok: bool
+    errMsg: str
+    src: str
+    mergedToolsJson: str
+    romHashHex: str
+    byteLen: int
+  }
+
+  /// Compute deterministic 64-hex-char SHA-256 hash of Exocomp's frozen ROM intrinsics.
+  pure fn computeRomHash(a: arena.Arena): str
+
+  /// Serialize a suspended isolate checkpoint into a verified hex-encoded `EXOC` v1 binary snapshot.
+  pure fn serialize(src: str, toolResultsJson: str, fuelUsed: int, a: arena.Arena): str
+
+  /// Verify magic, version, ROM SHA-256, and trailing SHA-256 digest, then extract source + merged tool log.
+  pure fn deserialize(snapHex: str, newToolResultsJson: str, a: arena.Arena): RestoreResult
+}
+
+impl {
+  pure fn pushU32Le(buf: u8[], v: int) {
+    buf.push(v.and(255))
+    buf.push(v.shr.u(8).and(255))
+    buf.push(v.shr.u(16).and(255))
+    buf.push(v.shr.u(24).and(255))
+  }
+
+  pure fn readU32Le(buf: u8[], off: int): int {
+    return buf[off] + buf[off + 1] * 256 + buf[off + 2] * 65536 + buf[off + 3] * 16777216
+  }
+
+  pure fn hexNib(c: int): int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+  }
+
+  pure fn bytesToHex(buf: u8[]): str {
+    hex = "0123456789abcdef"
+    n = buf.len
+    sb = str.builder(cap: n * 2)
+    for i in 0..n {
+      b = buf[i]
+      sb.push.byte(hex.byte(b.shr.u(4).and(15)))
+      sb.push.byte(hex.byte(b.and(15)))
+    }
+    return sb.str()
+  }
+
+  pure fn hexToBytes(h: str): u8[] {
+    n = h.len
+    if n < 2 || (n - int(n / 2) * 2) != 0 { return u8[](cap: 0) }
+    cnt = int(n / 2)
+    out = u8[](cap: cnt)
+    for i in 0..cnt {
+      hi = hexNib(h.byte(i * 2))
+      lo = hexNib(h.byte(i * 2 + 1))
+      if hi < 0 || lo < 0 { return u8[](cap: 0) }
+      out.push(hi * 16 + lo)
+    }
+    return out
+  }
+
+  pure fn pushHexBytes32(buf: u8[], hex64: str) {
+    for i in 0..32 {
+      hi = i * 2 < hex64.len ? hexNib(hex64.byte(i * 2)) : 0
+      lo = i * 2 + 1 < hex64.len ? hexNib(hex64.byte(i * 2 + 1)) : 0
+      if hi < 0 { hi = 0 }
+      if lo < 0 { lo = 0 }
+      buf.push(hi * 16 + lo)
+    }
+  }
+
+  pure fn pushSectionStr(buf: u8[], tag: int, payload: str) {
+    buf.push(tag)
+    pb = bytes(payload)
+    pushU32Le(buf, pb.len)
+    for i in 0..pb.len { buf.push(pb[i]) }
+  }
+
+  pure fn sliceToStr(buf: u8[], off: int, ln: int): str {
+    sb = str.builder(cap: ln)
+    for i in 0..ln { sb.push.byte(buf[off + i]) }
+    return sb.str()
+  }
+
+  /// Merge two JSON arrays of host tool results (`[a,b]` + `[c]` -> `[a,b,c]`).
+  pure fn mergeToolJsonArrays(prevJson: str, nextJson: str): str {
+    p = prevJson.trim()
+    nx = nextJson.trim()
+    pEmpty = p.len < 2 || p == "[]"
+    nEmpty = nx.len < 2 || nx == "[]"
+    if pEmpty && nEmpty { return "[]" }
+    if pEmpty { return nx }
+    if nEmpty { return p }
+    if p.starts("[") && p.ends("]") && nx.starts("[") && nx.ends("]") {
+      innerP = p.slice(1, p.len - 1).trim()
+      innerN = nx.slice(1, nx.len - 1).trim()
+      if innerP.len == 0 { return nx }
+      if innerN.len == 0 { return p }
+      return "[" + innerP + "," + innerN + "]"
+    }
+    return nx
+  }
+
+  fn computeRomHash {
+    sb = str.builder(cap: 64)
+    sb.push("exocomp-rom-v1:")
+    sb.push(builtins.formatNum(a.romStrCount + 0.0))
+    sb.push(":")
+    sb.push(builtins.formatNum(a.romObjCount + 0.0))
+    return crypto.sha256(sb.str())
+  }
+
+  fn serialize {
+    buf = u8[](cap: 256 + src.len + toolResultsJson.len)
+    // 1. Magic "EXOC" (4 bytes)
+    buf.push(MAGIC_0)
+    buf.push(MAGIC_1)
+    buf.push(MAGIC_2)
+    buf.push(MAGIC_3)
+    // 2. Version u32 LE (4 bytes)
+    pushU32Le(buf, SNAPSHOT_VERSION)
+    // 3. ROM SHA-256 (32 bytes)
+    romHex = computeRomHash(a)
+    pushHexBytes32(buf, romHex)
+    // 4. Section count u32 LE (4 bytes -> 4 sections)
+    pushU32Le(buf, 4)
+
+    // Section 1: META (fuelUsed, memPeak, virtualTimeMs lo/hi, rngState)
+    buf.push(SEC_META)
+    pushU32Le(buf, 16)
+    pushU32Le(buf, fuelUsed)
+    pushU32Le(buf, a.memPeak)
+    pushU32Le(buf, a.rngState)
+    pushU32Le(buf, a.toolCount)
+
+    // Section 2: SOURCE UTF-8
+    pushSectionStr(buf, SEC_SOURCE, src)
+
+    // Section 3: TOOL_LOG JSON
+    tJson = toolResultsJson.len > 0 ? toolResultsJson : "[]"
+    pushSectionStr(buf, SEC_TOOL_LOG, tJson)
+
+    // Section 4: HEAP_STATS (strCount, objCount, arrCount, promCount, frameCount)
+    buf.push(SEC_HEAP_STATS)
+    pushU32Le(buf, 20)
+    pushU32Le(buf, a.strCount)
+    pushU32Le(buf, a.objCount)
+    pushU32Le(buf, a.arrCount)
+    pushU32Le(buf, a.promCount)
+    pushU32Le(buf, a.frameCount)
+
+    // 5. Trailing SHA-256 over all preceding bytes (32 bytes)
+    bodyHex = bytesToHex(buf)
+    digestHex = crypto.sha256(bodyHex)
+    pushHexBytes32(buf, digestHex)
+
+    return bytesToHex(buf)
+  }
+
+  fn deserialize {
+    buf = hexToBytes(snapHex)
+    // Minimum valid size: 44-byte header + 32-byte trailing SHA-256 = 76 bytes
+    if buf.len < 76 {
+      return RestoreResult { ok: false, errMsg: "Snapshot truncated or invalid hex encoding", src: "", mergedToolsJson: "[]", romHashHex: "", byteLen: buf.len }
+    }
+    // Verify magic "EXOC"
+    if buf[0] != MAGIC_0 || buf[1] != MAGIC_1 || buf[2] != MAGIC_2 || buf[3] != MAGIC_3 {
+      return RestoreResult { ok: false, errMsg: "Invalid snapshot magic (expected EXOC)", src: "", mergedToolsJson: "[]", romHashHex: "", byteLen: buf.len }
+    }
+    // Verify version == 1
+    ver = readU32Le(buf, 4)
+    if ver != SNAPSHOT_VERSION {
+      return RestoreResult { ok: false, errMsg: "Unsupported snapshot version", src: "", mergedToolsJson: "[]", romHashHex: "", byteLen: buf.len }
+    }
+    // Verify trailing SHA-256 integrity digest before parsing any sections!
+    bodyLen = buf.len - 32
+    bodyBuf = u8[](cap: bodyLen)
+    for i in 0..bodyLen { bodyBuf.push(buf[i]) }
+    expectedHex = crypto.sha256(bytesToHex(bodyBuf))
+    actualBuf = u8[](cap: 32)
+    for i in 0..32 { actualBuf.push(buf[bodyLen + i]) }
+    actualHex = bytesToHex(actualBuf)
+    if actualHex != expectedHex {
+      return RestoreResult { ok: false, errMsg: "Snapshot SHA-256 integrity check failed (corrupted or tampered)", src: "", mergedToolsJson: "[]", romHashHex: "", byteLen: buf.len }
+    }
+    // Verify ROM SHA-256 compatibility
+    romBuf = u8[](cap: 32)
+    for i in 0..32 { romBuf.push(buf[8 + i]) }
+    snapRomHex = bytesToHex(romBuf)
+    curRomHex = computeRomHash(a)
+    if snapRomHex != curRomHex {
+      return RestoreResult { ok: false, errMsg: "Snapshot ROM hash mismatch (incompatible runtime intrinsics)", src: "", mergedToolsJson: "[]", romHashHex: snapRomHex, byteLen: buf.len }
+    }
+
+    // Parse typed sections
+    secCount = readU32Le(buf, 40)
+    pos = 44
+    srcOut = ""
+    prevTools = "[]"
+    for si in 0..secCount {
+      if pos + 5 > bodyLen {
+        return RestoreResult { ok: false, errMsg: "Malformed snapshot section header", src: "", mergedToolsJson: "[]", romHashHex: snapRomHex, byteLen: buf.len }
+      }
+      tag = buf[pos]
+      sLen = readU32Le(buf, pos + 1)
+      pos += 5
+      if pos + sLen > bodyLen {
+        return RestoreResult { ok: false, errMsg: "Snapshot section exceeds payload bounds", src: "", mergedToolsJson: "[]", romHashHex: snapRomHex, byteLen: buf.len }
+      }
+      if tag == SEC_SOURCE {
+        srcOut = sliceToStr(buf, pos, sLen)
+      } else if tag == SEC_TOOL_LOG {
+        prevTools = sliceToStr(buf, pos, sLen)
+      }
+      pos += sLen
+    }
+
+    merged = mergeToolJsonArrays(prevTools, newToolResultsJson)
+    return RestoreResult {
+      ok: true,
+      errMsg: "",
+      src: srcOut,
+      mergedToolsJson: merged,
+      romHashHex: snapRomHex,
+      byteLen: buf.len,
+    }
+  }
+}
