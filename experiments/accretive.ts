@@ -666,24 +666,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `sandbox.dts()`, idempotent `sandbox.close()`, and `exocomp doctor` live `phase5WasmSimd` probe verified in CI.",
   },
   phase5WasmSimdI32VectorAndF32FillKernels: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 8-element/iter (32-byte/iter, 2x-unrolled 4-wide i32x4/f32x4) WASM 128-bit SIMD kernels in src/aot/wasm_aot.verin for Int32Array fill (`i32x4.splat`), add (`i32x4.add`), sub (`i32x4.sub`), xor (`v128.xor`), Math.imul (`i32x4.mul`), and native Float32Array fill (`f32.demote_f64` + `f32x4.splat`) beats Node v22 V8 TurboFan JIT by >5x on 4096-element arrays with 100% bit-exact JS wraparound parity and zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5P, 16/16 PASS): 8-elem/iter (32B/iter) WASM v128 SIMD (1,962B .wasm for all 6 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096, 32-bit signed overflow wraparound, and partial-alias fallback) runs n=4096 medians: addI32=0.690us (9.61x FASTER than V8 JIT 6.631us, 23.8 GB/s), xorI32=0.719us (8.85x vs V8 6.363us, 22.8 GB/s), imulI32=0.808us (7.71x vs V8 6.228us, 20.3 GB/s), fillI32=0.439us (7.43x vs V8 3.260us, 37.3 GB/s), fillF32=0.433us (7.23x vs V8 3.131us, 37.8 GB/s), subI32=0.900us (6.95x vs V8 6.255us, 18.2 GB/s); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 8-elem/iter i32x4 & f32x4 kernels (addI32 9.61x, xorI32 8.85x, imulI32 7.71x, fillI32 7.43x, fillF32 7.23x, subI32 6.95x vs V8 JIT).",
   },
   exocompSdkCompileKernelAndMcpBatch: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding ergonomic `sandbox.compileKernel(source)` in src/sdk.ts (auto-marshaling JS Float64Array/Float32Array/Int32Array/Uint8Array with zero-copy fast path for WASM-backed views and in-place writeback) plus `exocomp_batch` in `exocomp --mcp` (9 MCP tools, 100% transport parity across --stdio, --mcp, and serve) significantly reduces embedding boilerplate and completes agent transport parity with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `sandbox.compileKernel()` with plain JS TypedArrays, in-place writeback, self-aliasing (`addI32(x, x, n)`), and zero-copy WASM-backed views, plus `exocomp_batch` on `exocomp --mcp` (9 MCP tools, full parity across --stdio, --mcp, and serve).",
+      "BANKED (proven across 7 cycles): `sandbox.compileKernel()` & MCP `exocomp_batch` verified in CI.",
   },
   phase5WasmSimd3ArrayOutOfPlaceAndCopyKernels: {
     status: "accretive",
@@ -804,6 +804,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp serve --cors --token <secret>` returning 204 with `access-control-allow-origin: *` on `OPTIONS`, 200 on unauthenticated `GET /health`, 401 on unauthenticated `POST /eval`, and 200 (`value=42`) with valid `Authorization: Bearer`.",
+  },
+  phase5WasmSimdHardwareSqrtRoundingAndF32Clamp: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding hardware 128-bit WASM SIMD elementwise `Math.sqrt`, `Math.floor`, `Math.ceil`, and `Math.trunc` for both `Float32Array` (8 floats/iter via `f32x4.sqrt`/`floor`/`ceil`/`trunc`) and `Float64Array` (4 doubles/iter via `f64x2.sqrt`/`floor`/`ceil`/`trunc`) — both in-place (`y[i] = Math.op(y[i])`) and out-of-place (`out[i] = Math.op(a[i])`, alias-guarded) — plus upgrading `Float32Array` vector clamp (`Math.min(hi, Math.max(lo, y[i]))`) to native 8-float/iter `f32x4` with f32-exact `lo`/`hi` guard in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >4x-12x with 0-ULP IEEE-754 parity and zero Tier 0 VM overhead.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5W, 23/23 PASS): 12 kernels in 3,508B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/-4, partial-alias fallback & non-f32-exact clamp bounds) runs n=4096 medians (n=15) vs V8 JIT: ceilF32=0.709us (**10.80x**, 23.1 GB/s), floorF32=0.741us (**10.45x**, 22.1 GB/s), sqrtOutF32=1.247us (**9.93x**, 13.1 GB/s), truncF32=0.734us (**9.84x**, 22.3 GB/s), negOutF32=0.962us (**9.11x**, 17.0 GB/s), truncF64=1.386us (3.71x, 23.6 GB/s), floorF64=1.390us (3.69x, 23.6 GB/s), ceilF64=1.532us (3.67x, 21.4 GB/s), clampF32=3.476us (3.43x, 1.42x faster than prior f64x2), absOutF64=1.930us (2.63x), sqrtF64=3.480us (2.06x); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompCliInitAndBenchCompareV8: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp init [dir]` (zero-dependency TypeScript Code Mode + SIMD starter scaffold: `agent.ts`, `kernel.ts`, `tools.d.ts`, `README.md`) and `exocomp bench <file.ts> --compare-v8 [--json]` (side-by-side Exocomp Tier 0 + Tier 1 AOT vs Node.js V8 speedup comparison) improves first-run developer onboarding and benchmarking DX with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp init` creating 4 working starter files (safe non-overwrite on repeat, `run` & `explain` confirming all 3 starter kernels compile to Tier 1 SIMD) and `exocomp bench --compare-v8 --json` reporting Tier 0, Tier 1 AOT (>10x speedup), and Node.js V8 with 100% parity.",
   },
 });
 

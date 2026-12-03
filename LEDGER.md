@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 15 | `true` |
-| **Banked** (folded into core) | 48 | core |
+| **Banked** (folded into core) | 50 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 11 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5WasmSimdI32VectorAndF32FillKernels` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5P, 16/16 PASS): 8-elem/iter (32B/iter) WASM v128 SIMD (1,962B .wasm for all 6 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096, 32-bit signed overflow wraparound, and partial-alias fallback) runs n=4096 medians: addI32=0.690us (9.61x FASTER than V8 JIT 6.631us, 23.8 GB/s), xorI32=0.719us (8.85x vs V8 6.363us, 22.8 GB/s), imulI32=0.808us (7.71x vs V8 6.228us, 20.3 GB/s), fillI32=0.439us (7.43x vs V8 3.260us, 37.3 GB/s), fillF32=0.433us (7.23x vs V8 3.131us, 37.8 GB/s), subI32=0.900us (6.95x vs V8 6.255us, 18.2 GB/s); zero edits to Tier 0 VM/arena/IR. |
-| `exocompSdkCompileKernelAndMcpBatch` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `sandbox.compileKernel()` with plain JS TypedArrays, in-place writeback, self-aliasing (`addI32(x, x, n)`), and zero-copy WASM-backed views, plus `exocomp_batch` on `exocomp --mcp` (9 MCP tools, full parity across --stdio, --mcp, and serve). |
 | `phase5WasmSimd3ArrayOutOfPlaceAndCopyKernels` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5Q, 17/17 PASS): WASM v128 SIMD (2,658B .wasm for all 7 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096, 32-bit wraparound & partial-alias fallback) runs n=4096 medians: copyF32=0.675us (12.30x FASTER than V8 JIT 8.302us, 24.3 GB/s), sub3F32=3.333us (7.21x vs V8 24.043us), add3I32=1.087us (6.97x vs V8 7.576us, 15.1 GB/s), imul3I32=1.059us (6.70x vs V8 7.091us, 15.5 GB/s), copyF64=1.478us (5.74x vs V8 8.479us, 22.2 GB/s), add3F64=2.459us (3.65x vs V8 8.980us, 13.3 GB/s), mul3F64=2.182us (3.35x vs V8 7.315us, 15.0 GB/s); zero edits to Tier 0 VM/arena/IR. |
 | `exocompExplainCliAndServerMetrics` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp explain` reporting Tier 1 SIMD vs Tier 0 fallback with actionable hints and `exocomp serve` `GET /metrics` in both Prometheus text and `?format=json` formats. |
 | `phase5AotModuleNumericConstsAndMathConstants` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5R, 18/18 PASS): top-level `const` globals (TDZ-sound, local-shadow safe) & all 8 IEEE-754 `Math.*` constants inline to zero-overhead immediates across WASM AOT, 128-bit SIMD (`countLines` with `const NEWLINE = 10`, `fillPi` with `Math.PI`), `__exo_main()`, and LLVM `-O3` (`opt -passes=verify` + clang native 0-ULP bit-exact match vs V8); `area(1..4000)` with `const SCALE = 0.25` + `Math.PI` speeds up 27.044ms -> 0.01734ms (**1,559x** over Tier 0 VM). |
@@ -43,8 +41,10 @@
 | `exocompSdkExplainAndKernelDocs` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified `sandbox.explain()` reporting Tier 1 SIMD vs Tier 0 fallback + actionable hints alongside `sandbox.compileKernel()`, plus updated README.md SDK quickstart. |
 | `phase5WasmSimdF32Native8WideAndMathFround` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5V, 22/22 PASS): `Math.fround` verified across WASM & LLVM `-O3` (`opt -passes=verify` + clang native). Native 8-float/iter (32B/iter) `f32x4` + `f64x2` SIMD (2,047B .wasm, Safe==Fast byte-identical, NaN-at-index-0 & f32-exact initializer guard verified) runs n=4096 medians vs V8 JIT: negF32=0.763us (**8.68x**, 21.5 GB/s), absF32=0.761us (**8.52x**, 21.5 GB/s), reluF32=0.629us (**7.58x**, 26.0 GB/s — 2.6x faster than prior f64x2!), maxF32=0.824us (**6.00x**, 19.9 GB/s), absF64=1.571us (3.08x, 20.9 GB/s), negF64=1.577us (3.06x, 20.8 GB/s), minF32Math=2.695us (2.91x); zero edits to Tier 0 VM/arena/IR. |
 | `exocompServeCorsAndBearerAuth` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp serve --cors --token <secret>` returning 204 with `access-control-allow-origin: *` on `OPTIONS`, 200 on unauthenticated `GET /health`, 401 on unauthenticated `POST /eval`, and 200 (`value=42`) with valid `Authorization: Bearer`. |
+| `phase5WasmSimdHardwareSqrtRoundingAndF32Clamp` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5W, 23/23 PASS): 12 kernels in 3,508B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/-4, partial-alias fallback & non-f32-exact clamp bounds) runs n=4096 medians (n=15) vs V8 JIT: ceilF32=0.709us (**10.80x**, 23.1 GB/s), floorF32=0.741us (**10.45x**, 22.1 GB/s), sqrtOutF32=1.247us (**9.93x**, 13.1 GB/s), truncF32=0.734us (**9.84x**, 22.3 GB/s), negOutF32=0.962us (**9.11x**, 17.0 GB/s), truncF64=1.386us (3.71x, 23.6 GB/s), floorF64=1.390us (3.69x, 23.6 GB/s), ceilF64=1.532us (3.67x, 21.4 GB/s), clampF32=3.476us (3.43x, 1.42x faster than prior f64x2), absOutF64=1.930us (2.63x), sqrtF64=3.480us (2.06x); zero edits to Tier 0 VM/arena/IR. |
+| `exocompCliInitAndBenchCompareV8` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp init` creating 4 working starter files (safe non-overwrite on repeat, `run` & `explain` confirming all 3 starter kernels compile to Tier 1 SIMD) and `exocomp bench --compare-v8 --json` reporting Tier 0, Tier 1 AOT (>10x speedup), and Node.js V8 with 100% parity. |
 
-## Banked (Permanent Core) (48)
+## Banked (Permanent Core) (50)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -96,6 +96,8 @@
 | `exocompServeBatchAndMcpSnapshotResume` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `exocomp serve` POST /batch & MCP `exocomp_snapshot`/`exocomp_resume` verified in test/cli.test.ts. |
 | `phase5WasmSimdU8MemchrAndMemcmpEq` | benchMs, parityPassRate | BANKED (proven across 7 cycles): 32B/iter U8 SIMD indexOfByte (memchr) 35.3x (18.6 GB/s) & 1-branch bytesEqual (memcmp) 34.3x (14.6 GB/s) vs V8 JIT. |
 | `exocompSdkDtsAndDoctorSimdProbe` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `sandbox.dts()`, idempotent `sandbox.close()`, and `exocomp doctor` live `phase5WasmSimd` probe verified in CI. |
+| `phase5WasmSimdI32VectorAndF32FillKernels` | benchMs, parityPassRate | BANKED (proven across 7 cycles): 8-elem/iter i32x4 & f32x4 kernels (addI32 9.61x, xorI32 8.85x, imulI32 7.71x, fillI32 7.43x, fillF32 7.23x, subI32 6.95x vs V8 JIT). |
+| `exocompSdkCompileKernelAndMcpBatch` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `sandbox.compileKernel()` & MCP `exocomp_batch` verified in CI. |
 
 ## Open Bets (Opt-in) (0)
 
