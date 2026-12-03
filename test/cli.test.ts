@@ -720,6 +720,23 @@ return u.name.toUpperCase() + ":" + u.score;`,
       assert.equal(authed.status, 200);
       assert.equal(authed.headers.get("access-control-allow-origin"), "*");
       assert.equal(((await authed.json()) as any).value, 42);
+      // 28. `GET /openapi.json` (open schema discovery) + `POST /inspect` (authed bytecode/Sidecar inspection)
+      const oaRes = await fetch(`${aUrl}/openapi.json`);
+      assert.equal(oaRes.status, 200);
+      const oaDoc = (await oaRes.json()) as any;
+      assert.equal(oaDoc.openapi, "3.1.0");
+      assert.equal(oaDoc["x-exocomp"].caps, "none");
+      assert.equal(oaDoc["x-exocomp"].authRequired, true);
+      assert.ok(oaDoc.paths["/eval"] && oaDoc.paths["/inspect"] && oaDoc.paths["/batch"] && oaDoc.paths["/dts"]);
+      const inspRes = await fetch(`${aUrl}/inspect`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer exo-secret-99" },
+        body: JSON.stringify({ code: "const x: number = 7; return x * 6;" }),
+      });
+      assert.equal(inspRes.status, 200);
+      const inspBody = (await inspRes.json()) as any;
+      assert.equal(inspBody.status, "completed");
+      assert.ok(inspBody.codeCount > 0 && inspBody.typeAnnotations >= 1);
     } finally {
       authSrv.kill("SIGTERM");
     }
