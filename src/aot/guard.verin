@@ -1,0 +1,220 @@
+/// Phase 5 TypeScript-Guided AOT Eligibility Analyzer & Entry Guard Generator
+/// (SPEC Section 11.2: sound static analysis over AstPool + Type Sidecar with Tier 0 fallback).
+unit guard
+
+use ../lexer
+use ../parser
+
+interface {
+  /// AOT compilation plan for a single top-level TypeScript function.
+  struct AotFnPlan {
+    eligible: bool
+    reason: str
+    fnNodeId: int
+    fnName: str
+    paramCount: int
+    localCount: int
+    // Parallel nameId lists for params (0..paramCount-1) and locals (paramCount..localCount-1)
+    varNameIds: u32[]
+  }
+
+  /// Look up a node's Type Sidecar kind (`parser.TY_*`), returning TY_ANY if unannotated.
+  pure fn lookupNodeType(ast: parser.AstPool, nodeId: int): int
+
+  /// Resolve a variable identifier nodeId to its flat AOT f64 slot index, or -1 if not found.
+  pure fn resolveVarSlot(ast: parser.AstPool, plan: AotFnPlan, nameId: int): int
+
+  /// Analyze whether a top-level NK_FUNC_DECL is eligible for pure numeric Tier 1 AOT compilation.
+  pure fn analyzeNumericFn(ast: parser.AstPool, fnNodeId: int): AotFnPlan
+}
+
+impl {
+  fn lookupNodeType {
+    for i in 0..ast.typeCount {
+      if ast.typeOwner[i] == nodeId {
+        return ast.typeKind[i]
+      }
+    }
+    return parser.TY_ANY
+  }
+
+  pure fn astNamesEq(ast: parser.AstPool, id1: int, id2: int): bool {
+    if id1 == id2 { return true }
+    n1 = ast.nameLen[id1]
+    if n1 != ast.nameLen[id2] { return false }
+    o1 = ast.nameOff[id1]
+    o2 = ast.nameOff[id2]
+    for i in 0..n1 {
+      if ast.nameBytes[o1 + i] != ast.nameBytes[o2 + i] { return false }
+    }
+    return true
+  }
+
+  fn resolveVarSlot {
+    for i in 0..plan.varNameIds.len {
+      if astNamesEq(ast, plan.varNameIds[i], nameId) {
+        return i
+      }
+    }
+    return -1
+  }
+
+  pure fn resolveSlotList(ast: parser.AstPool, vars: u32[], nameId: int): int {
+    for i in 0..vars.len {
+      if astNamesEq(ast, vars[i], nameId) { return i }
+    }
+    return -1
+  }
+
+  pure fn isSupportedBinOp(op: int): bool {
+    return op == lexer.TK_PLUS || op == lexer.TK_MINUS || op == lexer.TK_STAR || op == lexer.TK_SLASH || op == lexer.TK_PERCENT || op == lexer.TK_AMP || op == lexer.TK_PIPE || op == lexer.TK_CARET || op == lexer.TK_SHL || op == lexer.TK_SHR || op == lexer.TK_USHR || op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE || op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ
+  }
+
+  pure fn checkExpr(ast: parser.AstPool, nodeId: int, fnNameId: int, paramCount: int, vars: u32[], depth: int): bool {
+    if nodeId == parser.NO_NODE || depth > 32 { return false }
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]
+    b = ast.b[nodeId]
+    c = ast.c[nodeId]
+    if k == parser.NK_NUM_LIT { return true }
+    if k == parser.NK_BOOL_LIT { return true }
+    if k == parser.NK_IDENT {
+      return resolveSlotList(ast, vars, a) >= 0
+    }
+    if k == parser.NK_UNARY {
+      if a != lexer.TK_MINUS && a != lexer.TK_PLUS && a != lexer.TK_TILDE && a != lexer.TK_BANG { return false }
+      return checkExpr(ast, b, fnNameId, paramCount, vars, depth + 1)
+    }
+    if k == parser.NK_UPDATE {
+      if ast.kind[b] != parser.NK_IDENT { return false }
+      return resolveSlotList(ast, vars, ast.a[b]) >= 0
+    }
+    if k == parser.NK_BINARY {
+      if !isSupportedBinOp(a) { return false }
+      return checkExpr(ast, b, fnNameId, paramCount, vars, depth + 1) && checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1)
+    }
+    if k == parser.NK_COND {
+      return checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1) && checkExpr(ast, b, fnNameId, paramCount, vars, depth + 1) && checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1)
+    }
+    if k == parser.NK_ASSIGN {
+      if ast.kind[b] != parser.NK_IDENT { return false }
+      if resolveSlotList(ast, vars, ast.a[b]) < 0 { return false }
+      if a != lexer.TK_ASSIGN && a != lexer.TK_PLUSEQ && a != lexer.TK_MINUSEQ && a != lexer.TK_STAREQ && a != lexer.TK_SLASHEQ { return false }
+      return checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1)
+    }
+    if k == parser.NK_CALL {
+      // Allow direct self-recursion with exact arity
+      if ast.kind[a] != parser.NK_IDENT || !astNamesEq(ast, ast.a[a], fnNameId) || c != paramCount {
+        return false
+      }
+      for i in 0..c {
+        if !checkExpr(ast, ast.children[b + i], fnNameId, paramCount, vars, depth + 1) { return false }
+      }
+      return true
+    }
+    return false
+  }
+
+  fn checkStmt(ast: parser.AstPool, nodeId: int, fnNameId: int, paramCount: int, vars: u32[], depth: int): bool {
+    if nodeId == parser.NO_NODE { return true }
+    if depth > 32 { return false }
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]
+    b = ast.b[nodeId]
+    c = ast.c[nodeId]
+    d = ast.d[nodeId]
+    if k == parser.NK_EMPTY { return true }
+    if k == parser.NK_BLOCK {
+      for i in 0..b {
+        if !checkStmt(ast, ast.children[a + i], fnNameId, paramCount, vars, depth + 1) { return false }
+      }
+      return true
+    }
+    if k == parser.NK_VAR_DECL {
+      if d != parser.NO_NODE { return false } // no destructuring in Tier 1 numeric kernel
+      if c != parser.NO_NODE && !checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1) { return false }
+      if resolveSlotList(ast, vars, b) < 0 {
+        vars.push(b)
+      }
+      return true
+    }
+    if k == parser.NK_EXPR_STMT {
+      return checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1)
+    }
+    if k == parser.NK_RETURN {
+      if a == parser.NO_NODE { return true }
+      return checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1)
+    }
+    if k == parser.NK_IF {
+      if !checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1) { return false }
+      if !checkStmt(ast, b, fnNameId, paramCount, vars, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkStmt(ast, c, fnNameId, paramCount, vars, depth + 1) { return false }
+      return true
+    }
+    if k == parser.NK_WHILE {
+      return checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1) && checkStmt(ast, b, fnNameId, paramCount, vars, depth + 1)
+    }
+    if k == parser.NK_FOR {
+      if a != parser.NO_NODE {
+        if ast.kind[a] == parser.NK_VAR_DECL {
+          if !checkStmt(ast, a, fnNameId, paramCount, vars, depth + 1) { return false }
+        } else {
+          if !checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1) { return false }
+        }
+      }
+      if b != parser.NO_NODE && !checkExpr(ast, b, fnNameId, paramCount, vars, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1) { return false }
+      return checkStmt(ast, d, fnNameId, paramCount, vars, depth + 1)
+    }
+    return false
+  }
+
+  fn analyzeNumericFn {
+    empty = u32[](cap: 0)
+    if ast.kind[fnNodeId] != parser.NK_FUNC_DECL {
+      return AotFnPlan { eligible: false, reason: "not a function declaration", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, varNameIds: empty }
+    }
+    fl = ast.flags[fnNodeId]
+    if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 {
+      return AotFnPlan { eligible: false, reason: "async/generator requires Tier 0 state machine", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, varNameIds: empty }
+    }
+    nameId = ast.a[fnNodeId]
+    if nameId == parser.NO_NODE {
+      return AotFnPlan { eligible: false, reason: "anonymous function", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, varNameIds: empty }
+    }
+    fnName = ast.getName(nameId)
+    retTy = lookupNodeType(ast, fnNodeId)
+    if retTy != parser.TY_NUMBER {
+      return AotFnPlan { eligible: false, reason: "return type is not annotated 'number'", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, varNameIds: empty }
+    }
+
+    pOff = ast.b[fnNodeId]
+    pLen = ast.c[fnNodeId]
+    bodyNode = ast.d[fnNodeId]
+    vars = u32[](cap: pLen + 8)
+    for i in 0..pLen {
+      pNode = ast.children[pOff + i]
+      if ast.b[pNode] != parser.NO_NODE || ast.c[pNode] == 1 {
+        return AotFnPlan { eligible: false, reason: "default/rest parameters require Tier 0", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, varNameIds: empty }
+      }
+      if lookupNodeType(ast, pNode) != parser.TY_NUMBER {
+        return AotFnPlan { eligible: false, reason: "parameter missing 'number' Type Sidecar annotation", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, varNameIds: empty }
+      }
+      vars.push(ast.a[pNode])
+    }
+
+    if !checkStmt(ast, bodyNode, nameId, pLen, vars, 0) {
+      return AotFnPlan { eligible: false, reason: "body contains dynamic/heap/Proxy operations (falling back to Tier 0)", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: vars.len, varNameIds: empty }
+    }
+
+    return AotFnPlan {
+      eligible: true,
+      reason: "",
+      fnNodeId: fnNodeId,
+      fnName: fnName,
+      paramCount: pLen,
+      localCount: vars.len,
+      varNameIds: vars,
+    }
+  }
+}

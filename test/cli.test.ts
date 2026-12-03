@@ -118,6 +118,11 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.ok(r3.inspect.typeAnnotations >= 3);
     assert.ok(Array.isArray(r3.inspect.functions[0].ops) && r3.inspect.functions[0].ops.length > 0);
 
+    const r4 = await rpc({ id: "a1", op: "aot", target: "wasm", code: "function add(a: number, b: number): number { return a + b; }" });
+    assert.equal(r4.ok, true);
+    assert.equal(r4.aot.target, "wasm");
+    assert.equal(r4.aot.exported[0].name, "add");
+
     const st = await rpc({ id: "s1", op: "stats" });
     assert.equal(st.ok, true);
     assert.equal(st.evals, 1);
@@ -142,6 +147,39 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(benchEnv.iters, 5);
     assert.ok(benchEnv.p95Ms >= benchEnv.minMs);
     assert.ok(benchEnv.opsPerSec > 0);
+
+    // 9. `exocomp aot` (WASM + LLVM) & `exocomp diff` (Exocomp vs V8) CLI subcommands
+    const wasmOutPath = join(dir, "kernel.wasm");
+    const aotOut = execFileSync(
+      process.execPath,
+      [CLI, "aot", "-e", "function sq(x: number): number { return x * x; }", "--target", "wasm", "--out", wasmOutPath, "--json"],
+      { encoding: "utf8" },
+    );
+    const aotEnv = JSON.parse(aotOut);
+    assert.equal(aotEnv.status, "completed");
+    assert.equal(aotEnv.exported[0].name, "sq");
+    const { instance: aotInst } = await WebAssembly.instantiate(Buffer.from(aotEnv.wasmHex, "hex"));
+    assert.equal((aotInst.exports.sq as (x: number) => number)(9), 81);
+
+    const aotLlvm = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [CLI, "aot", "-e", "function sq(x: number): number { return x * x; }", "--target", "llvm", "--json"],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(aotLlvm.status, "completed");
+    assert.ok(String(aotLlvm.llvmIr).includes("define double @exo_aot_sq"));
+
+    const diffOut = execFileSync(
+      process.execPath,
+      [CLI, "diff", "-e", "const nums: number[] = [1, 2, 3, 4]; return nums.reduce((a: number, b: number) => a + b, 0);", "--json"],
+      { encoding: "utf8" },
+    );
+    const diffEnv = JSON.parse(diffOut);
+    assert.equal(diffEnv.parity, true);
+    assert.equal(diffEnv.exocomp.value, 10);
+    assert.equal(diffEnv.v8.value, 10);
 
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);

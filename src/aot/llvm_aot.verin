@@ -1,0 +1,343 @@
+/// Phase 5 Pure-Verin LLVM IR (.ll) Text Emitter for TypeScript-Guided AOT
+/// (SPEC Section 11: emits clean SSA LLVM IR verified by `opt -passes=verify` & compilable via `clang -O3`).
+unit llvm_aot
+
+use ../lexer
+use ../parser
+use ../builtins
+use ./guard
+
+interface {
+  /// Compile all AOT-eligible typed numeric functions in `ast` to verified LLVM IR text.
+  pure fn compileModule(ast: parser.AstPool): str
+}
+
+impl {
+  pure fn nextId(st: i32[]): int {
+    id = st[0]
+    st[0] = id + 1
+    return id
+  }
+
+  pure fn reg(id: int): str {
+    return "%t" + builtins.formatNum(id + 0.0)
+  }
+
+  pure fn slotPtr(sl: int): str {
+    return "%v" + builtins.formatNum(sl + 0.0)
+  }
+
+  pure fn formatF64Llvm(lo: int, hi: int): str {
+    // Emit exact IEEE-754 double hex literal (`0xHHHHHHHHLLLLLLLL`) for bit-exact LLVM parity!
+    hex = "0123456789ABCDEF"
+    sb = str.builder(cap: 18)
+    sb.push("0x")
+    sh = 28
+    while sh >= 0 {
+      sb.push.byte(hex.byte(hi.shr.u(sh).and(15)))
+      sh -= 4
+    }
+    sh2 = 28
+    while sh2 >= 0 {
+      sb.push.byte(hex.byte(lo.shr.u(sh2).and(15)))
+      sh2 -= 4
+    }
+    return sb.str()
+  }
+
+  fn emitExpr(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[]): str {
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]
+    b = ast.b[nodeId]
+    c = ast.c[nodeId]
+    if k == parser.NK_NUM_LIT {
+      return formatF64Llvm(ast.numLo[a], ast.numHi[a])
+    }
+    if k == parser.NK_BOOL_LIT {
+      return a == 1 ? "1.000000e+00" : "0.000000e+00"
+    }
+    if k == parser.NK_IDENT {
+      sl = guard.resolveVarSlot(ast, plan, a)
+      r = reg(nextId(st))
+      sb.push("  "); sb.push(r); sb.push(" = load double, ptr "); sb.push(slotPtr(sl)); sb.push("\n")
+      return r
+    }
+    if k == parser.NK_UNARY {
+      v = emitExpr(ast, plan, b, sb, st)
+      if a == lexer.TK_MINUS {
+        r = reg(nextId(st))
+        sb.push("  "); sb.push(r); sb.push(" = fneg double "); sb.push(v); sb.push("\n")
+        return r
+      }
+      if a == lexer.TK_TILDE {
+        iv = reg(nextId(st))
+        xv = reg(nextId(st))
+        rv = reg(nextId(st))
+        sb.push("  "); sb.push(iv); sb.push(" = fptosi double "); sb.push(v); sb.push(" to i32\n")
+        sb.push("  "); sb.push(xv); sb.push(" = xor i32 "); sb.push(iv); sb.push(", -1\n")
+        sb.push("  "); sb.push(rv); sb.push(" = sitofp i32 "); sb.push(xv); sb.push(" to double\n")
+        return rv
+      }
+      if a == lexer.TK_BANG {
+        cv = reg(nextId(st))
+        rv = reg(nextId(st))
+        sb.push("  "); sb.push(cv); sb.push(" = fcmp oeq double "); sb.push(v); sb.push(", 0.000000e+00\n")
+        sb.push("  "); sb.push(rv); sb.push(" = uitofp i1 "); sb.push(cv); sb.push(" to double\n")
+        return rv
+      }
+      return v
+    }
+    if k == parser.NK_UPDATE {
+      sl = guard.resolveVarSlot(ast, plan, ast.a[b])
+      oldV = reg(nextId(st))
+      newV = reg(nextId(st))
+      sb.push("  "); sb.push(oldV); sb.push(" = load double, ptr "); sb.push(slotPtr(sl)); sb.push("\n")
+      opS = a == lexer.TK_PLUSPLUS ? "fadd" : "fsub"
+      sb.push("  "); sb.push(newV); sb.push(" = "); sb.push(opS); sb.push(" double "); sb.push(oldV); sb.push(", 1.000000e+00\n")
+      sb.push("  store double "); sb.push(newV); sb.push(", ptr "); sb.push(slotPtr(sl)); sb.push("\n")
+      return c == 1 ? newV : oldV
+    }
+    if k == parser.NK_ASSIGN {
+      sl = guard.resolveVarSlot(ast, plan, ast.a[b])
+      rhs = emitExpr(ast, plan, c, sb, st)
+      res = rhs
+      if a != lexer.TK_ASSIGN {
+        oldV = reg(nextId(st))
+        res = reg(nextId(st))
+        sb.push("  "); sb.push(oldV); sb.push(" = load double, ptr "); sb.push(slotPtr(sl)); sb.push("\n")
+        opS = a == lexer.TK_PLUSEQ ? "fadd" : (a == lexer.TK_MINUSEQ ? "fsub" : (a == lexer.TK_STAREQ ? "fmul" : "fdiv"))
+        sb.push("  "); sb.push(res); sb.push(" = "); sb.push(opS); sb.push(" double "); sb.push(oldV); sb.push(", "); sb.push(rhs); sb.push("\n")
+      }
+      sb.push("  store double "); sb.push(res); sb.push(", ptr "); sb.push(slotPtr(sl)); sb.push("\n")
+      return res
+    }
+    if k == parser.NK_COND {
+      condV = emitExpr(ast, plan, a, sb, st)
+      cBit = reg(nextId(st))
+      sb.push("  "); sb.push(cBit); sb.push(" = fcmp one double "); sb.push(condV); sb.push(", 0.000000e+00\n")
+      tV = emitExpr(ast, plan, b, sb, st)
+      eV = emitExpr(ast, plan, c, sb, st)
+      res = reg(nextId(st))
+      sb.push("  "); sb.push(res); sb.push(" = select i1 "); sb.push(cBit); sb.push(", double "); sb.push(tV); sb.push(", double "); sb.push(eV); sb.push("\n")
+      return res
+    }
+    if k == parser.NK_CALL {
+      argsStr = str.builder(cap: 64)
+      for i in 0..c {
+        av = emitExpr(ast, plan, ast.children[b + i], sb, st)
+        if i > 0 { argsStr.push(", ") }
+        argsStr.push("double ")
+        argsStr.push(av)
+      }
+      res = reg(nextId(st))
+      sb.push("  "); sb.push(res); sb.push(" = call double @exo_aot_"); sb.push(plan.fnName); sb.push("("); sb.push(argsStr.str()); sb.push(")\n")
+      return res
+    }
+    if k == parser.NK_BINARY {
+      lv = emitExpr(ast, plan, b, sb, st)
+      rv = emitExpr(ast, plan, c, sb, st)
+      if a == lexer.TK_PLUS || a == lexer.TK_MINUS || a == lexer.TK_STAR || a == lexer.TK_SLASH || a == lexer.TK_PERCENT {
+        opS = a == lexer.TK_PLUS ? "fadd" : (a == lexer.TK_MINUS ? "fsub" : (a == lexer.TK_STAR ? "fmul" : (a == lexer.TK_SLASH ? "fdiv" : "frem")))
+        res = reg(nextId(st))
+        sb.push("  "); sb.push(res); sb.push(" = "); sb.push(opS); sb.push(" double "); sb.push(lv); sb.push(", "); sb.push(rv); sb.push("\n")
+        return res
+      }
+      if a == lexer.TK_AMP || a == lexer.TK_PIPE || a == lexer.TK_CARET || a == lexer.TK_SHL || a == lexer.TK_SHR || a == lexer.TK_USHR {
+        i1 = reg(nextId(st)); i2 = reg(nextId(st)); i3 = reg(nextId(st)); res = reg(nextId(st))
+        sb.push("  "); sb.push(i1); sb.push(" = fptosi double "); sb.push(lv); sb.push(" to i32\n")
+        sb.push("  "); sb.push(i2); sb.push(" = fptosi double "); sb.push(rv); sb.push(" to i32\n")
+        bop = a == lexer.TK_AMP ? "and" : (a == lexer.TK_PIPE ? "or" : (a == lexer.TK_CARET ? "xor" : (a == lexer.TK_SHL ? "shl" : (a == lexer.TK_SHR ? "ashr" : "lshr"))))
+        sb.push("  "); sb.push(i3); sb.push(" = "); sb.push(bop); sb.push(" i32 "); sb.push(i1); sb.push(", "); sb.push(i2); sb.push("\n")
+        conv = a == lexer.TK_USHR ? "uitofp" : "sitofp"
+        sb.push("  "); sb.push(res); sb.push(" = "); sb.push(conv); sb.push(" i32 "); sb.push(i3); sb.push(" to double\n")
+        return res
+      }
+      // Comparisons -> fcmp + uitofp
+      pred = a == lexer.TK_LT ? "olt" : (a == lexer.TK_LE ? "ole" : (a == lexer.TK_GT ? "ogt" : (a == lexer.TK_GE ? "oge" : (a == lexer.TK_EQEQ ? "oeq" : "one"))))
+      cv = reg(nextId(st)); res = reg(nextId(st))
+      sb.push("  "); sb.push(cv); sb.push(" = fcmp "); sb.push(pred); sb.push(" double "); sb.push(lv); sb.push(", "); sb.push(rv); sb.push("\n")
+      sb.push("  "); sb.push(res); sb.push(" = uitofp i1 "); sb.push(cv); sb.push(" to double\n")
+      return res
+    }
+    return "0.000000e+00"
+  }
+
+  fn emitCond(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[]): str {
+    if ast.kind[nodeId] == parser.NK_BINARY {
+      op = ast.a[nodeId]
+      if op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE || op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ {
+        lv = emitExpr(ast, plan, ast.b[nodeId], sb, st)
+        rv = emitExpr(ast, plan, ast.c[nodeId], sb, st)
+        pred = op == lexer.TK_LT ? "olt" : (op == lexer.TK_LE ? "ole" : (op == lexer.TK_GT ? "ogt" : (op == lexer.TK_GE ? "oge" : (op == lexer.TK_EQEQ ? "oeq" : "one"))))
+        cv = reg(nextId(st))
+        sb.push("  "); sb.push(cv); sb.push(" = fcmp "); sb.push(pred); sb.push(" double "); sb.push(lv); sb.push(", "); sb.push(rv); sb.push("\n")
+        return cv
+      }
+    }
+    v = emitExpr(ast, plan, nodeId, sb, st)
+    cv = reg(nextId(st))
+    sb.push("  "); sb.push(cv); sb.push(" = fcmp one double "); sb.push(v); sb.push(", 0.000000e+00\n")
+    return cv
+  }
+
+  fn emitStmt(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[]): bool {
+    if nodeId == parser.NO_NODE { return false }
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]
+    b = ast.b[nodeId]
+    c = ast.c[nodeId]
+    d = ast.d[nodeId]
+    if k == parser.NK_BLOCK {
+      for i in 0..b {
+        if emitStmt(ast, plan, ast.children[a + i], sb, st) { return true }
+      }
+      return false
+    }
+    if k == parser.NK_VAR_DECL {
+      sl = guard.resolveVarSlot(ast, plan, b)
+      v = c != parser.NO_NODE ? emitExpr(ast, plan, c, sb, st) : "0.000000e+00"
+      sb.push("  store double "); sb.push(v); sb.push(", ptr "); sb.push(slotPtr(sl)); sb.push("\n")
+      return false
+    }
+    if k == parser.NK_EXPR_STMT {
+      emitExpr(ast, plan, a, sb, st)
+      return false
+    }
+    if k == parser.NK_RETURN {
+      v = a != parser.NO_NODE ? emitExpr(ast, plan, a, sb, st) : "0.000000e+00"
+      sb.push("  ret double "); sb.push(v); sb.push("\n")
+      return true
+    }
+    if k == parser.NK_IF {
+      cv = emitCond(ast, plan, a, sb, st)
+      lblT = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblE = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblM = "L" + builtins.formatNum(nextId(st) + 0.0)
+      sb.push("  br i1 "); sb.push(cv); sb.push(", label %"); sb.push(lblT); sb.push(", label %"); sb.push(c != parser.NO_NODE ? lblE : lblM); sb.push("\n")
+      sb.push(lblT); sb.push(":\n")
+      termT = emitStmt(ast, plan, b, sb, st)
+      if !termT { sb.push("  br label %"); sb.push(lblM); sb.push("\n") }
+      termE = false
+      if c != parser.NO_NODE {
+        sb.push(lblE); sb.push(":\n")
+        termE = emitStmt(ast, plan, c, sb, st)
+        if !termE { sb.push("  br label %"); sb.push(lblM); sb.push("\n") }
+      }
+      if !(termT && termE && c != parser.NO_NODE) {
+        sb.push(lblM); sb.push(":\n")
+        return false
+      }
+      return true
+    }
+    if k == parser.NK_WHILE {
+      lblH = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblB = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblX = "L" + builtins.formatNum(nextId(st) + 0.0)
+      sb.push("  br label %"); sb.push(lblH); sb.push("\n")
+      sb.push(lblH); sb.push(":\n")
+      cv = emitCond(ast, plan, a, sb, st)
+      sb.push("  br i1 "); sb.push(cv); sb.push(", label %"); sb.push(lblB); sb.push(", label %"); sb.push(lblX); sb.push("\n")
+      sb.push(lblB); sb.push(":\n")
+      if !emitStmt(ast, plan, b, sb, st) {
+        sb.push("  br label %"); sb.push(lblH); sb.push("\n")
+      }
+      sb.push(lblX); sb.push(":\n")
+      return false
+    }
+    if k == parser.NK_FOR {
+      if a != parser.NO_NODE {
+        if ast.kind[a] == parser.NK_VAR_DECL { emitStmt(ast, plan, a, sb, st) }
+        else { emitExpr(ast, plan, a, sb, st) }
+      }
+      lblH = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblB = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblX = "L" + builtins.formatNum(nextId(st) + 0.0)
+      sb.push("  br label %"); sb.push(lblH); sb.push("\n")
+      sb.push(lblH); sb.push(":\n")
+      if b != parser.NO_NODE {
+        cv = emitCond(ast, plan, b, sb, st)
+        sb.push("  br i1 "); sb.push(cv); sb.push(", label %"); sb.push(lblB); sb.push(", label %"); sb.push(lblX); sb.push("\n")
+      } else {
+        sb.push("  br label %"); sb.push(lblB); sb.push("\n")
+      }
+      sb.push(lblB); sb.push(":\n")
+      if !emitStmt(ast, plan, d, sb, st) {
+        if c != parser.NO_NODE { emitExpr(ast, plan, c, sb, st) }
+        sb.push("  br label %"); sb.push(lblH); sb.push("\n")
+      }
+      sb.push(lblX); sb.push(":\n")
+      return false
+    }
+    return false
+  }
+
+  fn compileModule {
+    rootOff = ast.a[ast.rootNode]
+    rootLen = ast.b[ast.rootNode]
+    ll = str.builder(cap: 512)
+    ll.push("; Exocomp Phase 5 TypeScript-Guided Tier 1 LLVM IR (zero ambient OS caps)\n")
+    exportedJson = str.builder(cap: 128)
+    skippedJson = str.builder(cap: 128)
+    expCount = 0
+    skipCount = 0
+
+    for i in 0..rootLen {
+      stmt = ast.children[rootOff + i]
+      if (ast.kind[stmt] != parser.NK_FUNC_DECL) { continue }
+      plan = guard.analyzeNumericFn(ast, stmt)
+      if !plan.eligible {
+        if skipCount > 0 { skippedJson.push(",") }
+        skippedJson.push("{\"name\":")
+        skippedJson.push(builtins.jsonQuote(plan.fnName))
+        skippedJson.push(",\"reason\":")
+        skippedJson.push(builtins.jsonQuote(plan.reason))
+        skippedJson.push("}")
+        skipCount += 1
+        continue
+      }
+
+      st = i32[1]
+      st[0] = 0
+      ll.push("define double @exo_aot_")
+      ll.push(plan.fnName)
+      ll.push("(")
+      for p in 0..plan.paramCount {
+        if p > 0 { ll.push(", ") }
+        ll.push("double %p")
+        ll.push(builtins.formatNum(p + 0.0))
+      }
+      ll.push(") {\nentry:\n")
+      for v in 0..plan.localCount {
+        ll.push("  "); ll.push(slotPtr(v)); ll.push(" = alloca double\n")
+      }
+      for p in 0..plan.paramCount {
+        ll.push("  store double %p"); ll.push(builtins.formatNum(p + 0.0)); ll.push(", ptr "); ll.push(slotPtr(p)); ll.push("\n")
+      }
+      if !emitStmt(ast, plan, ast.d[stmt], ll, st) {
+        ll.push("  ret double 0.000000e+00\n")
+      }
+      ll.push("}\n\n")
+
+      if expCount > 0 { exportedJson.push(",") }
+      exportedJson.push("{\"name\":")
+      exportedJson.push(builtins.jsonQuote(plan.fnName))
+      exportedJson.push(",\"symbol\":")
+      exportedJson.push(builtins.jsonQuote("exo_aot_" + plan.fnName))
+      exportedJson.push(",\"params\":")
+      exportedJson.push(builtins.formatNum(plan.paramCount + 0.0))
+      exportedJson.push("}")
+      expCount += 1
+    }
+
+    irStr = ll.str()
+    sb = str.builder(cap: 256 + irStr.len)
+    sb.push("{\"status\":\"completed\",\"target\":\"llvm\",\"exported\":[")
+    sb.push(exportedJson.str())
+    sb.push("],\"skipped\":[")
+    sb.push(skippedJson.str())
+    sb.push("],\"llvmIr\":")
+    sb.push(builtins.jsonQuote(irStr))
+    sb.push("}")
+    return sb.str()
+  }
+}
