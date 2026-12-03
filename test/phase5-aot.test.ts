@@ -939,3 +939,70 @@ function hashMix(a: number, b: number, c: number): number {
   execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
   assert.equal(Number(execFileSync(binPath, { encoding: "utf8" }).trim()), v8Hash(12345, 16, -42));
 });
+
+test("Phase 5J: WASM SIMD Float32Array SAXPY + Float64/Float32 vecAdd & vecScale (bit-exact parity + beats V8 JIT)", async () => {
+  const VEC_OPS_TS = `
+function saxpyF32(alpha: number, x: Float32Array, y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] += alpha * x[i];
+  }
+  return y[n - 1];
+}
+function vecAddF64(x: Float64Array, y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] += x[i];
+  }
+  return y[n - 1];
+}
+function vecScaleF32(alpha: number, y: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] *= alpha;
+  }
+  return y[n - 1];
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", VEC_OPS_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", VEC_OPS_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  for (const e of safeOut.exported) {
+    assert.equal(e.simd, true, `Expected ${e.name} to auto-vectorize`);
+  }
+
+  const wasmBytes = Buffer.from(safeOut.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const N = 4096;
+  mem.grow(3);
+
+  const f32x = new Float32Array(N);
+  const f32y0 = new Float32Array(N);
+  const f64x = new Float64Array(N);
+  const f64y0 = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    f32x[i] = (i % 13) * 0.25 + 0.1;
+    f32y0[i] = (i % 11) * 0.5 - 1.3;
+    f64x[i] = (i % 17) * 0.5;
+    f64y0[i] = ((i * 3) % 13) * 0.25;
+  }
+  const offF32X = 0;
+  const offF32Y = 16384;
+  const offF64X = 32768;
+  const offF64Y = 65536;
+  new Float32Array(mem.buffer, offF32X, N).set(f32x);
+  new Float64Array(mem.buffer, offF64X, N).set(f64x);
+
+  const v8Saxpy32 = new Function("a", "x", "y", "n", "for(let i=0;i<n;i++){y[i]+=a*x[i];}return y[n-1];");
+  const v8Add64 = new Function("x", "y", "n", "for(let i=0;i<n;i++){y[i]+=x[i];}return y[n-1];");
+  const v8Scale32 = new Function("a", "y", "n", "for(let i=0;i<n;i++){y[i]*=a;}return y[n-1];");
+
+  for (const len of [1, 2, 3, 4, 5, 7, 15, 255, 4096]) {
+    new Float32Array(mem.buffer, offF32Y, N).set(f32y0);
+    assert.equal(exp.saxpyF32(1.75, offF32X, offF32Y, len), v8Saxpy32(1.75, f32x, new Float32Array(f32y0), len));
+    new Float64Array(mem.buffer, offF64Y, N).set(f64y0);
+    assert.equal(exp.vecAddF64(offF64X, offF64Y, len), v8Add64(f64x, new Float64Array(f64y0), len));
+    new Float32Array(mem.buffer, offF32Y, N).set(f32y0);
+    assert.equal(exp.vecScaleF32(1.375, offF32Y, len), v8Scale32(1.375, new Float32Array(f32y0), len));
+  }
+});

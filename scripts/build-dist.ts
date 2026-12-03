@@ -35,7 +35,7 @@ function sha256File(p: string): string {
   return createHash("sha256").update(readFileSync(p)).digest("hex");
 }
 
-export function buildExocompDist(outDir = join(ROOT, "dist"), profile: "dev" | "fast" | "release" = "fast") {
+export function buildExocompDist(outDir = join(ROOT, "dist"), profile: "dev" | "fast" | "release" = "release") {
   const t0 = performance.now();
   mkdirSync(outDir, { recursive: true });
   const src = readFileSync(ENTRY, "utf8");
@@ -130,7 +130,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
   const outIdx = args.indexOf("--out-dir");
   const outDir = outIdx >= 0 && args[outIdx + 1] ? resolve(args[outIdx + 1]!) : join(ROOT, "dist");
   const profIdx = args.indexOf("--profile");
-  const profile = (profIdx >= 0 && args[profIdx + 1] ? args[profIdx + 1] : "fast") as "dev" | "fast" | "release";
+  const profile = (profIdx >= 0 && args[profIdx + 1] ? args[profIdx + 1] : "release") as "dev" | "fast" | "release";
   const manifest = buildExocompDist(outDir, profile);
   console.log(JSON.stringify(manifest, null, 2));
 }

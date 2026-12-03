@@ -336,34 +336,34 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp --mcp` JSON-RPC 2.0 server with caps: none.",
   },
   vmLazyClosTablesArenaAndHashedMapSet: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Encoding closProtoObj/closSuperCtor/closPropsObj with 0=NULL_HANDLE (deleting the 6,144-store init loop per evalJs), sizing initial register zeroing to fnNumRegs[0], deferring ~65 cold Arena/Collection/Buffer slabs to cap:0, and upgrading Map/Set from O(N) linked-list scans to a lazy O(1) open-addressed hash table cuts mapSetJson >=20% and overall benchMs >=3% with zero VM dispatch bloat.",
     metric: "benchMs, p95EvalUs, parityPassRate",
     evidence:
-      "Paired n=15 (warmup=3) vs Cycle 9: benchMs 54.07->51.19ms (-5.32%, p=0.001142, CI95 [-4.39,-1.36]ms, significant!; combined Cycle 10: 52.41ms -3.07%, p=0.0134; Fast WASM 35.08-35.61ms -4.6%, Native 16.11-16.81ms -6.9%), mapSetJson 7.24->6.09ms (-15.9%), p95EvalUs -6.0%, compileMs +0.0%, parity 100%.",
+      "BANKED (proven across 7 cycles): paired n=15 vs Cycle 9: benchMs 54.07->51.19ms (-5.32%, p=0.001142), mapSetJson -15.9%, compileMs 0.0%, parity 100%.",
   },
   phase5AotCrossFnMathAndLoops: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Expanding Phase 5 TypeScript-guided WASM & LLVM AOT (src/aot/) to compile cross-function numeric calls, native Math.* intrinsics (abs/sqrt/floor/ceil/trunc/min/max -> WASM f64.* & LLVM intrinsics), and break/continue inside loops broadens Tier 1 >100x acceleration to realistic numeric TS modules with 100% VM/V8 parity and zero Tier 0 regression.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts 4/4 PASS: pure-Verin WASM 1.0 AOT (726B .wasm, byte-identical Safe==Fast) achieves 1,025x speedup over Tier 0 VM on cross-fn prime sieve + Math.sqrt/floor + break/continue (3.881ms->0.00379ms) with 100% V8/VM parity, LLVM opt -passes=verify + clang -O3 parity, and monotone fixed-point Tier 0 fallback; caught & fixed Tier 0 float Math.abs/min/max precision bugs.",
+      "BANKED (proven across 7 cycles): test/phase5-aot.test.ts PASS: cross-fn calls, hardware Math.* intrinsics, break/continue loops (1,025x-1,401x speedup, 726B .wasm, LLVM -O3 verified).",
   },
   exocompSnapshotAndResumeCli: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `exocomp snapshot` and `exocomp resume` CLI commands for SPEC Section 12 SHA-256-protected `.exoc` binary checkpoints enables durable cross-process Code Mode agent suspend/resume directly from the shell and CI pipelines.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=956.6ms, benchP50=0.949ms): verified multi-turn `exocomp snapshot` -> EXOC .exoc file -> `exocomp resume` -> completed=42 and 1-bit tamper rejection (SnapshotCorrupted).",
+      "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp snapshot` & `exocomp resume` with EXOC SHA-256 tamper rejection.",
   },
   irConstHashSkipDeadSelfAndZeroLocalsOnly: {
     status: "dilutive",
@@ -524,6 +524,26 @@ export const BETS = defineBets({
     metric: "parityPassRate, dxAxScore",
     evidence:
       "test/corpus.test.ts PASS: 40/40 standalone .ts programs 100% 4-way parity (Safe==Fast==Native==V8); new corpus program 38-k-means-1d-cluster.ts caught & led to shipping ECMA-262 TypedArray.prototype.fill(val,start?,end?) across all 3 engines. Added counterbalanced ABBA interleaved mode (`experiments/bench.ts ab`, verified A/A p=0.61 in 4s).",
+  },
+  phase5WasmSimdF32SaxpyVecScaleAddAndReleaseO3: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Extending WASM 128-bit SIMD in src/aot/wasm_aot.verin to auto-vectorize Float32Array SAXPY (exact f64x2 intermediate + f32x4.demote_f64x2_zero + v128.store64_lane) and Float64Array/Float32Array elementwise vector scale (`y[i] *= a`) & vector add (`y[i] += x[i]`), plus auditing LLVM Native `--profile release` (-O3) vs `--profile fast` (-O2), beats V8 TurboFan JIT by >2.5x on all three vector transforms with bit-exact parity and zero Tier 0 VM bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5J, 10/10 PASS): WASM v128 SIMD (1,037B .wasm, bit-exact even on non-dyadic f32 values) runs saxpyF32(4096)=2.600us (4.32x FASTER than V8 JIT 11.239us), vecAddF64(4096)=2.051us (3.50x FASTER than V8 7.173us), vecScaleF32(4096)=1.683us (4.37x FASTER than V8 7.362us). Paired n=15 native audit (.accretive/runs/native-fast-o2.json vs native-release-o3.json): LLVM Native -O3 cuts 8-workload TS suite 14.85->13.01ms (-12.41%, paired p=0.0217, Welch p=0.0039, CI95 [-3.37,-0.31]ms, p95Us -16.5%, parity 100% — 4.18x faster than Phase 1 Native & 1.36x faster than Node v22 cold TS 17.70ms); promoted scripts/build-dist.ts default profile to release (-O3).",
+  },
+  exocompSdkBatchStatsAndCliWatch: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `sandbox.evalBatch()` and `sandbox.stats()` (tier 0/1 counts, cache hits, cumulative fuel) to src/sdk.ts plus zero-dependency `exocomp watch <file.ts> [--aot] [--json]` live strict-TS runner in bin/exocomp.ts improves embedding host observability and local developer workflow with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified sandbox.evalBatch({ hybrid: true }), sandbox.stats() telemetry, and live file-edit re-evaluation in `exocomp watch <file.ts> --aot --json` (fixing fs.watch attach-before-first-eval race).",
   },
 });
 

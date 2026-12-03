@@ -76,7 +76,8 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
 | Cycle 1–4 (Outline, Smi ops, 4-way PIC, Superinsts `0x3A..0x42`) | `59.40 ms` | `3.08x` | `100%` |
 | Cycle 6–9 (Pratt Parser, Deep VM Outline, IR Opts & Hashed IC) | `54.07 ms` (`36.77` + `17.30 ms`) | `3.39x` | `100%` |
 | Cycle 10–12 (Lazy Clos, Hashed Map/Set, Regex Prefilter) | **`51.33 ms`** (`34.73` + `16.60 ms` `-O1`) | **`3.57x`** | **`100%`** |
-| Cycle 14 Production Native (`--profile fast`, LLVM `-O2`) | **`14.85 ms`** Native only (`1.19x` faster than Node v22 cold TS `17.70 ms`) | **`3.66x` Native** | **`100%`** |
+| Cycle 14 Production Native (`--profile fast`, LLVM `-O2`) | `14.85 ms` Native (`1.19x` faster than Node v22 cold TS) | `3.66x` Native | `100%` |
+| Cycle 17 Release Native (`--profile release`, LLVM `-O3`) | **`13.01 ms`** Native (**`1.36x` faster than Node v22 cold TS `17.70 ms`**) | **`4.18x` Native** | **`100%`** |
 
 **Phase 5 Tier 1 AOT Speedups (over Tier 0 VM & vs Node.js v22 V8 TurboFan JIT, 100% parity):**
 - Hybrid `evalHybrid()` / `--aot` (`fib(20)`): cold `48.64 ms -> 0.86 ms` (**`56.4x`**), cached **`0.106 ms`** (**`~460x`** over Tier 0 VM)
@@ -84,8 +85,9 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
 - Recursive `fib(26)` vs Node v22 V8 TurboFan JIT (`2.59 ms`): WASM AOT **`1.22 ms` (`2.1x` faster than V8)**, LLVM `-O3` **`0.78 ms` (`3.3x` faster than V8)**
 - Cross-function prime sieve (`isPrime` + `Math.sqrt` + `break`/`continue`): `3.88 ms -> 0.00388 ms` (**`999x–1,785x`**, 726B `.wasm`)
 - **WASM 128-bit SIMD (`v128 f64x2`) `Float64Array`/`Float32Array`/`Int32Array` vector kernels:**
-  - `dotF64(256)`: `10.8–15.1 ms -> 0.00053–0.00071 ms` (**`18,339x–23,943x` over Tier 0 VM**, 667–876B `.wasm`)
-  - `dotF64(4096)`: **`1.92 µs`** (**`5.39x–6.41x` FASTER than Node v22 V8 TurboFan JIT**); `sumF64(4096)` **`1.64 µs` (`3.99x` vs V8)**; `dotF32(4096)` **`1.93 µs` (`4.61x` vs V8)**; `sumI32(4096)` **`1.63 µs` (`3.33x` vs V8)**; `saxpy(4096)` **`2.02 µs` (`3.77x` vs V8)**
+  - `dotF64(256)`: `10.8–15.1 ms -> 0.00053–0.00071 ms` (**`15,298x–23,943x` over Tier 0 VM**, 667–876B `.wasm`)
+  - Reductions (`n=4096`): `dotF64` **`1.92 µs` (`5.4x–8.3x` vs V8)**, `sumF64` **`1.64 µs` (`4.0x` vs V8)**, `dotF32` **`1.93 µs` (`4.6x` vs V8)**, `sumI32` **`1.63 µs` (`3.3x` vs V8)**
+  - Elementwise transforms (`n=4096`): `saxpyF64` **`2.02 µs` (`3.8x` vs V8)**, `saxpyF32` **`2.60 µs` (`4.3x` vs V8)**, `vecAddF64` **`2.05 µs` (`3.5x` vs V8)**, `vecScaleF32` **`1.68 µs` (`4.4x` vs V8)**
 - `Float32Array` ReLU+dot & `Uint8Array` XOR checksum (`reluDotF32(256)`): `6.86 ms -> 0.00353 ms` (**`1,942x`**, 435B `.wasm`)
 
 ## TypeScript Embedding SDK

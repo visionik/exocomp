@@ -100,6 +100,28 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     const hybBad = await sb.evalHybrid(`eval("1+1")`);
     assert.equal(hybBad.status, "rejected");
     assert.equal(hybBad.kind, "ForbiddenConstruct");
+
+    // 6. Batch execution & runtime observability stats (`evalBatch` & `stats`)
+    const batch = await sb.evalBatch(
+      [
+        "let s: number = 0; for (let i: number = 1; i <= 20; i++) s += i; return s;",
+        "return 'ok-' + (3 * 7);",
+      ],
+      { hybrid: true },
+    );
+    assert.equal(batch.length, 2);
+    assert.equal(batch[0]!.value, 210);
+    assert.equal((batch[0] as any).tier, 1);
+    assert.equal(batch[1]!.value, "ok-21");
+    assert.equal((batch[1] as any).tier, 0);
+
+    const st = sb.stats();
+    assert.ok(st.totalEvals >= 7);
+    assert.ok(st.tier1Evals >= 3);
+    assert.ok(st.tier0Evals >= 4);
+    assert.ok(st.aotCacheHits >= 1);
+    assert.ok(st.aotCacheSize >= 3);
+    assert.ok(st.totalFuel > 0);
   } finally {
     sb.close();
   }
