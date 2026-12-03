@@ -802,6 +802,48 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(ffRes.ran, 1);
     assert.equal(ffRes.total, 3);
 
+    // 25. `exocomp check <dir> --json` directory audit + `--stdio` enriched `op: "stats"`
+    const chkDir = join(dir, "agents-audit");
+    mkdirSync(chkDir, { recursive: true });
+    writeFileSync(join(chkDir, "a.ts"), "return await tools.db.query('SELECT 1');\n", "utf8");
+    writeFileSync(join(chkDir, "b.ts"), "return await tools.http.get('https://example.com');\n", "utf8");
+    const chkOk = JSON.parse(execFileSync(process.execPath, [CLI, "check", chkDir, "--json"], { encoding: "utf8" }));
+    assert.equal(chkOk.ok, true);
+    assert.equal(chkOk.passed, 2);
+    assert.deepEqual(chkOk.tools, ["db.query", "http.get"]);
+
+    writeFileSync(join(chkDir, "c_bad.ts"), "return eval('1+1');\n", "utf8");
+    let chkBadOut = "";
+    try {
+      execFileSync(process.execPath, [CLI, "check", chkDir, "--json"], { encoding: "utf8" });
+      assert.fail("Expected non-zero exit code when directory check finds eval()");
+    } catch (err: any) {
+      chkBadOut = String(err.stdout ?? "");
+    }
+    const chkBad = JSON.parse(chkBadOut);
+    assert.equal(chkBad.ok, false);
+    assert.equal(chkBad.failed, 1);
+
+    const stdioStatsLines = execFileSync(process.execPath, [CLI, "--stdio"], {
+      input:
+        JSON.stringify({ id: "s1", op: "eval_hybrid", code: "let x: number = 0; for (let i: number = 0; i < 20; i++) x += i; return x;" }) +
+        "\n" +
+        JSON.stringify({ id: "s2", op: "eval_hybrid", code: "let x: number = 0; for (let i: number = 0; i < 20; i++) x += i; return x;" }) +
+        "\n" +
+        JSON.stringify({ id: "s3", op: "stats" }) +
+        "\n" +
+        JSON.stringify({ id: "s4", op: "quit" }) +
+        "\n",
+      encoding: "utf8",
+    })
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.equal(stdioStatsLines[2].ok, true);
+    assert.equal(stdioStatsLines[2].evals, 2);
+    assert.equal(stdioStatsLines[2].tier1Evals, 2);
+    assert.equal(stdioStatsLines[2].aotCacheHits, 1);
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {

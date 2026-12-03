@@ -2484,3 +2484,127 @@ function normF32(y: Float32Array, norm: number, n: number): number {
   for (let i = 0; i < aliasN; i++) seq32[i + 1] = Math.fround(seq32[i] * 2);
   for (let i = 0; i <= aliasN; i++) assertExact(f32A[i], seq32[i], `mul3F32 alias[${i}]`);
 });
+
+test("Phase 5Z: 32-Byte/Iter Uint8Array Range Count, max/min, Bitwise Masks/Invert & 8-Wide Int32Array abs/neg", async () => {
+  const U8_I32_SIMD_TS = `
+function countRangeU8(b: Uint8Array, lo: number, hi: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (b[i] >= lo && b[i] <= hi) c++;
+  }
+  return c;
+}
+function maxU8(b: Uint8Array, init: number, n: number): number {
+  let best: number = init;
+  for (let i: number = 0; i < n; i++) {
+    if (b[i] > best) best = b[i];
+  }
+  return best;
+}
+function minU8Math(b: Uint8Array, init: number, n: number): number {
+  let best: number = init;
+  for (let i: number = 0; i < n; i++) {
+    best = Math.min(best, b[i]);
+  }
+  return best;
+}
+function andMaskU8(b: Uint8Array, mask: number, n: number): number {
+  for (let i: number = 0; i < n; i++) b[i] = b[i] & mask;
+  return n > 0 ? b[n - 1] : 0;
+}
+function orMaskU8(b: Uint8Array, mask: number, n: number): number {
+  for (let i: number = 0; i < n; i++) b[i] = b[i] | mask;
+  return n > 0 ? b[n - 1] : 0;
+}
+function notU8(b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) b[i] = 255 - b[i];
+  return n > 0 ? b[n - 1] : 0;
+}
+function andBufU8(a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) a[i] = a[i] & b[i];
+  return n > 0 ? a[n - 1] : 0;
+}
+function orBufU8(a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) a[i] = a[i] | b[i];
+  return n > 0 ? a[n - 1] : 0;
+}
+function absI32(y: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.abs(y[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function negOutI32(out: Int32Array, a: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = -a[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", U8_I32_SIMD_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", U8_I32_SIMD_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 10);
+  for (const fn of safeOut.exported) {
+    assert.equal(fn.simd, true, `${fn.name} should emit WASM 128-bit SIMD`);
+  }
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  mem.grow(3);
+
+  const offU8A = 0, offU8B = 32768, offI32A = 65536, offI32B = 98304;
+  const u8A = new Uint8Array(mem.buffer, offU8A, 16384);
+  const u8B = new Uint8Array(mem.buffer, offU8B, 16384);
+  const i32A = new Int32Array(mem.buffer, offI32A, 4096);
+  const i32B = new Int32Array(mem.buffer, offI32B, 4096);
+
+  for (const len of [0, 1, 7, 15, 31, 32, 33, 64, 65, 256]) {
+    for (let i = 0; i < len; i++) {
+      u8A[i] = i & 255;
+      u8B[i] = ((i * 73) ^ 0x5a) & 255;
+      i32A[i] = i === 0 ? -2147483648 : (i % 2 === 0 ? i * 13 : -i * 19);
+    }
+    const origA = new Uint8Array(u8A.subarray(0, len));
+    const origB = new Uint8Array(u8B.subarray(0, len));
+    const origI = new Int32Array(i32A.subarray(0, len));
+
+    // Range count: digits [48,57], full [0,255], reversed [90,65], out-of-range [-5, 300]
+    for (const [lo, hi] of [[48, 57], [0, 255], [90, 65], [-5, 300]] as const) {
+      let want = 0;
+      for (let i = 0; i < len; i++) if (origA[i] >= lo && origA[i] <= hi) want++;
+      assert.equal(exp.countRangeU8(offU8A, lo, hi, len), want, `countRangeU8(${lo},${hi})[${len}]`);
+    }
+
+    // maxU8 & minU8Math (including -Infinity, +Infinity, NaN, custom initializers)
+    let wantMax = -Infinity, wantMin = Infinity;
+    for (let i = 0; i < len; i++) {
+      if (origA[i] > wantMax) wantMax = origA[i];
+      wantMin = Math.min(wantMin, origA[i]);
+    }
+    assert.equal(exp.maxU8(offU8A, -Infinity, len), wantMax);
+    assert.equal(exp.minU8Math(offU8A, Infinity, len), wantMin);
+    assert.ok(Number.isNaN(exp.maxU8(offU8A, NaN, len)));
+    assert.ok(Number.isNaN(exp.minU8Math(offU8A, NaN, len)));
+
+    // Bitwise masks, invert & 2-buffer AND/OR
+    exp.andMaskU8(offU8A, 0x0f, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], origA[i] & 0x0f);
+    u8A.set(origA, 0);
+    exp.orMaskU8(offU8A, 0x80, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], origA[i] | 0x80);
+    u8A.set(origA, 0);
+    exp.notU8(offU8A, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], 255 - origA[i]);
+    u8A.set(origA, 0);
+    exp.andBufU8(offU8A, offU8B, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], origA[i] & origB[i]);
+    u8A.set(origA, 0);
+    exp.orBufU8(offU8A, offU8B, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], origA[i] | origB[i]);
+
+    // Int32Array absI32 & negOutI32 (verifying INT32_MIN = -2147483648 wraps identically!)
+    exp.negOutI32(offI32B, offI32A, len);
+    for (let i = 0; i < len; i++) assert.equal(i32B[i], (-origI[i]) | 0, `negOutI32[${len}][${i}]`);
+    exp.absI32(offI32A, len);
+    for (let i = 0; i < len; i++) assert.equal(i32A[i], Math.abs(origI[i]) | 0, `absI32[${len}][${i}]`);
+  }
+});
