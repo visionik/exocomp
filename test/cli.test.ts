@@ -393,6 +393,25 @@ return u.name.toUpperCase() + ":" + u.score;`,
       srvProc.kill("SIGTERM");
     }
 
+    // 17. `exocomp eval --aot --json` hybrid Tier 1 WASM AOT + sound Tier 0 fallback
+    const aotEval1 = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [CLI, "eval", "let s: number = 0; for (let i: number = 1; i <= 1000; i++) s += i; return s;", "--aot", "--json"],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(aotEval1.status, "completed");
+    assert.equal(aotEval1.tier, 1);
+    assert.equal(aotEval1.value, 500500);
+
+    const aotEvalFallback = JSON.parse(
+      execFileSync(process.execPath, [CLI, "eval", 'return { ok: true }.ok;', "--aot", "--json"], { encoding: "utf8" }),
+    );
+    assert.equal(aotEvalFallback.status, "completed");
+    assert.equal(aotEvalFallback.tier, 0);
+    assert.equal(aotEvalFallback.value, true);
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {

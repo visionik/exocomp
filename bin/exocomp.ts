@@ -218,6 +218,7 @@ Options:
   --host <addr>       HTTP bind host for 'serve' (default: 127.0.0.1)
   --out <path>        Write emitted .wasm, .ll, or .exoc binary to disk
   --engine fast|safe  Select Fast i64 WASM (default) or Safe WASM engine
+  --aot               Enable hybrid Tier 1 WASM AOT (__exo_main) with sound Tier 0 fallback
   --json              Emit SPEC Section 13.2 compact JSON envelope
   --help, -h          Show this help message
   --version, -v       Show version
@@ -574,6 +575,34 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     process.exit(0);
   }
 
+  const useAot = args.includes("--aot");
+  const evalMaybeAot = async (eng: Awaited<ReturnType<typeof loadExocompEngine>>, code: string) => {
+    if (useAot) {
+      const aot = eng.aotCompileJs(code, "wasm");
+      if (aot.status === "rejected") return { ...aot, tier: 0 };
+      if (aot.status === "completed" && aot.hasMain && typeof aot.wasmHex === "string") {
+        const bytes = new Uint8Array(Buffer.from(aot.wasmHex, "hex"));
+        const { instance } = await WebAssembly.instantiate(bytes);
+        const mainFn = (instance.exports as Record<string, unknown>).__exo_main as (() => number) | undefined;
+        if (typeof mainFn === "function") {
+          const raw = mainFn();
+          const value = Number.isNaN(raw)
+            ? { __exo: "NaN" }
+            : raw === Infinity
+              ? { __exo: "Infinity" }
+              : raw === -Infinity
+                ? { __exo: "-Infinity" }
+                : Object.is(raw, -0)
+                  ? 0
+                  : raw;
+          return { status: "completed" as const, value, fuelUsed: 0, memBytes: 0, tier: 1, aotBytes: bytes.length };
+        }
+      }
+      return { ...eng.evalJs(code, fuel, maxMem), tier: 0 };
+    }
+    return eng.evalJs(code, fuel, maxMem);
+  };
+
   const cmd = args[0];
   if (cmd === "eval") {
     const code = args[1];
@@ -583,7 +612,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     }
     const eng = await loadExocompEngine(mode);
     const t0 = performance.now();
-    const env = eng.evalJs(code, fuel, maxMem);
+    const env = await evalMaybeAot(eng, code);
     const dt = performance.now() - t0;
     eng.close();
     console.log(jsonOut ? JSON.stringify(env) : formatHuman(env, dt));
@@ -597,7 +626,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     const code = readFileSync(resolve(file), "utf8");
     const eng = await loadExocompEngine(mode);
     const t0 = performance.now();
-    const env = eng.evalJs(code, fuel, maxMem);
+    const env = await evalMaybeAot(eng, code);
     const dt = performance.now() - t0;
     eng.close();
     console.log(jsonOut ? JSON.stringify(env) : formatHuman(env, dt));

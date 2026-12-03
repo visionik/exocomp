@@ -704,3 +704,65 @@ int main(void) {
   );
   assert.ok(speedup > 100, `Expected >100x U8/F32 AOT speedup over Tier 0 VM, got ${speedup.toFixed(1)}x`);
 });
+
+test("Phase 5G: Top-level __exo_main() script AOT (arithLoop + fibRec across WASM, LLVM clang -O3, VM & V8 + non-numeric fallback)", async () => {
+  const ARITH_SCRIPT = `
+    let acc: number = 0;
+    for (let i: number = 1; i <= 4000; i++) {
+      acc = (acc + ((i * 3) ^ (i >> 1))) | 0;
+    }
+    return acc;
+  `;
+  const FIB_SCRIPT = `
+    function fib(n: number): number {
+      if (n <= 1) return n;
+      return fib(n - 1) + fib(n - 2);
+    }
+    return fib(20);
+  `;
+  const BOOL_SCRIPT = `return 1 < 2;`;
+  const OBJ_SCRIPT = `const o = { a: 1 }; return o.a;`;
+
+  for (const [label, script] of [
+    ["arithLoop", ARITH_SCRIPT],
+    ["fibRec(20)", FIB_SCRIPT],
+  ] as const) {
+    const safeOut = JSON.parse(String(safeM.view("aotCompileJs", script, "wasm")));
+    const fastOut = JSON.parse(String(fastM.view("aotCompileJs", script, "wasm")));
+    assert.equal(safeOut.status, "completed");
+    assert.equal(safeOut.hasMain, true, `${label} should emit __exo_main`);
+    assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+
+    const wasmBytes = Buffer.from(safeOut.wasmHex, "hex");
+    const { instance } = await WebAssembly.instantiate(wasmBytes);
+    const mainFn = (instance.exports as Record<string, () => number>).__exo_main;
+    const aotVal = mainFn();
+    const v8Val = new Function(script.replace(/:\s*number/g, ""))();
+    const vmEnv = JSON.parse(String(fastM.view("evalJs", script, 10_000_000, 4 * 1024 * 1024)));
+    assert.equal(vmEnv.status, "completed");
+    assert.equal(aotVal, v8Val, `${label}: WASM __exo_main != V8`);
+    assert.equal(aotVal, vmEnv.value, `${label}: WASM __exo_main != Tier 0 VM`);
+
+    // Verify LLVM IR __exo_main passes opt -passes=verify + clang -O3!
+    const llvmOut = JSON.parse(String(fastM.view("aotCompileJs", script, "llvm")));
+    assert.equal(llvmOut.hasMain, true);
+    const llPath = join(tmpDir, `${label.replace(/[^a-z0-9]/gi, "_")}.ll`);
+    const drvPath = join(tmpDir, `${label.replace(/[^a-z0-9]/gi, "_")}.c`);
+    const binPath = join(tmpDir, `${label.replace(/[^a-z0-9]/gi, "_")}.bin`);
+    writeFileSync(llPath, llvmOut.llvmIr, "utf8");
+    execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+    writeFileSync(
+      drvPath,
+      `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void) { printf("%.0f\\n", exo_aot___exo_main()); return 0; }\n`,
+      "utf8"
+    );
+    execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+    assert.equal(Number(execFileSync(binPath, { encoding: "utf8" }).trim()), v8Val);
+  }
+
+  // Non-numeric (boolean / object) top-level scripts MUST NOT claim hasMain (sound Tier 0 fallback!)
+  const boolOut = JSON.parse(String(fastM.view("aotCompileJs", BOOL_SCRIPT, "wasm")));
+  assert.equal(boolOut.hasMain, false, "Boolean return must fall back to Tier 0");
+  const objOut = JSON.parse(String(fastM.view("aotCompileJs", OBJ_SCRIPT, "wasm")));
+  assert.equal(objOut.hasMain, false, "Object script must fall back to Tier 0");
+});

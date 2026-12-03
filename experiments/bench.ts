@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { pathToFileURL } from "node:url";
 import {
   createCollector,
   createWelford,
@@ -202,9 +203,14 @@ function p95(values: number[]): number {
   return sorted[idx]!;
 }
 
-export async function runArmBenchmark(arm: string, iters = 15, engine: "fast" | "native" | "both" = "both"): Promise<ArmMeasurement> {
+export async function runArmBenchmark(
+  arm: string,
+  iters = 15,
+  engine: "fast" | "native" | "both" = "both",
+  profile: "dev" | "fast" | "release" = "dev",
+): Promise<ArmMeasurement> {
   const tCompile0 = performance.now();
-  const runner = new ExocompDiffRunner(resolve(process.cwd(), "src/exocomp.verin"), { noCache: true });
+  const runner = new ExocompDiffRunner(resolve(process.cwd(), "src/exocomp.verin"), { noCache: true, profile });
   const compileMs = performance.now() - tCompile0;
   const artifactBytes = runner.fastWasm.length;
 
@@ -407,7 +413,9 @@ async function compareArms(basePath: string, treatPath: string, betName: string)
   );
 }
 
-// CLI entrypoint
+// CLI entrypoint (only runs when executed directly, not when imported as a module)
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1]!)).href;
+if (isMain) {
 const args = process.argv.slice(2);
 if (args[0] === "compare") {
   const basePath = args[1]!;
@@ -422,10 +430,12 @@ if (args[0] === "compare") {
   const iters = iterIdx >= 0 ? Number(args[iterIdx + 1]) : 15;
   const engIdx = args.indexOf("--engine");
   const engine = (engIdx >= 0 ? args[engIdx + 1]! : "both") as "fast" | "native" | "both";
+  const profIdx = args.indexOf("--profile");
+  const profile = (profIdx >= 0 ? args[profIdx + 1]! : "dev") as "dev" | "fast" | "release";
   const saveIdx = args.indexOf("--save");
   const savePath = saveIdx >= 0 ? args[saveIdx + 1]! : undefined;
 
-  const res = await runArmBenchmark(arm, iters, engine);
+  const res = await runArmBenchmark(arm, iters, engine, profile);
   if (savePath) {
     mkdirSync(dirname(resolve(savePath)), { recursive: true });
     writeFileSync(savePath, JSON.stringify(res, null, 2), "utf8");
@@ -449,4 +459,5 @@ if (args[0] === "compare") {
       2,
     ),
   );
+}
 }

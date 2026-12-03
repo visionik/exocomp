@@ -74,6 +74,9 @@ interface {
   /// Analyze whether a top-level NK_FUNC_DECL is eligible for Tier 1 AOT compilation.
   pure fn analyzeNumericFnWithTable(ast: parser.AstPool, tbl: AotModTable, fnNodeId: int): AotFnPlan
 
+  /// Analyze whether the top-level script body can compile to an exported `__exo_main(): f64` entrypoint.
+  pure fn analyzeMainScript(ast: parser.AstPool, tbl: AotModTable): AotFnPlan
+
   /// Single-function eligibility analyzer (backwards-compatible helper).
   pure fn analyzeNumericFn(ast: parser.AstPool, fnNodeId: int): AotFnPlan
 }
@@ -489,6 +492,93 @@ impl {
       paramCount: pLen,
       localCount: vars.len,
       usesMemory: usesMem,
+      varNameIds: vars,
+      varTypes: vTypes,
+    }
+  }
+
+  pure fn isNumericValueExpr(ast: parser.AstPool, nodeId: int): bool {
+    if nodeId == parser.NO_NODE { return false }
+    k = ast.kind[nodeId]
+    if k == parser.NK_BOOL_LIT { return false }
+    if k == parser.NK_UNARY && ast.a[nodeId] == lexer.TK_BANG { return false }
+    if k == parser.NK_BINARY {
+      op = ast.a[nodeId]
+      if op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE || op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ {
+        return false
+      }
+    }
+    if k == parser.NK_COND {
+      return isNumericValueExpr(ast, ast.b[nodeId]) && isNumericValueExpr(ast, ast.c[nodeId])
+    }
+    return true
+  }
+
+  pure fn checkMainReturnsNumeric(ast: parser.AstPool, nodeId: int, depth: int): bool {
+    if nodeId == parser.NO_NODE || depth > 32 { return true }
+    k = ast.kind[nodeId]
+    if k == parser.NK_RETURN {
+      return ast.a[nodeId] != parser.NO_NODE && isNumericValueExpr(ast, ast.a[nodeId])
+    }
+    if k == parser.NK_BLOCK {
+      off = ast.a[nodeId]; ln = ast.b[nodeId]
+      for i in 0..ln {
+        if !checkMainReturnsNumeric(ast, ast.children[off + i], depth + 1) { return false }
+      }
+      return true
+    }
+    if k == parser.NK_IF {
+      return checkMainReturnsNumeric(ast, ast.b[nodeId], depth + 1) && checkMainReturnsNumeric(ast, ast.c[nodeId], depth + 1)
+    }
+    if k == parser.NK_WHILE {
+      return checkMainReturnsNumeric(ast, ast.b[nodeId], depth + 1)
+    }
+    if k == parser.NK_FOR {
+      return checkMainReturnsNumeric(ast, ast.d[nodeId], depth + 1)
+    }
+    return true
+  }
+
+  fn analyzeMainScript {
+    empty = u32[](cap: 0)
+    emptyT = u8[](cap: 0)
+    rootOff = ast.a[ast.rootNode]
+    rootLen = ast.b[ast.rootNode]
+    vars = u32[](cap: 8)
+    vTypes = u8[](cap: 8)
+    lastRuntime = parser.NO_NODE
+    runtimeCount = 0
+
+    for i in 0..rootLen {
+      stmt = ast.children[rootOff + i]
+      sk = ast.kind[stmt]
+      if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY) { continue }
+      // Reject uninitialized top-level vars (JS value is `undefined`, not `0`)
+      if sk == parser.NK_VAR_DECL && ast.c[stmt] == parser.NO_NODE {
+        return AotFnPlan { eligible: false, reason: "uninitialized top-level var", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
+      }
+      if !checkStmt(ast, tbl, stmt, vars, vTypes, 0, 0) {
+        return AotFnPlan { eligible: false, reason: "top-level body requires Tier 0", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
+      }
+      if !checkMainReturnsNumeric(ast, stmt, 0) {
+        return AotFnPlan { eligible: false, reason: "top-level return may be non-numeric", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
+      }
+      lastRuntime = stmt
+      runtimeCount += 1
+    }
+
+    if runtimeCount == 0 || lastRuntime == parser.NO_NODE || ast.kind[lastRuntime] != parser.NK_RETURN {
+      return AotFnPlan { eligible: false, reason: "top-level script does not end with numeric return", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
+    }
+
+    return AotFnPlan {
+      eligible: true,
+      reason: "",
+      fnNodeId: ast.rootNode,
+      fnName: "__exo_main",
+      paramCount: 0,
+      localCount: vars.len,
+      usesMemory: false,
       varNameIds: vars,
       varTypes: vTypes,
     }

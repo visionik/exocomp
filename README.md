@@ -30,11 +30,12 @@ flowchart TD
 ## CLI Quickstart
 
 ```bash
-# Evaluate strict TypeScript directly (zero build step, caps: none)
+# Evaluate strict TypeScript directly (zero build step, caps: none; add --aot for Tier 1 hybrid)
 node --experimental-strip-types bin/exocomp.ts eval 'const xs: number[] = [1,2,3,4]; return xs.map(x => x * x).reduce((a,b) => a + b, 0);'
+node --experimental-strip-types bin/exocomp.ts eval 'function fib(n: number): number { return n <= 1 ? n : fib(n-1)+fib(n-2); } return fib(20);' --aot
 
-# Run a .ts file or verify static security + SPEC 5.2 tool manifest
-node --experimental-strip-types bin/exocomp.ts run script.ts --json
+# Run a .ts file (add --aot for automatic Tier 1 WASM AOT + Tier 0 fallback) or verify static security + SPEC 5.2 tool manifest
+node --experimental-strip-types bin/exocomp.ts run script.ts --json --aot
 node --experimental-strip-types bin/exocomp.ts check agent.ts --json
 
 # Generate TypeScript ambient `declare const tools` types from an agent script
@@ -74,12 +75,15 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
 | Phase 1 Initial Baseline | `183.20 ms` (`128.86` + `54.34 ms`) | `1.00x` | `100%` |
 | Cycle 1–4 (Outline, Smi ops, 4-way PIC, Superinsts `0x3A..0x42`) | `59.40 ms` | `3.08x` | `100%` |
 | Cycle 6–9 (Pratt Parser, Deep VM Outline, IR Opts & Hashed IC) | `54.07 ms` (`36.77` + `17.30 ms`) | `3.39x` | `100%` |
-| Cycle 10 (Lazy Clos Tables, Cold Slabs, O(1) Hashed Map/Set) | **`50.67–52.41 ms`** (`34.49` + `16.18 ms`) | **`3.50x–3.62x`** | **`100%`** |
+| Cycle 10–12 (Lazy Clos, Hashed Map/Set, Regex Prefilter) | **`51.33 ms`** (`34.73` + `16.60 ms` `-O1`) | **`3.57x`** | **`100%`** |
+| Cycle 14 Production Native (`--profile fast`, LLVM `-O2`) | **`14.85 ms`** Native only (`1.19x` faster than Node v22 cold TS `17.70 ms`) | **`3.66x` Native** | **`100%`** |
 
-**Phase 5 Tier 1 WebAssembly 1.0 AOT Speedups (over Tier 0 VM, 100% V8/LLVM parity):**
+**Phase 5 Tier 1 AOT Speedups (over Tier 0 VM, 100% V8/LLVM parity):**
+- Cold end-to-end hybrid `evalHybrid()` / `--aot` (`fib(20)` compile + instantiate + run): `48.64 ms -> 0.86 ms` (**`56.4x`**)
 - `arithLoop(4000) + fib(20)`: `60.4 ms -> 0.109 ms` (**`552x–850x`**, 507B `.wasm`)
+- Recursive `fib(26)` vs Node v22 V8 TurboFan JIT (`2.59 ms`): WASM AOT **`1.22 ms` (`2.1x` faster than V8)**, LLVM `-O3` **`0.78 ms` (`3.3x` faster than V8)**
 - Cross-function prime sieve (`isPrime` + `Math.sqrt` + `break`/`continue`): `3.88 ms -> 0.00388 ms` (**`999x–1,785x`**, 726B `.wasm`)
-- `Float64Array` vector dot product (`dot(256)` in linear memory): `9.80 ms -> 0.00276 ms` (**`3,552x–5,017x`**, 448B `.wasm`)
+- `Float64Array` vector dot product (`dot(256)`): `9.80 ms -> 0.00276 ms` (**`3,552x–5,017x`**, 448B `.wasm`); `dot(4096)` LLVM `-O3` **`8.1 µs` (`1.46x` faster than V8 JIT `11.8 µs`)**
 - `Float32Array` ReLU+dot & `Uint8Array` XOR checksum (`reluDotF32(256)`): `6.86 ms -> 0.00353 ms` (**`1,942x`**, 435B `.wasm`)
 
 ## TypeScript Embedding SDK

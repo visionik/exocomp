@@ -512,6 +512,39 @@ impl {
       expCount += 1
     }
 
+    // Check if the entire top-level script body can also compile to exported `__exo_main(): f64`!
+    mainPlan = guard.analyzeMainScript(ast, tbl)
+    hasMain = mainPlan.eligible
+    if hasMain {
+      mainIdx = expCount
+      typeBodies.push(96) // 0x60 func () -> f64
+      pushUleb(typeBodies, 0)
+      typeBodies.push(1)
+      typeBodies.push(VAL_F64)
+
+      pushStr(expBodies, "__exo_main")
+      expBodies.push(0)
+      pushUleb(expBodies, mainIdx)
+
+      extraF64m = mainPlan.localCount + 2
+      tmpSlotM = mainPlan.localCount
+      fnBodyM = u8[](cap: 128)
+      fnBodyM.push(1)
+      pushUleb(fnBodyM, extraF64m)
+      fnBodyM.push(VAL_F64)
+      for i in 0..rootLen {
+        stmt = ast.children[rootOff + i]
+        sk = ast.kind[stmt]
+        if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY) { continue }
+        emitStmt(ast, tbl, mainPlan, mainIdx, stmt, fnBodyM, tmpSlotM, tmpSlotM + 2, 0, 0)
+      }
+      pushF64Const(fnBodyM, 0, 0)
+      fnBodyM.push(11)
+      pushUleb(codeBodies, fnBodyM.len)
+      for bi in 0..fnBodyM.len { codeBodies.push(fnBodyM[bi]) }
+      expCount += 1
+    }
+
     // Assemble final WebAssembly 1.0 binary
     wasm = u8[](cap: 96 + typeBodies.len + expBodies.len + codeBodies.len)
     wasm.push(0); wasm.push(97); wasm.push(115); wasm.push(109)
@@ -548,7 +581,9 @@ impl {
 
     hexOut = bytesToHex(wasm)
     sb = str.builder(cap: 256 + hexOut.len)
-    sb.push("{\"status\":\"completed\",\"target\":\"wasm\",\"usesMemory\":")
+    sb.push("{\"status\":\"completed\",\"target\":\"wasm\",\"hasMain\":")
+    sb.push(hasMain ? "true" : "false")
+    sb.push(",\"usesMemory\":")
     sb.push(anyMemory ? "true" : "false")
     sb.push(",\"exported\":[")
     sb.push(exportedJson.str())

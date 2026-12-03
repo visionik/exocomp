@@ -73,6 +73,25 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     assert.equal(denied.kind, "UnauthorizedTool");
     assert.deepEqual(denied.deniedTools, ["admin.dropDb"]);
     assert.equal(executed, false, "No host tool may run if static capability audit fails!");
+
+    // 5. Hybrid Tier 1 AOT + Sound Tier 0 fallback (`evalHybrid`)
+    const hybNum = await sb.evalHybrid(`
+      function fib(n: number): number { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
+      return fib(22);
+    `);
+    assert.equal(hybNum.status, "completed");
+    assert.equal(hybNum.tier, 1);
+    assert.equal(hybNum.value, 17711);
+    assert.ok((hybNum.aotBytes ?? 0) > 64);
+
+    const hybDyn = await sb.evalHybrid(`const o = { msg: "hello" }; return o.msg + "!";`);
+    assert.equal(hybDyn.status, "completed");
+    assert.equal(hybDyn.tier, 0);
+    assert.equal(hybDyn.value, "hello!");
+
+    const hybBad = await sb.evalHybrid(`eval("1+1")`);
+    assert.equal(hybBad.status, "rejected");
+    assert.equal(hybBad.kind, "ForbiddenConstruct");
   } finally {
     sb.close();
   }
