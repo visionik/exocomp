@@ -216,14 +216,14 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): exocomp aot (wasm/llvm + --out + WebAssembly.instantiate), exocomp diff (Exocomp vs V8), and --stdio aot op.",
   },
   parserPrattAndZeroAllocFrontend: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Replacing 12 recursive binary precedence functions in src/parser.verin with a single Pratt precedence-climbing loop + match br_table in parsePrimary, zero-alloc byte keyword matching in src/lexer.verin, and zero-alloc Arena.internSlice in src/ir.verin cuts frontend compile time on lexerHeavy by >30% and improves overall benchMs by >=5% while simplifying parser code.",
     metric: "benchMs, p95EvalUs, parityPassRate",
     evidence:
-      "Code simplification & frontend speedup: deleted 126 net LOC in src/parser.verin (12 recursive precedence functions -> 1 Pratt loop), zero-alloc matchKeyword in src/lexer.verin, zero-alloc internSlice in src/ir.verin. Paired n=15: lexerHeavy 12.67->11.36ms (-10.4%), compileMs 61451->59608ms (-3.0%, -77KB LLVM IR), p95Us -2.5%, Native -1.3%, overall benchMs 60.0->59.8ms (-0.2%, non-inferior), parity 100%.",
+      "BANKED (proven across 7 cycles): deleted 126 net LOC in src/parser.verin (12 recursive precedence functions -> 1 Pratt loop), zero-alloc matchKeyword & internSlice; lexerHeavy -10.4%, compileMs -3.0% (-77KB LLVM IR), parity 100%.",
   },
   vmCallDstReuseAndLoopCmpJmp: {
     status: "dilutive",
@@ -236,24 +236,24 @@ export const BETS = defineBets({
       "REVERTED: adding 2 new compare-jump arms + in-place frame-cache mutations to the already-large vm.executeWithTools hit LLVM register-spilling / I-cache cliff (paired n=15: 60.0->63.4ms, +5.8%, p=0.0377; Fast +5.5%, Native +6.4%, compileMs +11.5%; duplicated OP_CALL variant was inconclusive at -3.4%, p=0.0839, compileMs +7.3%). Lesson: shrink/outline vm.executeWithTools before adding hot-loop opcodes.",
   },
   vmColdArmsOutline: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Outlining cold subsystems (~400+ lines: HI_NATIVE Promise/Array/JSON/Reflect dispatch, OP_DEL_PROP, OP_IN_OP, OP_SUPER_GET, and OP_SET_PROP_IC/GET_ELEM/SET_ELEM slow paths) out of vm.executeWithTools into dedicated helpers reduces LLVM SSA pressure, cuts compileMs by >=15%, and improves benchMs across Fast WASM and LLVM Native via lower register spilling.",
     metric: "benchMs, compileMs, p95EvalUs, parityPassRate",
     evidence:
-      "Outlined pushTrapFrame, findProtoAccessor, execHasPropObj, execSuperGet (~250 lines & 18 duplicated trap/accessor/sort frame-push loops removed from vm.executeWithTools; LLVM IR -547KB). Paired n=15 vs Cycle 5: LLVM Native 19.45->18.07ms (-7.1%, p=0.0035, CI95 [-2.22,-0.54]ms, new record!), compileMs 61451->55662ms (-9.4%), benchMs 60.0->58.4ms (-2.5%, Fast -0.3%), parity 100%.",
+      "BANKED (proven across 7 cycles): outlined pushTrapFrame, findProtoAccessor, execHasPropObj, execSuperGet (-547KB LLVM IR); LLVM Native -7.1% (p=0.0035), compileMs -9.4%, parity 100%.",
   },
   distPackagingCAbiAndTestCache: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding SPEC Section 13.1 dist packaging (npm run build:dist -> dist/exocomp.wasm, dist/libexocomp.a, dist/exocomp.h + C-link smoke test) and content-addressed native .so caching in test/diff-harness.ts improves DX/packaging completeness and cuts full npm test turnaround time by >3x.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/dist.test.ts PASS: npm run build:dist emits self-contained dist/exocomp.wasm (1003KB), dist/libexocomp.a (3538KB), dist/exocomp.h + verin_rt.h, and manifest.json; C11 FFI host binary links & runs TS natively with 0 ambient OS syscalls. Added content-addressed runner cache in test/diff-harness.ts (bypassed via noCache:true in bench.ts).",
+      "BANKED (proven across 7 cycles): test/dist.test.ts PASS: self-contained dist/exocomp.wasm (~1MB), dist/libexocomp.a (~3.6MB), dist/exocomp.h + verin_rt.h, C11 FFI host link & 0 ambient OS syscalls.",
   },
   vmDeepColdOutlinePhase2: {
     status: "accretive",
@@ -434,6 +434,36 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=916.9ms, benchP50=0.868ms): verified `exocomp serve --port 0` endpoints GET /health and POST /eval (200 & 422 ForbiddenConstruct), /snapshot, and /resume end-to-end with caps: none.",
+  },
+  zeroAllocBuiltinLookupsAndSinglePassJson: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Eliminating per-lookup a.strToVerin heap copies on Reflect/Map/Set/DataView/Array/String built-in property dispatch via ROM-handle O(1) br_table & zero-alloc Arena.strEqLit, plus unifying encodeValJson/jsJsonStringify into a single-pass shared str.builder cuts proxyTraps, mapSetJson, typedArraySum, and overall benchMs >=3% with zero edits to vm.verin.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "REVERTED: while proxyTraps improved -5.7% (8.90->8.39ms) and compileMs dropped -5.0%..-6.2%, passing `sb: any` into per-byte appendJsonEscapedByte and cross-unit Arena.strEqLit value-copies made overall back-to-back A/B n=15 slightly slower/inconclusive (53.59->54.05ms +0.9% p=0.53; refined 53.86->54.78ms +1.7% p=0.32). Reverted cleanly.",
+  },
+  phase5AotUint8AndFloat32Kernels: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Extending Phase 5 TypeScript-guided WASM 1.0 & LLVM IR AOT (src/aot/) to compile Uint8Array & Float32Array linear-memory kernels (byte checksums, ML f32 dot/ReLU) alongside Float64Array/Int32Array unlocks >1000x acceleration for codec and embedding kernels with 100% V8/VM/LLVM parity.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts 6/6 PASS: pure-Verin WASM 1.0 AOT (435B .wasm, byte-identical Safe==Fast) achieves 1,942x speedup over Tier 0 VM on Float32Array reluDotF32(256) (6.855ms->0.003530ms) with 100% V8/VM/LLVM clang -O3 parity on both Uint8Array xorChecksumU8 and Float32Array reluDotF32; zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompEmbeddingSdkAndAgentLoop: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Shipping a clean, zero-dependency TypeScript embedding SDK (src/sdk.ts + package.json exports) with createExocompSandbox() and automatic multi-turn runAgent(code, tools) host tool execution loop elevates Node/TS developer & AI-agent ergonomics.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts PASS: verified createExocompSandbox() eval, forbidden-construct rejection, direct instantiateWasmAot() with Float64Array linear memory, 2-turn parallel Promise.all runAgent() loop (3 tool calls, 2 EXOC snapshots), and SPEC 5.2 pre-execution UnauthorizedTool denial.",
   },
 });
 

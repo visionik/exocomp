@@ -1,0 +1,79 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createExocompSandbox } from "../src/sdk.ts";
+
+test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel runAgent with SPEC 5.2 capability gate", async () => {
+  const sb = await createExocompSandbox({ engine: "fast" });
+  try {
+    // 1. Direct strict-TS eval + forbidden construct rejection
+    const r1 = sb.eval("const fib = (n: number): number => n <= 1 ? n : fib(n - 1) + fib(n - 2); return fib(10);");
+    assert.equal(r1.status, "completed");
+    assert.equal(r1.value, 55);
+
+    const rBad = sb.eval("eval('1 + 1')");
+    assert.equal(rBad.status, "rejected");
+    assert.equal(rBad.kind, "ForbiddenConstruct");
+
+    // 2. Direct Phase 5 WASM AOT instantiation (including Float64Array linear memory!)
+    const aot = await sb.instantiateWasmAot(`
+      function sumSq(xs: Float64Array, n: number): number {
+        let s: number = 0;
+        for (let i: number = 0; i < n; i++) s += xs[i] * xs[i];
+        return s;
+      }
+    `);
+    assert.ok(aot.memory instanceof WebAssembly.Memory);
+    const f64 = new Float64Array(aot.memory.buffer, 0, 4);
+    f64.set([1, 2, 3, 4]);
+    assert.equal(aot.exports.sumSq(0, 4), 30);
+
+    // 3. Automatic multi-turn Code Mode `runAgent` with SPEC 5.3.2 parallel Promise.all batching
+    const callLog: string[] = [];
+    const agentCode = `
+      const [price, tax] = await Promise.all([
+        tools.pricing.getBase("SKU-1"),
+        tools.pricing.getTaxRate("CA"),
+      ]);
+      const receipt = await tools.ledger.record(price * (1 + tax));
+      return { total: price * (1 + tax), receipt };
+    `;
+    const agentRes = await sb.runAgent(agentCode, {
+      "pricing.getBase": async (sku: string) => {
+        callLog.push(`base:${sku}`);
+        return 100;
+      },
+      "pricing.getTaxRate": async (region: string) => {
+        callLog.push(`tax:${region}`);
+        return 0.08;
+      },
+      "ledger.record": async (amount: number) => {
+        callLog.push(`rec:${amount}`);
+        return `OK-${amount}`;
+      },
+    });
+    assert.equal(agentRes.status, "completed");
+    assert.equal(agentRes.turns, 2);
+    assert.equal(agentRes.toolCalls, 3);
+    assert.equal(agentRes.snapshots.length, 2);
+    assert.deepEqual(agentRes.value, { total: 108, receipt: "OK-108" });
+    assert.deepEqual(callLog, ["base:SKU-1", "tax:CA", "rec:108"]);
+
+    // 4. SPEC 5.2 pre-execution static capability gate denies unauthorized tools BEFORE executing!
+    let executed = false;
+    const denied = await sb.runAgent(
+      `const x = await tools.safe.ping(); const y = await tools.admin.dropDb(); return [x, y];`,
+      {
+        "safe.ping": () => {
+          executed = true;
+          return "pong";
+        },
+      },
+    );
+    assert.equal(denied.status, "rejected");
+    assert.equal(denied.kind, "UnauthorizedTool");
+    assert.deepEqual(denied.deniedTools, ["admin.dropDb"]);
+    assert.equal(executed, false, "No host tool may run if static capability audit fails!");
+  } finally {
+    sb.close();
+  }
+});

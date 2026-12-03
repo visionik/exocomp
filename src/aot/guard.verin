@@ -11,6 +11,8 @@ interface {
   const VT_F64: int = 0
   const VT_F64_ARR: int = 1
   const VT_I32_ARR: int = 2
+  const VT_U8_ARR: int = 3
+  const VT_F32_ARR: int = 4
 
   // Supported native hardware Math.* intrinsics (lowered to WASM f64.* & LLVM intrinsics)
   const MATH_NONE: int = 0
@@ -118,6 +120,8 @@ impl {
           if tn != parser.NO_NODE {
             if astNameEqStr(ast, tn, "Float64Array") { return VT_F64_ARR }
             if astNameEqStr(ast, tn, "Int32Array") { return VT_I32_ARR }
+            if astNameEqStr(ast, tn, "Uint8Array") { return VT_U8_ARR }
+            if astNameEqStr(ast, tn, "Float32Array") { return VT_F32_ARR }
           }
         }
         return -1
@@ -205,7 +209,7 @@ impl {
     sl = resolveSlotList(ast, vars, ast.a[objN])
     if sl < 0 { return false }
     vt = vTypes[sl]
-    if vt != VT_F64_ARR && vt != VT_I32_ARR { return false }
+    if vt < VT_F64_ARR || vt > VT_F32_ARR { return false }
     return checkExpr(ast, tbl, ast.b[memNode], vars, vTypes, depth + 1)
   }
 
