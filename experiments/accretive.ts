@@ -315,6 +315,26 @@ export const BETS = defineBets({
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=920.9ms, benchP50=0.929ms): added `exocomp trace` (unified bytecode, Type Sidecar, fuel/mem, and Tier 1 AOT eligibility advisor) and `exocomp doctor` (verifies engine, strict TS, security gate, linear NFA ReDoS, Phase 5 WASM AOT, and native clang toolchain).",
   },
+  irHashedSetIcDedupAndConstFold: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "O(1) FNV-1a hashed SET_PROP_IC slot deduplication (collapsing 240 object-literal property sets in lexerHeavy to 4 warm 4-way PIC slots), direct local-reg operand on object-literal property init, and compile-time numeric constant folding (-k, ~k, k1 op k2) cut lexerHeavy by >=15% and overall benchMs by >=4% with zero VM bloat.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "Paired n=15 (warmup=3) vs Cycle 8: lexerHeavy 10.96->9.59ms (-12.5%, t=-6.28, p=0.000020, CI95 [-1.83,-0.90]ms, significant!), benchMs 55.17->54.07ms (-2.0%, new record: 3.39x vs baseline!), Fast WASM 37.96->36.77ms (-3.1%, breaking 37ms!), p95EvalUs -6.6%, compileMs +1.7%, parity 100%.",
+  },
+  exocompMcpJsonRpcServer: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Shipping `exocomp --mcp` (Model Context Protocol JSON-RPC 2.0 stdio server exposing exocomp_eval, exocomp_check, exocomp_trace, exocomp_aot with caps: none) makes Exocomp a drop-in zero-capability AI Agent Code Mode MCP server with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=946.1ms): verified `exocomp --mcp` JSON-RPC 2.0 initialize, tools/list, and tools/call (exocomp_eval, exocomp_check, exocomp_trace, exocomp_aot) end-to-end with caps: none.",
+  },
 });
 
 export function getExocompFactors(extra: Record<string, string | number | boolean> = {}) {

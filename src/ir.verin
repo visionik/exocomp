@@ -62,6 +62,7 @@ impl {
     // Deferred IC key AST nameIds & kind (0=GET, 1=SET) (materialized into Arena at end of compile)
     icNameIds: u32[]
     icKind: u8[]
+    icSetBuckets: u32[]
     // Synthetic string literals added by compiler (e.g. "prototype")
     synStrBytes: u8[]
     synStrOff: u32[]
@@ -214,8 +215,50 @@ impl {
     return s1 == s2
   }
 
+  pure fn rawNameHash(ctx: CompCtx, nameId: int): int {
+    h = 2166136261
+    if nameId < SYN_STR_BIT {
+      o = ctx.ast.nameOff[nameId]
+      n = ctx.ast.nameLen[nameId]
+      for i in 0..n {
+        h = h.xor(ctx.ast.nameBytes[o + i])
+        h = (h * 16777619).and(4294967295)
+      }
+      return h
+    }
+    si = nameId - SYN_STR_BIT
+    o = ctx.synStrOff[si]
+    n = ctx.synStrLen[si]
+    for i in 0..n {
+      h = h.xor(ctx.synStrBytes[o + i])
+      h = (h * 16777619).and(4294967295)
+    }
+    return h
+  }
+
   fn allocIcKind(ctx: CompCtx, nameId: int, kind: int): int {
-    // Only deduplicate once we approach 8-bit `rc` IC limit (240..255) to avoid O(N^2) compile cost!
+    // O(1) FNV-1a hashed deduplication for SET_PROP_IC (kind == 1) so object-literal sets share warm 4-way PICs!
+    if kind == 1 {
+      slot = rawNameHash(ctx, nameId).and(511)
+      probes = 0
+      while probes < 64 {
+        ent = ctx.icSetBuckets[slot]
+        if ent == 0 {
+          id = ctx.icNameIds.len
+          ctx.icNameIds.push(nameId)
+          ctx.icKind.push(1)
+          ctx.icSetBuckets[slot] = id + 1
+          return id
+        }
+        cand = ent - 1
+        if rawNamesEqual(ctx, ctx.icNameIds[cand], nameId) {
+          return cand
+        }
+        slot = (slot + 1).and(511)
+        probes += 1
+      }
+    }
+    // Fallback / GET_PROP_IC overflow dedup near 8-bit `rc` IC limit (240..255)
     n = ctx.icNameIds.len
     if n >= 240 {
       for i in 0..n {
@@ -651,8 +694,11 @@ impl {
               hOp = pFlags.and(parser.NF_GETTER) != 0 ? HELPER_DEFINE_GETTER : HELPER_DEFINE_SETTER
               emitABx(ctx, bytecode.OP_NEW_CLASS, aBase, hOp, ln)
             } else {
-              vR = allocReg(ctx)
-              emitExpr(ctx, ctx.ast.c[pr], vR)
+              vR = localReg(ctx, ctx.ast.c[pr])
+              if vR < 0 {
+                vR = allocReg(ctx)
+                emitExpr(ctx, ctx.ast.c[pr], vR)
+              }
               ic = allocSetIc(ctx, ctx.ast.a[pr])
               emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, vR, ic, ln)
             }
@@ -693,9 +739,31 @@ impl {
           } else {
             emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_TRUE, 0, ln)
           }
+        } else if ctx.ast.kind[b] == parser.NK_NUM_LIT && (a == lexer.TK_MINUS || a == lexer.TK_PLUS || a == lexer.TK_TILDE) {
+          ni = ctx.ast.a[b]
+          if a == lexer.TK_MINUS {
+            // Exact IEEE-754 sign-bit flip (100% bit-exact across Safe, Fast, Native, including -0.0 & -3.75!)
+            emitLoadNumHalves(ctx, dst, ctx.ast.numHi[ni].xor(val.ROM_BIT), ctx.ast.numLo[ni], ln)
+          } else if a == lexer.TK_PLUS {
+            emitLoadNumHalves(ctx, dst, ctx.ast.numHi[ni], ctx.ast.numLo[ni], ln)
+          } else {
+            // Signed 32-bit bitwise NOT: ~x == -(toInt32(x) + 1)
+            f = f64.fromHalves(ctx.ast.numLo[ni], ctx.ast.numHi[ni])
+            iv = -(val.toInt32(f) + 1)
+            if iv >= -32768 && iv <= 32767 {
+              emitAsBx(ctx, bytecode.OP_LOAD_SMI, dst, iv, ln)
+            } else {
+              jv = val.mkSmi(iv)
+              ci = addConst(ctx, jv.hi, jv.lo)
+              emitABx(ctx, bytecode.OP_LOAD_CONST, dst, ci, ln)
+            }
+          }
         } else {
-          srcR = allocReg(ctx)
-          emitExpr(ctx, b, srcR)
+          srcR = localReg(ctx, b)
+          if srcR < 0 {
+            srcR = allocReg(ctx)
+            emitExpr(ctx, b, srcR)
+          }
           if a == lexer.TK_BANG {
             emitABC(ctx, bytecode.OP_NOT, dst, srcR, 0, ln)
           } else if a == lexer.TK_MINUS {
@@ -1895,6 +1963,7 @@ impl {
       constLo: u32[](cap: 64),
       icNameIds: u32[](cap: 64),
       icKind: u8[](cap: 64),
+      icSetBuckets: u32[512],
       synStrBytes: u8[](cap: 128),
       synStrOff: u32[](cap: 16),
       synStrLen: u32[](cap: 16),
