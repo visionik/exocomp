@@ -4024,3 +4024,101 @@ return pmax + (rmax !== rmax ? 1000 : 0);
     assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
   }
 });
+
+test("Phase 5AO: Static `arr.indexOf`/`includes`/`some`/`every` 32B/iter Early-Exit WASM SIMD + LLVM -O3 + IEEE-754 SameValueZero", async () => {
+  const QUERY_SIMD_JS = `
+const u = new Uint8Array(259);
+const iv = new Int32Array(131);
+const f32 = new Float32Array(131);
+const f64 = new Float64Array(131);
+for (let i = 0; i < u.length; i++) u[i] = i & 255;
+for (let i = 0; i < iv.length; i++) iv[i] = i * 3 - 50;
+for (let i = 0; i < f32.length; i++) f32[i] = (i - 20) * 0.5;
+for (let i = 0; i < f64.length; i++) f64[i] = (i - 10) * 0.25;
+f64[120] = NaN;
+const dense = [10, 20, 30, 40, 50, 60];
+const empty = [];
+
+let acc = 0;
+// 1. indexOf across all 5 array types (hits in SIMD, hits in scalar tail, misses, out-of-range/NaN)
+acc += u.indexOf(200);               // 200
+acc += u.indexOf(256) * 10;          // -10 (out of u8 range -> skips SIMD)
+acc += iv.indexOf(100);              // 50 (50*3-50=100)
+acc += iv.indexOf(1.5) * 10;         // -10 (fractional -> skips SIMD)
+acc += f32.indexOf(54.5);            // 129 (scalar tail hit!)
+acc += f32.indexOf(NaN) * 10;        // -10 (indexOf(NaN) === -1)
+acc += f64.indexOf(25.0);            // 110
+acc += f64.indexOf(NaN) * 10;        // -10 (indexOf(NaN) === -1)
+acc += dense.indexOf(50);            // 4
+acc += empty.indexOf(0) * 10;        // -10
+
+// 2. includes (SameValueZero: includes(NaN) === true on f64, false on u8!)
+acc += u.includes(255) ? 1 : 0;      // 1
+acc += u.includes(NaN) ? 2 : 0;      // 0
+acc += iv.includes(-50) ? 4 : 0;     // 4
+acc += f32.includes(-10.0) ? 8 : 0;  // 8
+acc += f64.includes(NaN) ? 16 : 0;   // 16 (SameValueZero NaN hit!)
+acc += dense.includes(99) ? 32 : 0;  // 0
+acc += empty.includes(0) ? 64 : 0;   // 0
+
+// 3. some & every (SIMD early-exit, flipped operands, empty-array vacuous truth, NaN comparisons!)
+const lim = 250;
+acc += u.every(x => x < 256) ? 100 : 0;        // 100 (all true)
+acc += u.every(x => x < lim) ? 200 : 0;        // 0 (early exit at 250)
+acc += u.some(x => x >= 254) ? 400 : 0;        // 400
+acc += iv.every(x => -100 <= x) ? 800 : 0;     // 800 (flipped cmp!)
+acc += iv.some(x => x > 1000) ? 1600 : 0;      // 0
+acc += f32.every(x => x >= -10) ? 3200 : 0;    // 3200
+acc += f32.some(x => 55 < x) ? 6400 : 0;       // 0 (max is 55.0)
+acc += f64.every(x => x !== 999) ? 12800 : 0;  // 12800 (NaN !== 999 is true!)
+acc += f64.every(x => x >= -100) ? 25600 : 0;  // 0 (NaN >= -100 is false!)
+acc += dense.every(x => x > 0) ? 51200 : 0;    // 51200
+acc += empty.every(x => x > 999) ? 102400 : 0; // 102400 (vacuous true!)
+acc += empty.some(x => x === 0) ? 204800 : 0;  // 0
+return acc;
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", QUERY_SIMD_JS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", QUERY_SIMD_JS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.equal(safeOut.mainSimd, true, "indexOf/includes/some/every must emit 128-bit WASM SIMD");
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const wMain = (instance.exports as Record<string, () => number>).__exo_main;
+  const v8Res = new Function(`"use strict";\n${QUERY_SIMD_JS}`)();
+  assert.equal(wMain(), v8Res);
+  assert.equal(wMain(), v8Res);
+
+  const vmEnv = JSON.parse(String(fastM.view("evalJs", QUERY_SIMD_JS, 1_500_000, 8 * 1024 * 1024)));
+  assert.equal(vmEnv.status, "completed");
+  assert.equal(vmEnv.value, v8Res);
+
+  // LLVM IR parity (opt -passes=verify + clang -O3 native)
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", QUERY_SIMD_JS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  assert.equal(llOut.hasMain, true);
+  const llPath = join(tmpDir, "c49_query.ll");
+  const drvPath = join(tmpDir, "c49_query.c");
+  const binPath = join(tmpDir, "c49_query.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void){ printf("%.0f\\n", exo_aot___exo_main()); return 0; }\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  assert.equal(Number(execFileSync(binPath, { encoding: "utf8" }).trim()), v8Res);
+
+  // Negative soundness guards: returning boolean includes/some/every directly, 2-arg indexOf, impure/self-ref predicate MUST fall back!
+  const negQryCases: Array<[string, string]> = [
+    ["retBoolIncludes", `const a = [1, 2, 3]; return a.includes(2);`],
+    ["retBoolSome", `const a = [1, 2, 3]; return a.some(x => x > 1);`],
+    ["retBoolEvery", `const a = [1, 2, 3]; return a.every(x => x > 0);`],
+    ["twoArgIndexOf", `const a = [1, 2, 1]; return a.indexOf(1, 1);`],
+    ["selfRefPred", `const a = [1, 2, 3]; return a.some(x => x === x) ? 1 : 0;`],
+    ["impurePredCall", `function f(n) { return n; } const a = [1, 2, 3]; return a.some(x => x > f(1)) ? 1 : 0;`],
+  ];
+  for (const [label, src] of negQryCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed");
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
+  }
+});

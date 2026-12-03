@@ -301,6 +301,69 @@ impl {
         sb.push("  "); sb.push(resR); sb.push(" = load double, ptr "); sb.push(slotPtr(accSlR)); sb.push("\n")
         return resR
       }
+      qOp = guard.matchArrayQuery(ast, nodeId, plan.varNameIds, plan.varStaticLen)
+      if qOp != guard.QRY_NONE {
+        resSlQ = guard.resolveReduceAccSlot(plan, nodeId)
+        idxSlQ = guard.resolveReduceIdxSlot(plan, nodeId)
+        arrSlQ = guard.resolveVarSlot(ast, plan, ast.a[ast.a[a]])
+        sLenQ = plan.varStaticLen[arrSlQ]
+        vtQ = plan.varTypes[arrSlQ]
+        elemTyQ = vtQ == guard.VT_F64_ARR ? "double" : (vtQ == guard.VT_I32_ARR ? "i32" : (vtQ == guard.VT_U8_ARR ? "i8" : "float"))
+        arrPtrQ = arrSlQ < plan.paramCount ? paramReg(arrSlQ) : slotPtr(arrSlQ)
+        cmpOpQ = guard.queryPredOp(ast, nodeId)
+        rhsV = emitExpr(ast, tbl, plan, guard.queryPredRhs(ast, nodeId), sb, st, usedMath)
+        defRes = qOp == guard.QRY_INDEX_OF ? "-1.000000e+00" : (qOp == guard.QRY_EVERY ? "1.000000e+00" : "0.000000e+00")
+        sb.push("  store double "); sb.push(defRes); sb.push(", ptr "); sb.push(slotPtr(resSlQ)); sb.push("\n")
+        sb.push("  store double 0.000000e+00, ptr "); sb.push(slotPtr(idxSlQ)); sb.push("\n")
+        qUid = builtins.formatNum(nextId(st) + 0.0)
+        qCond = "qry_cond_" + qUid
+        qBody = "qry_body_" + qUid
+        qHit = "qry_hit_" + qUid
+        qNext = "qry_next_" + qUid
+        qEnd = "qry_end_" + qUid
+        sb.push("  br label %"); sb.push(qCond); sb.push("\n")
+        sb.push(qCond); sb.push(":\n")
+        ivQ = reg(nextId(st)); ltQ = reg(nextId(st))
+        fLenQ = sLenQ + 0.0
+        sb.push("  "); sb.push(ivQ); sb.push(" = load double, ptr "); sb.push(slotPtr(idxSlQ)); sb.push("\n")
+        sb.push("  "); sb.push(ltQ); sb.push(" = fcmp olt double "); sb.push(ivQ); sb.push(", "); sb.push(formatF64Llvm(f64.bitsLo(fLenQ), f64.bitsHi(fLenQ))); sb.push("\n")
+        sb.push("  br i1 "); sb.push(ltQ); sb.push(", label %"); sb.push(qBody); sb.push(", label %"); sb.push(qEnd); sb.push("\n")
+        sb.push(qBody); sb.push(":\n")
+        i64Q = reg(nextId(st)); gpQ = reg(nextId(st))
+        sb.push("  "); sb.push(i64Q); sb.push(" = fptosi double "); sb.push(ivQ); sb.push(" to i64\n")
+        sb.push("  "); sb.push(gpQ); sb.push(" = getelementptr inbounds "); sb.push(elemTyQ); sb.push(", ptr "); sb.push(arrPtrQ); sb.push(", i64 "); sb.push(i64Q); sb.push("\n")
+        elQ = emitLlvmTypedLoad(vtQ, gpQ, sb, st)
+        condQ = reg(nextId(st))
+        if qOp == guard.QRY_INCLUDES {
+          eqQ = reg(nextId(st)); nanE = reg(nextId(st)); nanR = reg(nextId(st)); bothNan = reg(nextId(st))
+          sb.push("  "); sb.push(eqQ); sb.push(" = fcmp oeq double "); sb.push(elQ); sb.push(", "); sb.push(rhsV); sb.push("\n")
+          sb.push("  "); sb.push(nanE); sb.push(" = fcmp uno double "); sb.push(elQ); sb.push(", "); sb.push(elQ); sb.push("\n")
+          sb.push("  "); sb.push(nanR); sb.push(" = fcmp uno double "); sb.push(rhsV); sb.push(", "); sb.push(rhsV); sb.push("\n")
+          sb.push("  "); sb.push(bothNan); sb.push(" = and i1 "); sb.push(nanE); sb.push(", "); sb.push(nanR); sb.push("\n")
+          sb.push("  "); sb.push(condQ); sb.push(" = or i1 "); sb.push(eqQ); sb.push(", "); sb.push(bothNan); sb.push("\n")
+        } else {
+          predQ = cmpOpQ == lexer.TK_EQEQ ? "oeq" : (cmpOpQ == lexer.TK_NEQEQ ? "une" : (cmpOpQ == lexer.TK_LT ? "olt" : (cmpOpQ == lexer.TK_LE ? "ole" : (cmpOpQ == lexer.TK_GT ? "ogt" : "oge"))))
+          sb.push("  "); sb.push(condQ); sb.push(" = fcmp "); sb.push(predQ); sb.push(" double "); sb.push(elQ); sb.push(", "); sb.push(rhsV); sb.push("\n")
+        }
+        if qOp == guard.QRY_EVERY {
+          sb.push("  br i1 "); sb.push(condQ); sb.push(", label %"); sb.push(qNext); sb.push(", label %"); sb.push(qHit); sb.push("\n")
+        } else {
+          sb.push("  br i1 "); sb.push(condQ); sb.push(", label %"); sb.push(qHit); sb.push(", label %"); sb.push(qNext); sb.push("\n")
+        }
+        sb.push(qHit); sb.push(":\n")
+        hitV = qOp == guard.QRY_INDEX_OF ? ivQ : (qOp == guard.QRY_EVERY ? "0.000000e+00" : "1.000000e+00")
+        sb.push("  store double "); sb.push(hitV); sb.push(", ptr "); sb.push(slotPtr(resSlQ)); sb.push("\n")
+        sb.push("  br label %"); sb.push(qEnd); sb.push("\n")
+        sb.push(qNext); sb.push(":\n")
+        nxtQ = reg(nextId(st))
+        sb.push("  "); sb.push(nxtQ); sb.push(" = fadd double "); sb.push(ivQ); sb.push(", 1.000000e+00\n")
+        sb.push("  store double "); sb.push(nxtQ); sb.push(", ptr "); sb.push(slotPtr(idxSlQ)); sb.push("\n")
+        sb.push("  br label %"); sb.push(qCond); sb.push("\n")
+        sb.push(qEnd); sb.push(":\n")
+        outQ = reg(nextId(st))
+        sb.push("  "); sb.push(outQ); sb.push(" = load double, ptr "); sb.push(slotPtr(resSlQ)); sb.push("\n")
+        return outQ
+      }
       mathOp = guard.matchMathIntrinsic(ast, a, c, plan.varNameIds)
       if mathOp != guard.MATH_NONE {
         if (mathOp != guard.MATH_POW) { usedMath[mathOp] = 1 }

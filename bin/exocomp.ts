@@ -349,6 +349,78 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
       const code = String(req.code ?? "");
       const report = explainCode(eng, code);
       process.stdout.write(JSON.stringify({ id, ok: report.status === "completed", ...report }) + "\n");
+    } else if (op === "profile") {
+      const pCode = String(req.code ?? "");
+      const pIters = Math.max(1, Math.min(50, Number(req.iters ?? 5)));
+      const fuel = Number(req.fuel ?? defaultFuel);
+      const maxMem = Number(req.maxMem ?? defaultMaxMem);
+      const rep = explainCode(eng, pCode) as any;
+      if (rep.status !== "completed") {
+        process.stdout.write(JSON.stringify({ id, ok: false, ...rep }) + "\n");
+      } else {
+        const med = (xs: number[]) => {
+          const s = [...xs].sort((a, b) => a - b);
+          return s[Math.floor(s.length / 2)] ?? 0;
+        };
+        const tc0 = performance.now();
+        const vmEnv = eng.evalJs(pCode, fuel, maxMem);
+        const t0Cold = performance.now() - tc0;
+        const t0s: number[] = [];
+        if (vmEnv.status === "completed") {
+          for (let k = 0; k < pIters; k++) {
+            const s0 = performance.now();
+            eng.evalJs(pCode, fuel, maxMem);
+            t0s.push(performance.now() - s0);
+          }
+        }
+        const t0Med = t0s.length > 0 ? med(t0s) : t0Cold;
+        let tier1: any = { eligible: false, simd: false, wasmBytes: rep.wasmBytes ?? 0 };
+        if (rep.hasMain) {
+          const ac0 = performance.now();
+          const aot = eng.aotCompileJs(pCode, "wasm");
+          const { instance } = await WebAssembly.instantiate(Buffer.from(String(aot.wasmHex), "hex"));
+          const compileMs = performance.now() - ac0;
+          const mainFn = (instance.exports as Record<string, () => number>).__exo_main;
+          const val = mainFn();
+          const reps = 20;
+          const t1s: number[] = [];
+          for (let k = 0; k < pIters; k++) {
+            const s1 = performance.now();
+            for (let r = 0; r < reps; r++) mainFn();
+            t1s.push((performance.now() - s1) / reps);
+          }
+          const t1Med = med(t1s);
+          tier1 = {
+            eligible: true,
+            simd: Boolean(rep.mainSimd),
+            wasmBytes: Number(aot.wasmBytes ?? 0),
+            compileMs: Number(compileMs.toFixed(3)),
+            medianMs: Number(t1Med.toFixed(5)),
+            speedupVsTier0: t1Med > 0 ? Number((t0Med / t1Med).toFixed(2)) : undefined,
+            value: Object.is(val, -0) ? 0 : val,
+          };
+        }
+        process.stdout.write(
+          JSON.stringify({
+            id,
+            ok: vmEnv.status === "completed",
+            status: vmEnv.status,
+            engine: mode,
+            caps: "none",
+            iters: pIters,
+            value: vmEnv.value,
+            tools: rep.tools,
+            bytecode: rep.bytecode,
+            tier0: {
+              coldMs: Number(t0Cold.toFixed(3)),
+              medianMs: Number(t0Med.toFixed(3)),
+              fuelUsed: vmEnv.fuelUsed ?? 0,
+              memBytes: vmEnv.memBytes ?? 0,
+            },
+            tier1,
+          }) + "\n",
+        );
+      }
     } else if (op === "dts") {
       const code = String(req.code ?? "");
       const chk = eng.checkJs(code);

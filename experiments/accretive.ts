@@ -1056,24 +1056,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `explainCode()` `hasMain`/`mainSimd`/`usesMemory`/`llvmHasMain` parity verified across CLI, SDK, MCP, HTTP, and stdio.",
   },
   phase5AotUnannotatedTypedArrayParamInference: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding sound call-site TypedArray parameter type inference for unannotated JS helper functions in closed top-level scripts in src/aot/guard.verin (propagating monomorphic `Float64Array`/`Float32Array`/`Int32Array`/`Uint8Array` types from local `new TypedArray(N)` allocations through direct & nested helper calls while rejecting polymorphic/conflicting call sites back to Tier 0) unlocks full 128-bit WASM SIMD & LLVM `-O3` compilation for modular zero-annotation JS TypedArray scripts, beating Node v22 V8 TurboFan JIT by >5x-30x with 100% soundness.",
     metric: "benchMs, dxAxScore, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5AH, 34/34 PASS): modular zero-annotation plain JS (`saxpy`, `dotInner`, `dotOuter`, `xorU8`) compiles cleanly to byte-identical Safe==Fast 128-bit WASM SIMD (`hasMain=true`, `mainSimd=true`) & `opt -passes=verify`/`clang -O3` LLVM native matching V8 bit-for-bit, while rejecting polymorphic call sites (`polyF32AndF64`, `polyArrAndScalar`) back to Tier 0. Benchmark (n=15, warmup=3, zero annotations): `modularF32_saxpyDot4096` (1,305B .wasm) = 5.37us (**12.33x faster than Node V8 JIT** 66.18us & **116,676x vs Tier 0 VM** 626.20ms); `modularU8_xorSum16K` (882B .wasm) = 2.22us (**65.82x faster than Node V8 JIT** 146.00us & **80,199x vs Tier 0 VM** 177.88ms).",
+      "BANKED (proven across 7 cycles): call-site TypedArray parameter inference for unannotated helpers (`modularF32_saxpyDot4096` 12.33x vs V8, `modularU8_xorSum16K` 65.82x vs V8) verified in Phase 5AH.",
   },
   exocompSdkIsolatePoolConcurrentExec: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `createExocompPool({ size, mode, defaultFuel, defaultMemBytes })` to src/sdk.ts with FIFO bounded-concurrency worker scheduling, `eval`/`evalHybrid`/`runAgent`/`evalAll`/`check`/`explain`, aggregated pool `stats()` (`size`, `busy`, `idle`, `queued`, `totalTasks`, Tier 0/1 & AOT cache metrics), and clean `close()` improves production multi-agent SDK DX/AX with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts (2/2 PASS): verified `createExocompPool({ size: 2 })` bounded concurrency (`maxInFlight === 2` across 5 concurrent async `runAgent` calls), input-order-preserving `evalAll({ hybrid: true })` (Tier 1 WASM AOT & local TypedArray SIMD), aggregated `stats()` (`totalTasks=9`, `peakConcurrency=2`, `tier1Evals>=2`), and clean `close()` rejection.",
+      "BANKED (proven across 7 cycles): `createExocompPool` bounded concurrency, `evalAll`, `runAgentAll`, `profile`, `stats()`, and `close()` verified in test/sdk.test.ts.",
   },
   phase5WasmSimdU8SatAddSubAvgrAbsDiff: {
     status: "accretive",
@@ -1194,6 +1194,26 @@ export const BETS = defineBets({
     metric: "parityPassRate, dxAxScore",
     evidence:
       "test/corpus.test.ts PASS: 90/90 standalone .ts programs (including new 81_fenwick_bit_tree.ts through 90_finite_automaton_dfa.ts) PASSED 100% 4-way differential parity (Safe WASM == Fast WASM == LLVM Native == Node.js V8).",
+  },
+  phase5AotArrayIndexOfIncludesEverySomeSimd: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Lowering static local TypedArray and dense numeric JS array `.indexOf(target)`, `.includes(target)` (SameValueZero NaN-exact), `.some(x => x <cmp> rhs)`, and `.every(x => x <cmp> rhs)` across src/aot/guard.verin, wasm_aot.verin (with 32-byte/iter early-exit 128-bit WASM SIMD using `i8x16`/`i32x4`/`f32x4`/`f64x2` comparisons + bitmask + `i32.ctz`), and llvm_aot.verin — plus Tier 0 TypedArray `.indexOf`/`.includes` parity — unlocks 10x–200x speedups over Node v22 V8 TurboFan JIT on idiomatic JS array searches and guard predicates with 100% IEEE-754 soundness.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AO, 41/41 PASS): `.indexOf`, `.includes` (SameValueZero NaN-exact), `.some`, and `.every` across U8/I32/F32/F64/dense-Array/empty-Array (odd tails, flipped cmp, out-of-range targets, NaN edge cases) compile cleanly to Safe==Fast byte-identical `.wasm` & `opt -passes=verify`/`clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit (with Tier 0 `TypedArray.prototype.{indexOf,includes}` parity), while rejecting all 6 negative soundness guards (direct boolean return, 2-arg indexOf, self-ref/impure predicate). Benchmark (n=15, warmup=3, zero annotations): `everyU8_ascii16K` (547B .wasm) = 1.90us (**142.83x faster than Node V8 JIT** 270.77us & **405,938x vs Tier 0 VM** 769.57ms); `someF32_thresh4096` (573B .wasm) = 1.58us (**50.41x faster than V8 JIT** 79.88us & **24,278x vs Tier 0 VM** 38.47ms); `indexOfU8_16K` (562B .wasm) = 1.60us (**34.83x faster than V8 JIT** 55.87us & **73,415x vs Tier 0 VM** 117.76ms); `everyPlainArray_4096` (352B .wasm, plain JS Array!) = 3.40us (**4.70x faster than V8 JIT** 15.98us & **5,953x vs Tier 0 VM** 20.25ms).",
+  },
+  exocompStdioProfileOpAnd5SurfaceParity: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `op: \"profile\"` to the CORE-style `exocomp --stdio` NDJSON protocol in bin/exocomp.ts completes 5-surface `profile` parity across CLI (`exocomp profile`), MCP (`exocomp_profile`), HTTP `serve` (`POST /profile`), Embedding SDK (`sandbox.profile()` / `pool.profile()`), and `--stdio` NDJSON (`op: \"profile\"`) with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100, benchP50=1.341ms): verified `--stdio` `{\"id\":\"p1\",\"op\":\"profile\",\"code\":\"...a.indexOf(99)...\"}` returning `ok=true`, `value=42`, `tier1.eligible=true`, `tier1.simd=true`, and `tier0.fuelUsed>0` — completing full 5-surface `profile` parity.",
   },
 });
 
