@@ -24,6 +24,8 @@ impl {
   const SIMD_DOT: int = 1
   const SIMD_SUM: int = 2
   const SIMD_SAXPY: int = 3
+  const SIMD_VEC_ADD: int = 4
+  const SIMD_VEC_SCALE: int = 5
 
   struct SimdLoopPlan {
     kind: int
@@ -453,40 +455,77 @@ impl {
     accLhs = ast.b[asgn]
     if (accLhs == parser.NO_NODE) { return none }
 
-    // Pattern 3: SAXPY transform `y[i] += alpha * x[i]` or `y[i] = y[i] + alpha * x[i]` (Float64Array)
+    // Patterns 3/4/5: In-place Float64Array / Float32Array vector transforms:
+    //   - SAXPY:     y[i] += alpha * x[i]  (or y[i] = y[i] + alpha * x[i])
+    //   - VEC_ADD:   y[i] += x[i]          (or y[i] = y[i] + x[i])
+    //   - VEC_SCALE: y[i] *= alpha         (or y[i] = y[i] * alpha)
     if ast.kind[accLhs] == parser.NK_MEMBER {
       ySl = matchArrElem(ast, plan, accLhs, idxSlot)
-      if (ySl < 0 || plan.varTypes[ySl] != guard.VT_F64_ARR) { return none }
-      mulNode = parser.NO_NODE
-      if ast.a[asgn] == lexer.TK_PLUSEQ {
-        mulNode = ast.c[asgn]
-      } else if ast.a[asgn] == lexer.TK_ASSIGN {
+      if (ySl < 0) { return none }
+      yTy = plan.varTypes[ySl]
+      if (yTy != guard.VT_F64_ARR && yTy != guard.VT_F32_ARR) { return none }
+      opA = ast.a[asgn]
+
+      // Pattern 5: y[i] *= alpha  or  y[i] = y[i] * alpha
+      if opA == lexer.TK_STAREQ {
+        scN = ast.c[asgn]
+        if (scN == parser.NO_NODE || ast.kind[scN] != parser.NK_IDENT) { return none }
+        scSl = guard.resolveVarSlot(ast, plan, ast.a[scN])
+        if (scSl < 0 || scSl == idxSlot || plan.varTypes[scSl] != guard.VT_F64) { return none }
+        return SimdLoopPlan { kind: SIMD_VEC_SCALE, arrTy: yTy, idxSlot: idxSlot, accSlot: scSl, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode }
+      }
+      if opA == lexer.TK_ASSIGN && ast.kind[ast.c[asgn]] == parser.NK_BINARY && ast.a[ast.c[asgn]] == lexer.TK_STAR {
+        mulR = ast.c[asgn]
+        scN = parser.NO_NODE
+        if matchArrElem(ast, plan, ast.b[mulR], idxSlot) == ySl { scN = ast.c[mulR] }
+        else if matchArrElem(ast, plan, ast.c[mulR], idxSlot) == ySl { scN = ast.b[mulR] }
+        if scN != parser.NO_NODE && ast.kind[scN] == parser.NK_IDENT {
+          scSl = guard.resolveVarSlot(ast, plan, ast.a[scN])
+          if scSl >= 0 && scSl != idxSlot && plan.varTypes[scSl] == guard.VT_F64 {
+            return SimdLoopPlan { kind: SIMD_VEC_SCALE, arrTy: yTy, idxSlot: idxSlot, accSlot: scSl, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode }
+          }
+        }
+        return none
+      }
+
+      addTerm = parser.NO_NODE
+      if opA == lexer.TK_PLUSEQ {
+        addTerm = ast.c[asgn]
+      } else if opA == lexer.TK_ASSIGN {
         rhsS = ast.c[asgn]
         if (rhsS == parser.NO_NODE || ast.kind[rhsS] != parser.NK_BINARY || ast.a[rhsS] != lexer.TK_PLUS) { return none }
         if matchArrElem(ast, plan, ast.b[rhsS], idxSlot) == ySl {
-          mulNode = ast.c[rhsS]
+          addTerm = ast.c[rhsS]
         } else if matchArrElem(ast, plan, ast.c[rhsS], idxSlot) == ySl {
-          mulNode = ast.b[rhsS]
+          addTerm = ast.b[rhsS]
         } else {
           return none
         }
       } else {
         return none
       }
-      if (mulNode == parser.NO_NODE || ast.kind[mulNode] != parser.NK_BINARY || ast.a[mulNode] != lexer.TK_STAR) { return none }
-      mL = ast.b[mulNode]
-      mR = ast.c[mulNode]
+
+      // Pattern 4: y[i] += x[i]
+      xDirect = matchArrElem(ast, plan, addTerm, idxSlot)
+      if xDirect >= 0 && plan.varTypes[xDirect] == yTy {
+        return SimdLoopPlan { kind: SIMD_VEC_ADD, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: xDirect, boundNode: boundNode }
+      }
+
+      // Pattern 3: y[i] += alpha * x[i]
+      if (addTerm == parser.NO_NODE || ast.kind[addTerm] != parser.NK_BINARY || ast.a[addTerm] != lexer.TK_STAR) { return none }
+      mL = ast.b[addTerm]
+      mR = ast.c[addTerm]
       xSl = matchArrElem(ast, plan, mR, idxSlot)
       scaleN = mL
       if xSl < 0 {
         xSl = matchArrElem(ast, plan, mL, idxSlot)
         scaleN = mR
       }
-      if (xSl < 0 || plan.varTypes[xSl] != guard.VT_F64_ARR) { return none }
+      if (xSl < 0 || plan.varTypes[xSl] != yTy) { return none }
       if (scaleN == parser.NO_NODE || ast.kind[scaleN] != parser.NK_IDENT) { return none }
       scSl = guard.resolveVarSlot(ast, plan, ast.a[scaleN])
       if (scSl < 0 || scSl == idxSlot || plan.varTypes[scSl] != guard.VT_F64) { return none }
-      return SimdLoopPlan { kind: SIMD_SAXPY, arrTy: guard.VT_F64_ARR, idxSlot: idxSlot, accSlot: scSl, arrASlot: ySl, arrBSlot: xSl, boundNode: boundNode }
+      return SimdLoopPlan { kind: SIMD_SAXPY, arrTy: yTy, idxSlot: idxSlot, accSlot: scSl, arrASlot: ySl, arrBSlot: xSl, boundNode: boundNode }
     }
 
     if (ast.kind[accLhs] != parser.NK_IDENT) { return none }
@@ -572,6 +611,15 @@ impl {
     }
   }
 
+  pure fn emitStoreF64x2(buf: u8[], byteOff: int, arrTy: int) {
+    if arrTy == guard.VT_F64_ARR {
+      buf.push(253); buf.push(11); buf.push(3); pushUleb(buf, byteOff) // v128.store align=3 offset=byteOff
+    } else {
+      buf.push(253); buf.push(94)                                                   // 0x5E f32x4.demote_f64x2_zero
+      buf.push(253); buf.push(91); buf.push(2); pushUleb(buf, byteOff); buf.push(0) // 0x5B v128.store64_lane align=2 offset=byteOff lane=0
+    }
+  }
+
   fn emitSimdReduction(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, sp: SimdLoopPlan, buf: u8[], tmpSlot: int, tmpAddrSlot: int) {
     pA = tmpAddrSlot + 1
     pB = tmpAddrSlot + 2
@@ -615,8 +663,8 @@ impl {
     buf.push(76)                                                                // i32.le_s
     buf.push(113)
 
-    if sp.kind == SIMD_SAXPY {
-      // Non-aliasing guard: (y == x) || (y + n*8 <= x) || (x + n*8 <= y)
+    if sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_ADD {
+      // Non-aliasing guard: (y == x) || (y + n*elemBytes <= x) || (x + n*elemBytes <= y)
       buf.push(32); pushUleb(buf, sp.arrASlot); buf.push(32); pushUleb(buf, sp.arrBSlot); buf.push(70) // i32.eq
       buf.push(32); pushUleb(buf, sp.arrASlot)
       buf.push(32); pushUleb(buf, nI32); buf.push(65); buf.push(shift); buf.push(116); buf.push(106)
@@ -634,38 +682,45 @@ impl {
     buf.push(32); pushUleb(buf, sp.arrASlot)
     buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(shift); buf.push(116)
     buf.push(106); buf.push(33); pushUleb(buf, pA)
-    if sp.kind == SIMD_DOT || sp.kind == SIMD_SAXPY {
+    if sp.kind == SIMD_DOT || sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_ADD {
       buf.push(32); pushUleb(buf, sp.arrBSlot)
       buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(shift); buf.push(116)
       buf.push(106); buf.push(33); pushUleb(buf, pB)
     }
 
-    if sp.kind == SIMD_SAXPY {
-      // acc0 holds vScale = f64x2.splat(alpha)
-      buf.push(32); pushUleb(buf, sp.accSlot)
-      buf.push(253); buf.push(20) // 0xFD 0x14 f64x2.splat
-      buf.push(33); pushUleb(buf, acc0)
+    if sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_ADD || sp.kind == SIMD_VEC_SCALE {
+      if sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_SCALE {
+        // acc0 holds vScale = f64x2.splat(alpha)
+        buf.push(32); pushUleb(buf, sp.accSlot)
+        buf.push(253); buf.push(20) // 0xFD 0x14 f64x2.splat
+        buf.push(33); pushUleb(buf, acc0)
+      }
 
-      // 2x-unrolled f64x2 SAXPY loop (4 doubles per iteration)
+      // 2x-unrolled f64x2 elementwise vector loop (4 elements per iteration)
       buf.push(3); buf.push(64) // loop void
-      buf.push(32); pushUleb(buf, pA)
-      emitLoadF64x2(buf, pA, 0, sp.arrTy)
-      buf.push(32); pushUleb(buf, acc0)
-      emitLoadF64x2(buf, pB, 0, sp.arrTy)
-      buf.push(253); buf.push(242); buf.push(1) // f64x2.mul
-      buf.push(253); buf.push(240); buf.push(1) // f64x2.add
-      buf.push(253); buf.push(11); buf.push(3); buf.push(0) // v128.store align=3 offset=0
-
-      buf.push(32); pushUleb(buf, pA)
-      emitLoadF64x2(buf, pA, pairBytes, sp.arrTy)
-      buf.push(32); pushUleb(buf, acc0)
-      emitLoadF64x2(buf, pB, pairBytes, sp.arrTy)
-      buf.push(253); buf.push(242); buf.push(1) // f64x2.mul
-      buf.push(253); buf.push(240); buf.push(1) // f64x2.add
-      buf.push(253); buf.push(11); buf.push(3); pushUleb(buf, pairBytes) // v128.store align=3 offset=16
+      for u in 0..2 {
+        offB = u == 0 ? 0 : pairBytes
+        buf.push(32); pushUleb(buf, pA)
+        emitLoadF64x2(buf, pA, offB, sp.arrTy)
+        if sp.kind == SIMD_VEC_SCALE {
+          buf.push(32); pushUleb(buf, acc0)
+          buf.push(253); buf.push(242); buf.push(1) // f64x2.mul
+        } else if sp.kind == SIMD_VEC_ADD {
+          emitLoadF64x2(buf, pB, offB, sp.arrTy)
+          buf.push(253); buf.push(240); buf.push(1) // f64x2.add
+        } else {
+          buf.push(32); pushUleb(buf, acc0)
+          emitLoadF64x2(buf, pB, offB, sp.arrTy)
+          buf.push(253); buf.push(242); buf.push(1) // f64x2.mul
+          buf.push(253); buf.push(240); buf.push(1) // f64x2.add
+        }
+        emitStoreF64x2(buf, offB, sp.arrTy)
+      }
 
       buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(stepBytes); buf.push(106); buf.push(33); pushUleb(buf, pA)
-      buf.push(32); pushUleb(buf, pB); buf.push(65); buf.push(stepBytes); buf.push(106); buf.push(33); pushUleb(buf, pB)
+      if sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_ADD {
+        buf.push(32); pushUleb(buf, pB); buf.push(65); buf.push(stepBytes); buf.push(106); buf.push(33); pushUleb(buf, pB)
+      }
       buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(4); buf.push(106); buf.push(34); pushUleb(buf, kI32)
       buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76) // kI32 <= nEnd
       buf.push(13); buf.push(0)                              // br_if 0

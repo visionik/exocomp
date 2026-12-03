@@ -11,7 +11,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
 import { createInterface } from "node:readline";
@@ -1507,6 +1507,49 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       });
     });
     // Keep event loop alive until SIGINT/SIGTERM
+    await new Promise(() => {});
+  } else if (cmd === "watch") {
+    const file = args[1];
+    if (!file) {
+      console.error("Error: missing file argument. Usage: exocomp watch <file.ts> [--aot] [--json]");
+      process.exit(2);
+    }
+    const targetPath = resolve(file);
+    if (!existsSync(targetPath)) {
+      console.error(`Error: file not found: ${targetPath}`);
+      process.exit(2);
+    }
+    const eng = await loadExocompEngine(mode);
+    const evalHybrid = createHybridEvaluator(eng);
+    let runSeq = 0;
+    const runOnce = async () => {
+      runSeq += 1;
+      const code = readFileSync(targetPath, "utf8");
+      const t0 = performance.now();
+      const env = useAot ? await evalHybrid(code, fuel, maxMem) : eng.evalJs(code, fuel, maxMem);
+      const dt = performance.now() - t0;
+      if (jsonOut) {
+        console.log(JSON.stringify({ run: runSeq, file: targetPath, elapsedMs: Number(dt.toFixed(2)), ...env }));
+      } else {
+        console.log(`[watch #${runSeq} ${file}] ${formatHuman(env, dt)}`);
+      }
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const watcher = watch(targetPath, () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void runOnce();
+      }, 60);
+    });
+    await runOnce();
+    const shutdown = () => {
+      if (timer) clearTimeout(timer);
+      watcher.close();
+      eng.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
     await new Promise(() => {});
   } else {
     console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);

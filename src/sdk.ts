@@ -59,12 +59,23 @@ export interface HybridEvalResult extends ExocompEnvelope {
   aotCacheHit?: boolean;
 }
 
+export interface SandboxStats {
+  totalEvals: number;
+  tier0Evals: number;
+  tier1Evals: number;
+  aotCacheHits: number;
+  aotCacheSize: number;
+  totalFuel: number;
+}
+
 export interface ExocompSandbox {
   readonly mode: "fast" | "safe";
   readonly cacheHit: boolean;
   readonly wasmBytes: number;
   eval(code: string, opts?: EvalOptions): ExocompEnvelope;
   evalHybrid(code: string, opts?: EvalOptions): Promise<HybridEvalResult>;
+  evalBatch(scripts: string[], opts?: EvalOptions & { hybrid?: boolean }): Promise<Array<ExocompEnvelope | HybridEvalResult>>;
+  stats(): SandboxStats;
   check(code: string): ExocompEnvelope;
   inspect(code: string): any;
   aot(code: string, target?: "wasm" | "llvm"): any;
@@ -87,6 +98,11 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
     | { kind: "tier0" };
   const hybridCache = new Map<string, CachedHybridEntry>();
   const HYBRID_CACHE_MAX = 64;
+  let totalEvals = 0;
+  let tier0Evals = 0;
+  let tier1Evals = 0;
+  let aotCacheHits = 0;
+  let cumulativeFuel = 0;
 
   function cacheHybridPut(key: string, entry: CachedHybridEntry) {
     if (hybridCache.size >= HYBRID_CACHE_MAX) {
@@ -108,19 +124,26 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
             : raw;
   }
 
-  return {
+  const sandbox: ExocompSandbox = {
     mode: eng.mode,
     cacheHit: eng.cacheHit,
     wasmBytes: eng.wasmBytes,
 
     eval(code: string, opts?: EvalOptions): ExocompEnvelope {
-      return eng.evalJs(code, opts?.fuel ?? defaultFuel, opts?.maxMem ?? defaultMaxMem);
+      const env = eng.evalJs(code, opts?.fuel ?? defaultFuel, opts?.maxMem ?? defaultMaxMem);
+      totalEvals += 1;
+      tier0Evals += 1;
+      cumulativeFuel += env.fuelUsed ?? 0;
+      return env;
     },
 
     async evalHybrid(code: string, opts?: EvalOptions): Promise<HybridEvalResult> {
       const cached = hybridCache.get(code);
       if (cached) {
+        aotCacheHits += 1;
+        totalEvals += 1;
         if (cached.kind === "tier1") {
+          tier1Evals += 1;
           return {
             status: "completed",
             value: normAotNum(cached.mainFn()),
@@ -131,15 +154,19 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
             aotCacheHit: true,
           };
         }
+        tier0Evals += 1;
         if (cached.kind === "rejected") {
           return { ...cached.envelope, tier: 0, aotCacheHit: true };
         }
         const env = eng.evalJs(code, opts?.fuel ?? defaultFuel, opts?.maxMem ?? defaultMaxMem);
+        cumulativeFuel += env.fuelUsed ?? 0;
         return { ...env, tier: 0, aotCacheHit: true };
       }
 
+      totalEvals += 1;
       const aot = eng.aotCompileJs(code, "wasm");
       if (aot.status === "rejected") {
+        tier0Evals += 1;
         cacheHybridPut(code, { kind: "rejected", envelope: aot });
         return { ...aot, tier: 0, aotCacheHit: false };
       }
@@ -148,6 +175,7 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
         const { instance } = await WebAssembly.instantiate(bytes);
         const mainFn = (instance.exports as Record<string, unknown>).__exo_main as (() => number) | undefined;
         if (typeof mainFn === "function") {
+          tier1Evals += 1;
           cacheHybridPut(code, { kind: "tier1", mainFn, aotBytes: bytes.length });
           return {
             status: "completed",
@@ -160,9 +188,33 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
           };
         }
       }
+      tier0Evals += 1;
       cacheHybridPut(code, { kind: "tier0" });
       const env = eng.evalJs(code, opts?.fuel ?? defaultFuel, opts?.maxMem ?? defaultMaxMem);
+      cumulativeFuel += env.fuelUsed ?? 0;
       return { ...env, tier: 0, aotCacheHit: false };
+    },
+
+    async evalBatch(
+      scripts: string[],
+      opts?: EvalOptions & { hybrid?: boolean },
+    ): Promise<Array<ExocompEnvelope | HybridEvalResult>> {
+      const out: Array<ExocompEnvelope | HybridEvalResult> = [];
+      for (const s of scripts) {
+        out.push(opts?.hybrid ? await sandbox.evalHybrid(s, opts) : sandbox.eval(s, opts));
+      }
+      return out;
+    },
+
+    stats(): SandboxStats {
+      return {
+        totalEvals,
+        tier0Evals,
+        tier1Evals,
+        aotCacheHits,
+        aotCacheSize: hybridCache.size,
+        totalFuel: cumulativeFuel,
+      };
     },
 
     check(code: string): ExocompEnvelope {
@@ -312,4 +364,5 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
       eng.close();
     },
   };
+  return sandbox;
 }

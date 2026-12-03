@@ -470,6 +470,29 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(aotEvalFallback.tier, 0);
     assert.equal(aotEvalFallback.value, true);
 
+    // 18. `exocomp watch <file.ts> --aot --json` live file-change re-evaluation
+    const watchFile = join(dir, "live.ts");
+    writeFileSync(watchFile, "let s: number = 0; for (let i: number = 1; i <= 10; i++) s += i; return s;\n", "utf8");
+    const watchProc = spawn(process.execPath, [CLI, "watch", watchFile, "--aot", "--json"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      const wRl = createInterface({ input: watchProc.stdout });
+      const wIt = wRl[Symbol.asyncIterator]();
+      const firstRun = JSON.parse(String((await wIt.next()).value ?? "{}"));
+      assert.equal(firstRun.run, 1);
+      assert.equal(firstRun.tier, 1);
+      assert.equal(firstRun.value, 55);
+
+      writeFileSync(watchFile, "let s: number = 0; for (let i: number = 1; i <= 20; i++) s += i; return s;\n", "utf8");
+      const secondRun = JSON.parse(String((await wIt.next()).value ?? "{}"));
+      assert.equal(secondRun.run, 2);
+      assert.equal(secondRun.tier, 1);
+      assert.equal(secondRun.value, 210);
+    } finally {
+      watchProc.kill("SIGTERM");
+    }
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {
