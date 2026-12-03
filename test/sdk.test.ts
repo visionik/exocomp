@@ -191,6 +191,20 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     const zB = kern.allocFloat64([10, 10, 10, 10]);
     assert.equal(kern.fns.dot(zA.view, zB.view, 4), 140);
 
+    // 11. SDK `sandbox.explain()` Tier 1 AOT/SIMD + Tier 0 fallback advisor
+    const expRep = sb.explain(`
+      function toLower(b: Uint8Array, n: number): number {
+        for (let i: number = 0; i < n; i++) { if (b[i] >= 65 && b[i] <= 90) b[i] += 32; }
+        return n;
+      }
+      function fmt(s: string): string { return s.trim(); }
+    `);
+    assert.equal(expRep.status, "completed");
+    assert.equal(expRep.tier1Functions[0].name, "toLower");
+    assert.equal(expRep.tier1Functions[0].simd, true);
+    assert.equal(expRep.tier0Fallbacks[0].name, "fmt");
+    assert.ok(expRep.tier0Fallbacks[0].hint.length > 10);
+
     // Idempotent close
     sb.close();
   } finally {

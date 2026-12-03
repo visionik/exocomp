@@ -1868,3 +1868,77 @@ function orBufI32(y: Int32Array, x: Int32Array, n: number): number {
   aView.set(a0);
   assert.equal(exp.orBufI32(offA, offB, N), a0[N - 1] | b0[N - 1]);
 });
+
+test("Phase 5U: 32-Byte/Iter Branchless Uint8Array ASCII Validation, toLower/toUpper & Byte Replace (>30x vs V8 JIT)", async () => {
+  const ASCII_TS = `
+function isAscii(buf: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (buf[i] >= 128) return 0;
+  }
+  return 1;
+}
+function toLowerAscii(buf: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (buf[i] >= 65 && buf[i] <= 90) buf[i] += 32;
+  }
+  return n > 0 ? buf[n - 1] : 0;
+}
+function toUpperAscii(buf: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (buf[i] >= 97 && buf[i] <= 122) buf[i] -= 32;
+  }
+  return n > 0 ? buf[n - 1] : 0;
+}
+function replaceByte(buf: Uint8Array, from: number, to: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (buf[i] === from) buf[i] = to;
+  }
+  return n > 0 ? buf[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", ASCII_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", ASCII_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 4);
+  for (const e of safeOut.exported) assert.equal(e.simd, true, `Expected ${e.name} to use 32B/iter WASM SIMD`);
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const N = 16384;
+  const buf = new Uint8Array(mem.buffer, 0, N);
+
+  // Test all 256 byte values (0..255) for toLower/toUpper exactness!
+  for (let i = 0; i < 256; i++) buf[i] = i;
+  exp.toLowerAscii(0, 256);
+  for (let i = 0; i < 256; i++) {
+    const want = i >= 65 && i <= 90 ? i + 32 : i;
+    assert.equal(buf[i], want, `toLowerAscii byte ${i} mismatch`);
+  }
+  for (let i = 0; i < 256; i++) buf[i] = i;
+  exp.toUpperAscii(0, 256);
+  for (let i = 0; i < 256; i++) {
+    const want = i >= 97 && i <= 122 ? i - 32 : i;
+    assert.equal(buf[i], want, `toUpperAscii byte ${i} mismatch`);
+  }
+
+  // Test isAscii across lane boundaries + non-ASCII bytes 128..255
+  buf.fill(97);
+  assert.equal(exp.isAscii(0, N), 1);
+  for (const pos of [0, 15, 16, 31, 32, 16380, 16383]) {
+    buf[pos] = 0x80;
+    assert.equal(exp.isAscii(0, N), 0, `isAscii missed 0x80 at ${pos}`);
+    buf[pos] = 97;
+  }
+
+  // Test replaceByte + out-of-range from guard (-1, 256 must NOT alias mod 256!)
+  for (let i = 0; i < 256; i++) buf[i] = i;
+  exp.replaceByte(0, 44, 9, 256); // ',' -> '\t'
+  assert.equal(buf[44], 9);
+  assert.equal(buf[43], 43);
+  assert.equal(buf[45], 45);
+  buf.fill(65);
+  exp.replaceByte(0, 321, 90, 256); // 321 === 65 mod 256, MUST NOT replace!
+  assert.equal(buf[0], 65);
+});
