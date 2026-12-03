@@ -29,8 +29,9 @@ flowchart TD
 
 ## Documentation
 
+- [AGENTS.md](AGENTS.md): Builder agent handoff guide (Verin 5 Laws, strict TP7 `unit` template, VM perf idioms, 4-way differential harness contract, and Phase 1 starting order).
 - [docs/PLAN.md](docs/PLAN.md): Full engineering plan (TL;DR, What, Why, How, Verin implementation strategy, and proposed Phases 0 through 5 with diagrams).
-- [docs/SPEC.md](docs/SPEC.md): Full RFC-2119 technical specification (`MUST`, `MUST NOT`, `SHOULD`, `MAY`) covering language profile, `JSVal` NaN-boxing, `u32` arena slabs, Shapes, `Proxy`, Bytecode Verifier, Code Mode async suspension ABI, security invariants, and AOT contract.
+- [docs/SPEC.md](docs/SPEC.md): Full RFC-2119 technical specification (`MUST`, `MUST NOT`, `SHOULD`, `MAY`) covering language profile, `JSVal` NaN-boxing, `u32` arena slabs, Shapes, `Proxy`, Register Bytecode ISA (`0x00..0x39`), Bytecode Verifier, Code Mode async suspension & snapshot wire format, Host C/WASM ABI, security invariants, and AOT contract.
 
 ## Status
 

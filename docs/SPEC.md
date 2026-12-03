@@ -221,3 +221,190 @@ flowchart LR
    - Native builds compiled with `-fsanitize=address,undefined` (ASAN/UBSAN clean).
    - Randomized differential fuzzing of the JS/TS parser, Bytecode Verifier, and VM against V8.
    - Verin `verifyWasm` and `nm -u` symbol audit verifying zero ambient OS capability leaks.
+
+---
+
+## 10. Normative Tier 0 Register Bytecode ISA
+
+Every instruction is a fixed 32-bit little-endian word (`u32`) in `code: u32[]`:
+- **Format R (`ABC`):** `[31:24] = c: u8`, `[23:16] = b: u8`, `[15:8] = a: u8`, `[7:0] = op: u8`
+- **Format I (`ABx`):** `[31:16] = bx: u16` (unsigned 16-bit constant/jump/slot index), `[15:8] = a: u8`, `[7:0] = op: u8`
+- **Format S (`AsBx`):** `[31:16] = sbx: i16` (signed 16-bit relative jump offset from `pc + 1`), `[15:8] = a: u8`, `[7:0] = op: u8`
+
+The VM dispatch loop **MUST** match `op = word.and(255)` via Verin `match op { ... }` so Verin lowers it to a dense WASM `br_table` / LLVM `switch i32` jump table.
+
+### 10.1 Core Opcode Table (`0x00`..`0x3F`)
+
+| Hex | Mnemonic | Format | Semantics | Fuel |
+| :--- | :--- | :--- | :--- | ---: |
+| `0x00` | `NOP` | `ABC` | No operation | 1 |
+| `0x01` | `LOAD_CONST` | `ABx` | `R[a] = constPool[bx]` | 1 |
+| `0x02` | `LOAD_PRIM` | `ABC` | `R[a] = prim(b)` (`0=undef, 1=null, 2=false, 3=true`) | 1 |
+| `0x03` | `LOAD_SMI` | `AsBx` | `R[a] = mkSmi(sbx)` | 1 |
+| `0x04` | `MOV` | `ABC` | `R[a] = R[b]` | 1 |
+| `0x05` | `GET_UPVAL` | `ABx` | `R[a] = upvals[bx].get()` | 1 |
+| `0x06` | `SET_UPVAL` | `ABx` | `upvals[bx].set(R[a])` | 1 |
+| `0x07` | `CLOSE_UPVAL` | `ABC` | Close open upvalues at or above register `a` | 1 |
+| `0x08` | `GET_GLOBAL` | `ABx` | `R[a] = romOrGlobal[bx]` (throws `ReferenceError` if uninitialized) | 1 |
+| `0x09` | `ADD` | `ABC` | `R[a] = jsAdd(R[b], R[c])` (fast `Smi`/`f64` path, else string concat / `ToPrimitive`) | 1 |
+| `0x0A` | `SUB` | `ABC` | `R[a] = jsNumSub(R[b], R[c])` | 1 |
+| `0x0B` | `MUL` | `ABC` | `R[a] = jsNumMul(R[b], R[c])` | 1 |
+| `0x0C` | `DIV` | `ABC` | `R[a] = jsNumDiv(R[b], R[c])` | 1 |
+| `0x0D` | `MOD` | `ABC` | `R[a] = jsNumMod(R[b], R[c])` | 1 |
+| `0x0E` | `POW` | `ABC` | `R[a] = jsNumPow(R[b], R[c])` | 2 |
+| `0x0F` | `NEG` | `ABC` | `R[a] = jsNeg(R[b])` | 1 |
+| `0x10` | `BIT_OP` | `ABC` | `R[a] = jsBitOp(subop, R[b], R[c])` (or split `BAND/BOR/BXOR/SHL/SHR/USHR` in `0x10..0x15`) | 1 |
+| `0x16` | `NOT` | `ABC` | `R[a] = mkBool(!jsTruthy(R[b]))` | 1 |
+| `0x17` | `TYPEOF` | `ABC` | `R[a] = jsTypeof(R[b])` (ROM string handle) | 1 |
+| `0x18` | `EQ_STRICT` | `ABC` | `R[a] = mkBool(jsStrictEq(R[b], R[c]))` (`===`) | 1 |
+| `0x19` | `EQ_LOOSE` | `ABC` | `R[a] = mkBool(jsAbstractEq(R[b], R[c]))` (`==`) | 2 |
+| `0x1A` | `LT` | `ABC` | `R[a] = mkBool(jsLt(R[b], R[c]))` (`<`) | 1 |
+| `0x1B` | `LE` | `ABC` | `R[a] = mkBool(jsLe(R[b], R[c]))` (`<=`) | 1 |
+| `0x1C` | `IN_OP` | `ABC` | `R[a] = mkBool(jsHasProp(R[c], R[b]))` (`b in c`, triggers Proxy `has`) | 2 |
+| `0x1D` | `INSTANCEOF` | `ABC` | `R[a] = mkBool(jsInstanceof(R[b], R[c]))` | 2 |
+| `0x1E` | `JMP` | `AsBx` | `pc += sbx`; if `sbx < 0` MUST debit loop-back-edge fuel | 1 |
+| `0x1F` | `JMP_IF_FALSE` | `AsBx` | If `!jsTruthy(R[a])`, `pc += sbx` (backward jump debits fuel) | 1 |
+| `0x20` | `JMP_IF_TRUE` | `AsBx` | If `jsTruthy(R[a])`, `pc += sbx` (backward jump debits fuel) | 1 |
+| `0x21` | `JMP_IF_NULLISH` | `AsBx` | If `R[a] == null \|\| R[a] == undefined`, `pc += sbx` (for `?.` and `??`) | 1 |
+| `0x22` | `NEW_OBJECT` | `ABx` | `R[a] = allocObject(shapeHintId = bx)` | 2 |
+| `0x23` | `NEW_ARRAY` | `ABC` | `R[a] = allocArray(cap = b)` (initializes `c` elements from `R[a+1..a+c]`) | 2 |
+| `0x24` | `NEW_CLOSURE` | `ABx` | `R[a] = allocClosure(fnId = bx)` (captures upvalues per `fn.upvalueSpecs`) | 3 |
+| `0x25` | `GET_PROP_IC` | `ABC` | `R[a] = getPropIC(R[b], icSlot = c)` (1-slot IC; Proxy slow path if `shapeId == 0`) | 1 |
+| `0x26` | `SET_PROP_IC` | `ABC` | `setPropIC(R[a], icSlot = c, R[b])` (throws `TypeError` on ROM/frozen) | 2 |
+| `0x27` | `GET_ELEM` | `ABC` | `R[a] = getElem(R[b], R[c])` (fast dense array / TypedArray `i32` index path) | 1 |
+| `0x28` | `SET_ELEM` | `ABC` | `setElem(R[a], R[b], R[c])` | 2 |
+| `0x29` | `DEL_PROP` | `ABC` | `R[a] = mkBool(delProp(R[b], R[c]))` (triggers Proxy `deleteProperty`) | 2 |
+| `0x2A` | `CALL` | `ABC` | `R[a] = call(fn = R[a], this = undefined, args = R[a+1..a+b])` (debits fuel, checks `maxCallDepth`) | 3 |
+| `0x2B` | `CALL_METHOD` | `ABC` | `R[a] = call(fn = R[a], this = R[a+1], args = R[a+2..a+1+b])` | 3 |
+| `0x2C` | `CONSTRUCT` | `ABC` | `R[a] = construct(ctor = R[a], args = R[a+1..a+b])` (triggers Proxy `construct`) | 4 |
+| `0x2D` | `CALL_SPREAD` | `ABC` | `R[a] = callWithSpread(fn = R[a], this = R[b], argArray = R[c])` | 4 |
+| `0x2E` | `RETURN` | `ABC` | Pop frame and return `R[a]` (or resolve `AsyncFrame` promise) | 1 |
+| `0x2F` | `THROW` | `ABC` | Unwind frames via `exceptionTable` with thrown value `R[a]` | 2 |
+| `0x30` | `AWAIT` | `ABC` | Suspend current `AsyncFrame` on `R[a]` (`Promise.resolve(R[a])`); resume stores value in `R[b]` | 3 |
+| `0x31` | `YIELD` | `ABC` | Yield `R[a]` from `Generator` frame; next input stored in `R[b]` | 2 |
+| `0x32` | `ITER_INIT` | `ABC` | `R[a] = getIterator(R[b])` | 2 |
+| `0x33` | `ITER_NEXT` | `ABC` | Advance iterator `R[b]`; stores value in `R[a]`, done flag in `R[c]` | 2 |
+| `0x34` | `NEW_CLASS` | `ABx` | Construct class constructor + frozen/sealable prototype from class descriptor `bx` | 4 |
+| `0x35` | `SUPER_GET` | `ABC` | `R[a] = getSuperProp(this = R[b], icSlot = c)` | 2 |
+| `0x36` | `NEW_PROXY` | `ABC` | `R[a] = allocProxy(target = R[b], handler = R[c])` (`shapeId = SHAPE_PROXY`) | 3 |
+| `0x37` | `TOOL_CALL` | `ABx` | Invoke Host capability tool `bx` with arg array `R[a]`; returns pending `Promise` handle in `R[a]` | 5 |
+| `0x38` | `ENTER_FINALLY` | `ABx` | Record pending abrupt completion for `finally` block `bx` | 1 |
+| `0x39` | `EXIT_FINALLY` | `ABC` | Resume pending `return`/`throw` if abrupt, else fall through | 1 |
+
+*Note:* Implementations **MAY** split `BIT_OP` (`0x10..0x15`) into dedicated single-opcodes (`BAND`, `BOR`, `BXOR`, `SHL`, `SHR`, `USHR`) and add Phase 4 superinstructions in `0x40..0x7F` without breaking verifier invariants.
+
+---
+
+## 11. Normative Verin Arena & VM Struct Layouts
+
+All core runtime state **MUST** use flat Verin typed arrays and strict TP7 `unit` / `interface { ... }` / `impl { ... }` encapsulation with structural `invariant`s:
+
+```verin
+unit vm_state
+
+interface {
+  const SHAPE_PROXY: int = 0
+  const ROM_HANDLE_BIT: int = 2147483648 // 0x80000000
+
+  struct ObjectSlab {
+    /// Parallel SoA fields per object handle (index = handle & 0x7fffffff)
+    shapeId: u32[]
+    protoHandle: u32[]
+    slotsOff: u32[]
+    slotsLen: u32[]
+    flags: u8[]         // bit 0 = extensible, bit 1 = sealed, bit 2 = frozen, bit 3 = gcMark
+    slots: i64[]        // Contiguous JSVal property storage
+    count: int
+    invariant self.count >= 0
+  }
+
+  struct ProxySlab {
+    target: i64[]       // JSVal
+    handler: i64[]      // JSVal
+    revoked: u8[]       // 0 = active, 1 = revoked
+    count: int
+    invariant self.count >= 0
+  }
+
+  struct VmState {
+    regs: i64[]         // Flat operand register stack (JSVal)
+    sp: int
+    stackCap: int
+    fp: int             // Active call-frame depth
+    maxCallDepth: int
+    fuel: int
+    memBytes: int
+    maxMemoryBytes: int
+    invariant self.sp >= 0
+    invariant self.sp <= self.stackCap
+    invariant self.fp >= 0
+    invariant self.fp <= self.maxCallDepth
+    invariant self.fuel >= 0
+    invariant self.memBytes >= 0
+    invariant self.memBytes <= self.maxMemoryBytes
+  }
+}
+```
+
+---
+
+## 12. Normative Snapshot Binary Wire Format
+
+A snapshot produced by `snapshot()` **MUST** be a little-endian byte stream (`u8[]`) with the following layout:
+
+| Offset | Size | Field | Requirement |
+| :--- | ---: | :--- | :--- |
+| `0` | 4 B | `magic` | **MUST** equal ASCII `"EXOC"` (`0x45 0x58 0x4F 0x43`) |
+| `4` | 2 B | `version` | Format version `u16` (`1` for v0.1); `restore()` **MUST** reject unknown versions |
+| `6` | 2 B | `flags` | Bit flags (`bit 0 = compressed`, default `0`) |
+| `8` | 32 B | `romSha256` | SHA-256 of the frozen ROM heap; `restore()` **MUST** reject mismatch |
+| `40` | 8 B | `fuelRemaining` | Remaining fuel (`i64`) |
+| `48` | 8 B | `memBytes` | Recorded isolate memory accounting (`i64`) |
+| `56` | 4 B | `sectionCount` | Number of slab sections (`u32`) |
+| `60` | var | `sections[]` | Repeated `{ sectionId: u8, elemSize: u8, pad: u16, byteLen: u32, payload: u8[byteLen] }` |
+| `EOF-32` | 32 B | `checksum` | SHA-256 over bytes `[0 .. EOF-32)` (computed via Verin `std/crypto`); `restore()` **MUST** verify before loading |
+
+Standard `sectionId` values:
+- `1 = regs`, `2 = frames`, `3 = asyncFrames`, `4 = microtaskQueue`, `5 = pendingToolCalls`, `6 = objects`, `7 = objectSlots`, `8 = arrays`, `9 = strings`, `10 = shapes`, `11 = closures`, `12 = proxies`, `13 = typedArrays`, `14 = mapsAndSets`.
+
+---
+
+## 13. Normative Host ABI and Result Envelopes
+
+### 13.1 C ABI (`exocomp.h`) and WASM Exports
+Every native and WASM build **MUST** expose the following minimal Host API surface:
+
+```c
+typedef struct ExocompModule  ExocompModule;
+typedef struct ExocompIsolate ExocompIsolate;
+
+// Compile JS/TS source + run Bytecode Verifier + extract Static Tool Manifest (JSON)
+ExocompModule* exocomp_compile(const char* src, size_t len, const char* opts_json,
+                               char** out_manifest_json, char** out_err_json);
+void           exocomp_module_free(ExocompModule* mod);
+
+// Create a bounded Isolate from a verified module
+ExocompIsolate* exocomp_new(const ExocompModule* mod, int64_t fuel_limit,
+                            size_t max_mem_bytes, const char* policy_json);
+
+// Run until Completed, Suspended (awaiting tool calls), or Faulted; returns JSON envelope
+char* exocomp_step(ExocompIsolate* iso);
+
+// Deliver parallel tool call results JSON and continue execution
+char* exocomp_resume(ExocompIsolate* iso, const char* tool_results_json);
+
+// Checkpoint / Restore a Suspended Isolate (Section 12 wire format)
+uint8_t*        exocomp_snapshot(ExocompIsolate* iso, size_t* out_len);
+ExocompIsolate* exocomp_restore(const ExocompModule* mod, const uint8_t* data, size_t len,
+                                char** out_err_json);
+
+void exocomp_free(ExocompIsolate* iso);
+void exocomp_string_free(char* s);
+```
+
+### 13.2 Standard Result Envelopes (Compact JSON)
+Every `exocomp_step` / `exocomp_resume` return value **MUST** be one of four tagged JSON objects:
+1. **Completed:** `{"status":"completed","value":<json>,"fuelUsed":123,"memPeak":4096}`
+2. **Suspended:** `{"status":"suspended","calls":[{"callId":1,"tool":"ns.fn","args":[...]}],"fuelUsed":123,"memBytes":4096}`
+3. **Faulted:** `{"status":"faulted","kind":"OutOfFuel"|"OutOfMemory"|"UncaughtException"|"SecurityError","message":"...","line":12,"col":4,"fuelUsed":123}`
+4. **Rejected (compile/policy):** `{"status":"rejected","kind":"SyntaxError"|"ForbiddenConstruct"|"VerifyError"|"PolicyViolation","message":"...","line":1,"col":1}`
