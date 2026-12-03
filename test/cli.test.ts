@@ -237,7 +237,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const listRes = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     assert.deepEqual(
       listRes.result.tools.map((t: any) => t.name),
-      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume", "exocomp_batch"],
+      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume", "exocomp_batch", "exocomp_explain"],
     );
     const evalCall = await mcpRpc({
       jsonrpc: "2.0",
@@ -325,6 +325,18 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(batchMcpP.results[0].tier, 1);
     assert.equal(batchMcpP.results[1].value, "mcp-5");
     assert.equal(batchMcpP.results[1].tier, 0);
+    const expMcp = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: {
+        name: "exocomp_explain",
+        arguments: { code: "function sum(a: Int32Array, n: number): number { let s: number = 0; for (let i: number = 0; i < n; i++) s += a[i]; return s; }" },
+      },
+    });
+    const expMcpP = JSON.parse(expMcp.result.content[0].text);
+    assert.equal(expMcp.result.isError, false);
+    assert.equal(expMcpP.tier1Functions[0].simd, true);
     mcpProc.stdin.end();
 
     // 14. `exocomp snapshot` + `exocomp resume` SPEC 12 EXOC binary checkpoint + tamper rejection
@@ -515,6 +527,14 @@ return u.name.toUpperCase() + ":" + u.score;`,
       const jsonMetrics = (await (await fetch(`${baseUrl}/metrics?format=json`)).json()) as any;
       assert.ok(jsonMetrics.tier1Evals >= 1);
       assert.ok(jsonMetrics.requestsTotal >= 5);
+
+      const expHttp = await fetch(`${baseUrl}/explain`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "function sq(x: number): number { return x * x; }" }),
+      });
+      assert.equal(expHttp.status, 200);
+      assert.equal(((await expHttp.json()) as any).tier1Functions[0].name, "sq");
     } finally {
       srvProc.kill("SIGTERM");
     }
@@ -603,6 +623,8 @@ return u.name.toUpperCase() + ":" + u.score;`,
           ],
         }) +
         "\n" +
+        JSON.stringify({ id: "e1", op: "explain", code: "function sq(x: number): number { return x * x; }" }) +
+        "\n" +
         JSON.stringify({ id: "q", op: "quit" }) +
         "\n",
       encoding: "utf8",
@@ -621,6 +643,8 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(stdioLines[3].results[0].tier, 1);
     assert.equal(stdioLines[3].results[0].value, 55);
     assert.equal(stdioLines[3].results[1].value, "batch-42");
+    assert.equal(stdioLines[4].ok, true);
+    assert.equal(stdioLines[4].tier1Functions[0].name, "sq");
 
     // 21. `exocomp explain` Tier 1 AOT/SIMD vs Tier 0 fallback advisor with actionable hints
     const explainOut = JSON.parse(

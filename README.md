@@ -87,9 +87,9 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
 - Cross-function prime sieve (`isPrime` + `Math.sqrt` + `break`/`continue`): `3.88 ms -> 0.00388 ms` (**`999x–1,785x`**, 726B `.wasm`)
 - **WASM 128-bit SIMD (`v128 f64x2`) `Float64Array`/`Float32Array`/`Int32Array` vector kernels:**
   - `dotF64(256)`: `10.8–15.1 ms -> 0.00053–0.00071 ms` (**`15,298x–23,943x` over Tier 0 VM**, 667–876B `.wasm`)
-  - Reductions (`n=4096`): `dotF64` **`1.92 µs` (`5.4x–8.3x` vs V8)**, `sumF64` **`1.64 µs` (`4.0x` vs V8)**, `dotF32` **`1.93 µs` (`4.6x` vs V8)**, `sumI32` **`1.63 µs` (`3.3x` vs V8)**, `maxBranchF64` **`1.89 µs` (`3.2x` vs V8)**, `maxI32` **`1.65 µs` (`3.0x` vs V8)**, AI embedding `l2DistF32(1536)` **`0.94 µs` (`8.26x` vs V8)**
+  - Reductions (`n=4096`): `dotF64` **`1.92 µs` (`5.4x–8.3x` vs V8)**, `sumF64` **`1.64 µs` (`4.0x` vs V8)**, `dotF32` **`1.93 µs` (`4.6x` vs V8)**, `maxBranchF64` **`1.89 µs` (`3.2x` vs V8)**, AI embedding `l2DistF32(1536)` **`0.94 µs` (`8.26x` vs V8)**
   - Elementwise & 3-array transforms (`n=4096`): `saxpyF64` **`2.02 µs` (`3.8x` vs V8)**, `saxpyF32` **`2.60 µs` (`4.3x` vs V8)**, `vecAddF64` **`2.05 µs` (`3.5x` vs V8)**, `vecSubF64` **`2.03 µs` (`3.5x` vs V8)**, `vecScaleF32` **`1.68 µs` (`4.4x` vs V8)**, `reluF32` **`1.64 µs` (`3.3x` vs V8)**, `fillF64` **`1.16 µs` (`3.4x` vs V8)**, `copyF64` **`1.48 µs` (`5.7x` vs V8)**, `copyF32` **`0.68 µs` (`12.3x` vs V8, 24.3 GB/s)**, `add3F64`/`mul3F64`/`sub3F32` (**`3.4x–7.2x` vs V8**)
-  - **8-element/iter (32B/iter) `i32x4`/`f32x4` SIMD (`n=4096`):** `addBiasI32` **`0.65 µs` (`16.7x` vs V8, 25.2 GB/s)**, `addI32` **`0.69 µs` (`9.6x` vs V8, 23.8 GB/s)**, `xorI32` **`0.72 µs` (`8.9x` vs V8, 22.8 GB/s)**, `imulI32` **`0.81 µs` (`7.7x` vs V8, 20.3 GB/s)**, `fillI32` **`0.44 µs` (`7.4x` vs V8, 37.3 GB/s)**, `fillF32` **`0.43 µs` (`7.2x` vs V8, 37.8 GB/s)**, `subI32` **`0.90 µs` (`7.0x` vs V8, 18.2 GB/s)**, `add3I32`/`imul3I32` (**`6.7x–7.0x` vs V8**)
+  - **8-element/iter (32B/iter) `i32x4`/`i64x2`/`f32x4` SIMD (`n=4096`):** `minI32` **`0.41 µs` (`20.5x` vs V8, 40.1 GB/s)**, `addBiasI32` **`0.65 µs` (`16.7x` vs V8, 25.2 GB/s)**, `andMaskI32`/`orMaskI32`/`xorMaskI32` **`0.62–0.65 µs` (`14.5x–15.8x` vs V8, 26.7 GB/s)**, `maxI32` **`0.45 µs` (`12.0x` vs V8, 36.4 GB/s)**, `addI32` **`0.69 µs` (`9.6x` vs V8, 23.8 GB/s)**, `xorI32`/`orBufI32`/`andBufI32` (**`8.6x–8.9x` vs V8**), `imulI32`/`fillI32`/`fillF32`/`subI32` (**`7.0x–7.7x` vs V8**), `sumI32` **`1.17 µs` (`5.3x` vs V8, 14.0 GB/s)**
   - **32-byte/iter `Uint8Array` SIMD (`16 KB` buffers, 612–966B `.wasm`):** `xorMaskU8` **`0.70 µs` (`54.8x` vs V8, 23.5 GB/s)**, `fillU8` **`0.48 µs` (`43.5x` vs V8, 34.2 GB/s)**, `xorBufU8` **`0.77 µs` (`36.1x` vs V8, 21.4 GB/s)**, `indexOfByte` (`memchr`) **`0.88 µs` (`35.3x` vs V8, 18.6 GB/s)**, `bytesEqual` (`memcmp`) **`1.12 µs` (`34.3x` vs V8, 14.6 GB/s)**, `countByte` **`1.14 µs` (`31.5x` vs V8, 14.4 GB/s)**, `copyU8` **`0.76 µs` (`28.3x` vs V8, 21.6 GB/s)**, `sumU8` **`1.18 µs` (`16.9x` vs V8, 13.9 GB/s)**
 - `Float32Array` ReLU+dot & `Uint8Array` XOR checksum (`reluDotF32(256)`): `6.86 ms -> 0.00353 ms` (**`1,942x`**, 435B `.wasm`)
 
@@ -119,7 +119,7 @@ sandbox.close();
 ## Testing & Distribution Packaging
 
 ```bash
-# Run all 37 test suites (4-way differential, 50-file TS corpus, 210-program fuzzer, ASAN/UBSAN, Phase 2/3/5, CLI, SDK, C11/TS examples, dist FFI)
+# Run all 38 test suites (4-way differential, 50-file TS corpus, 210-program fuzzer, ASAN/UBSAN, Phase 2/3/5, CLI, SDK, C11/TS examples, dist FFI)
 npm test
 
 # Build self-contained SPEC 13.1 artifacts (dist/exocomp.wasm, dist/libexocomp.a, dist/exocomp.h)
