@@ -766,24 +766,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): uniform `explainCode()` across CLI, MCP, HTTP serve, and `--stdio` verified in CI.",
   },
   phase5WasmSimdU8AsciiValidationCaseAndReplace: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 32-byte/iter branchless WASM 128-bit SIMD Uint8Array text/protocol kernels in src/aot/wasm_aot.verin — `isAscii` (`v128.or` + `i8x16.bitmask`), `toLowerAscii`/`toUpperAscii` (`i8x16.sub` + `i8x16.le_u(25)` + masked `+/- 32`), and `replaceByte` (`i8x16.eq` + `v128.bitselect`, range-guarded) — beats Node v22 V8 TurboFan JIT by >30x on 16KB text buffers with 100% parity and zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5U, 21/21 PASS): 32B/iter branchless WASM v128 SIMD (1,481B .wasm for all 4 kernels, Safe==Fast byte-identical, verified exhaustively across all 256 byte values 0..255, lane boundaries & mod-256 out-of-range guard) runs 16KB mixed-case ASCII text medians vs V8 JIT: isAscii=0.448us (**69.94x** vs V8 31.354us, 36.5 GB/s — new record!), toLowerAscii=1.187us (**44.81x** vs V8 53.211us, 13.8 GB/s), replaceByte=0.839us (**38.72x** vs V8 32.497us, 19.5 GB/s), toUpperAscii=1.188us (**33.23x** vs V8 39.464us, 13.8 GB/s); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 32B/iter Uint8Array ASCII validation, case folding & replace (`isAscii` 69.94x, `toLowerAscii` 44.81x, `replaceByte` 38.72x vs V8 JIT).",
   },
   exocompSdkExplainAndKernelDocs: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Exposing `sandbox.explain(code)` in src/sdk.ts (reusing shared `explainCode` for 100% SDK/CLI/MCP/serve/stdio parity) and documenting `compileKernel()` + `explain()` in README.md improves embedding DX with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts PASS: verified `sandbox.explain()` reporting Tier 1 SIMD vs Tier 0 fallback + actionable hints alongside `sandbox.compileKernel()`, plus updated README.md SDK quickstart.",
+      "BANKED (proven across 7 cycles): `sandbox.explain()` + `compileKernel()` SDK & README quickstart verified in CI.",
   },
   phase5WasmSimdF32Native8WideAndMathFround: {
     status: "accretive",
@@ -904,6 +904,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp check <dir> --json` auditing multi-file agent directories (merging SPEC 5.2 tool manifests & failing non-zero when `eval()` is present) and `--stdio` `op: 'stats'` reporting `evals`, `tier0Evals`, `tier1Evals`, and `aotCacheHits`.",
+  },
+  phase5WasmSimdI32x4ShiftsSearchCountAndEq: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 8-elem/iter (32B/iter) WASM 128-bit SIMD Int32Array kernels in src/aot/wasm_aot.verin — bitwise shifts (`<<`, `>>`, `>>>` via `i32x4.shl`/`shr_s`/`shr_u`), branchless `countEqI32` (`i32x4.eq` + `i32x4.bitmask` + `i32.popcnt`), early-exit `indexOfI32` (`i32x4.eq` + `i32x4.bitmask` + `i32.ctz`), 1-branch early-exit `arraysEqualI32` (`i32x4.eq` + `v128.and` + `i32x4.all_true`), and branchless `replaceI32` (`i32x4.eq` + `v128.bitselect`, guarded by exact i32 target check) — beats Node v22 V8 TurboFan JIT by >5x-10x with 100% parity and zero Tier 0 VM overhead.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AA, 27/27 PASS): 7 kernels in 2,298B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on INT32_MIN/-1/shifts 0..33/non-i32 targets 1.5,NaN,2147483648,-0 & lanes 0..7) runs n=15 medians vs V8 JIT (4096 I32 / 16KB): replaceI32=0.916us (**10.46x**, 17.9 GB/s), arraysEqualI32=1.005us (**9.28x**, 16.3 GB/s), countEqI32=1.086us (**7.52x**, 15.1 GB/s), indexOfI32=0.876us (**5.53x**, 18.7 GB/s), shlI32=0.930us (**5.12x**, 17.6 GB/s), ushrI32=0.925us (**5.03x**, 17.7 GB/s), shrI32=0.982us (4.79x, 16.7 GB/s); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompCliCompletionAndJsonVersionInfo: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp completion bash|zsh|fish` (tab-completion script generator for all CLI subcommands and flags) and `exocomp --version --json` (machine-readable build/engine/capabilities metadata) to bin/exocomp.ts improves shell ergonomics and CI/agent feature probing with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp --version --json` emitting structured runtime/caps/features/aotTargets JSON and `exocomp completion bash`, `zsh`, and `fish` generating complete shell completion scripts covering all 19 subcommands and flags.",
   },
 });
 

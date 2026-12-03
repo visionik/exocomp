@@ -844,6 +844,20 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(stdioStatsLines[2].tier1Evals, 2);
     assert.equal(stdioStatsLines[2].aotCacheHits, 1);
 
+    // 26. `exocomp --version --json` + `exocomp completion bash|zsh|fish`
+    const verJson = JSON.parse(execFileSync(process.execPath, [CLI, "--version", "--json"], { encoding: "utf8" }));
+    assert.equal(verJson.name, "exocomp");
+    assert.equal(verJson.caps, "none");
+    assert.ok(Array.isArray(verJson.features) && verJson.features.includes("wasm-128bit-simd-aot"));
+    assert.deepEqual(verJson.aotTargets, ["wasm", "llvm"]);
+
+    const bashComp = execFileSync(process.execPath, [CLI, "completion", "bash"], { encoding: "utf8" });
+    assert.ok(bashComp.includes("_exocomp_completions") && bashComp.includes("complete -F _exocomp_completions exocomp"));
+    const zshComp = execFileSync(process.execPath, [CLI, "completion", "zsh"], { encoding: "utf8" });
+    assert.ok(zshComp.includes("#compdef exocomp") && zshComp.includes("compdef _exocomp exocomp"));
+    const fishComp = execFileSync(process.execPath, [CLI, "completion", "fish"], { encoding: "utf8" });
+    assert.ok(fishComp.includes("complete -c exocomp") && fishComp.includes("completion"));
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {

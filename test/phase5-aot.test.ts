@@ -2608,3 +2608,131 @@ function negOutI32(out: Int32Array, a: Int32Array, n: number): number {
     for (let i = 0; i < len; i++) assert.equal(i32A[i], Math.abs(origI[i]) | 0, `absI32[${len}][${i}]`);
   }
 });
+
+test("Phase 5AA: 8-Elem/Iter Int32Array SIMD Shifts (shl/shr/ushr), CountEq, IndexOf, ArraysEqual & Branchless Replace", async () => {
+  const I32_SIMD_TS = `
+function shlI32(a: Int32Array, s: number, n: number): number {
+  for (let i: number = 0; i < n; i++) a[i] = a[i] << s;
+  return n > 0 ? a[n - 1] : 0;
+}
+function shrI32(a: Int32Array, s: number, n: number): number {
+  for (let i: number = 0; i < n; i++) a[i] = a[i] >> s;
+  return n > 0 ? a[n - 1] : 0;
+}
+function ushrI32(a: Int32Array, s: number, n: number): number {
+  for (let i: number = 0; i < n; i++) a[i] = a[i] >>> s;
+  return n > 0 ? a[n - 1] : 0;
+}
+function countEqI32(a: Int32Array, target: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] === target) c++;
+  }
+  return c;
+}
+function indexOfI32(a: Int32Array, target: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] === target) return i;
+  }
+  return -1;
+}
+function arraysEqualI32(a: Int32Array, b: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] !== b[i]) return 0;
+  }
+  return 1;
+}
+function replaceI32(a: Int32Array, oldVal: number, newVal: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] === oldVal) a[i] = newVal;
+  }
+  return n > 0 ? a[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", I32_SIMD_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", I32_SIMD_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 7);
+  for (const fn of safeOut.exported) {
+    assert.equal(fn.simd, true, `${fn.name} should emit WASM 128-bit SIMD`);
+  }
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  mem.grow(2);
+
+  const offA = 0, offB = 32768;
+  const i32A = new Int32Array(mem.buffer, offA, 4096);
+  const i32B = new Int32Array(mem.buffer, offB, 4096);
+
+  for (const len of [0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 65]) {
+    for (let i = 0; i < len; i++) {
+      i32A[i] = i === 0 ? -2147483648 : i === 1 ? -1 : ((i * 2654435761) | 0) % 17;
+      i32B[i] = i32A[i];
+    }
+    const orig = new Int32Array(i32A.subarray(0, len));
+
+    // Shifts: 0, 1, 3, 31, 33 (masked & 31 identically to JS!)
+    for (const s of [0, 1, 3, 31, 33]) {
+      i32A.set(orig, 0);
+      exp.shlI32(offA, s, len);
+      for (let i = 0; i < len; i++) assert.equal(i32A[i], (orig[i] << s) | 0, `shl(${s})[${len}][${i}]`);
+
+      i32A.set(orig, 0);
+      exp.shrI32(offA, s, len);
+      for (let i = 0; i < len; i++) assert.equal(i32A[i], (orig[i] >> s) | 0, `shr(${s})[${len}][${i}]`);
+
+      i32A.set(orig, 0);
+      exp.ushrI32(offA, s, len);
+      for (let i = 0; i < len; i++) assert.equal(i32A[i], (orig[i] >>> s) | 0, `ushr(${s})[${len}][${i}]`);
+    }
+
+    // countEqI32 & indexOfI32: exact i32 targets + non-i32 targets (1.5, NaN, 2147483648, -0)
+    i32A.set(orig, 0);
+    for (const t of [-2147483648, -1, 0, -0, 5, 999999, 1.5, NaN, 2147483648]) {
+      let wantCnt = 0;
+      let wantIdx = -1;
+      for (let i = 0; i < len; i++) {
+        if (orig[i] === t) {
+          wantCnt++;
+          if (wantIdx === -1) wantIdx = i;
+        }
+      }
+      assert.equal(exp.countEqI32(offA, t, len), wantCnt, `countEqI32(${t})[${len}]`);
+      assert.equal(exp.indexOfI32(offA, t, len), wantIdx, `indexOfI32(${t})[${len}]`);
+    }
+
+    // indexOfI32 exact lane placement (lanes 0..7 and tail)
+    if (len >= 9) {
+      for (let pos = 0; pos < Math.min(len, 10); pos++) {
+        i32A.fill(7, 0, len);
+        i32A[pos] = 424242;
+        assert.equal(exp.indexOfI32(offA, 424242, len), pos, `indexOfI32 lane=${pos} len=${len}`);
+      }
+    }
+
+    // arraysEqualI32: equal, mismatch at start, mismatch at lane 5, mismatch at end
+    i32A.set(orig, 0);
+    i32B.set(orig, 0);
+    assert.equal(exp.arraysEqualI32(offA, offB, len), 1, `arraysEqualI32 eq[${len}]`);
+    if (len > 0) {
+      for (const pos of [0, Math.min(5, len - 1), len - 1]) {
+        i32B.set(orig, 0);
+        i32B[pos] = (i32B[pos] + 1) | 0;
+        assert.equal(exp.arraysEqualI32(offA, offB, len), 0, `arraysEqualI32 neq pos=${pos}[${len}]`);
+      }
+    }
+
+    // replaceI32: exact i32 oldVal + non-i32 oldVal (no-op!)
+    for (const [oldV, newV] of [[-1, 777], [0, -99], [1.5, 42], [NaN, 42]] as const) {
+      i32A.set(orig, 0);
+      exp.replaceI32(offA, oldV, newV, len);
+      for (let i = 0; i < len; i++) {
+        const want = orig[i] === oldV ? (newV | 0) : orig[i];
+        assert.equal(i32A[i], want, `replaceI32(${oldV}->${newV})[${len}][${i}]`);
+      }
+    }
+  }
+});
