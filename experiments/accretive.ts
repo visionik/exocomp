@@ -786,24 +786,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `sandbox.explain()` + `compileKernel()` SDK & README quickstart verified in CI.",
   },
   phase5WasmSimdF32Native8WideAndMathFround: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding hardware `Math.fround` to WASM & LLVM AOT and upgrading Float32Array ReLU, max/min reductions, abs (`y[i] = Math.abs(y[i])`), and negate (`y[i] = -y[i]`) to native 8-float/iter (32B/iter) `f32x4` SIMD (`f32x4.pmax`/`pmin`/`max`/`min`/`abs`/`neg`) plus 4-double/iter `f64x2.abs`/`neg` in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >5x-15x (2x+ faster than prior f64x2 f32 paths) with 100% bit-exact NaN/-0 parity.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5V, 22/22 PASS): `Math.fround` verified across WASM & LLVM `-O3` (`opt -passes=verify` + clang native). Native 8-float/iter (32B/iter) `f32x4` + `f64x2` SIMD (2,047B .wasm, Safe==Fast byte-identical, NaN-at-index-0 & f32-exact initializer guard verified) runs n=4096 medians vs V8 JIT: negF32=0.763us (**8.68x**, 21.5 GB/s), absF32=0.761us (**8.52x**, 21.5 GB/s), reluF32=0.629us (**7.58x**, 26.0 GB/s — 2.6x faster than prior f64x2!), maxF32=0.824us (**6.00x**, 19.9 GB/s), absF64=1.571us (3.08x, 20.9 GB/s), negF64=1.577us (3.06x, 20.8 GB/s), minF32Math=2.695us (2.91x); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): `Math.fround` + 8-wide `f32x4` ReLU/abs/neg/max/min & `f64x2` abs/neg (`negF32` 8.68x, `absF32` 8.52x, `reluF32` 7.58x vs V8 JIT).",
   },
   exocompServeCorsAndBearerAuth: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `--cors` (CORS headers + `OPTIONS` 204 preflight) and optional `--token <secret>` (`Authorization: Bearer` enforcement on POST endpoints with 401 rejection, keeping `GET /health` open for liveness probes) to `exocomp serve` makes the local HTTP sandbox directly usable from browser AI playgrounds and authenticated services with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp serve --cors --token <secret>` returning 204 with `access-control-allow-origin: *` on `OPTIONS`, 200 on unauthenticated `GET /health`, 401 on unauthenticated `POST /eval`, and 200 (`value=42`) with valid `Authorization: Bearer`.",
+      "BANKED (proven across 7 cycles): `exocomp serve --cors --token <secret>` CORS preflight & Bearer auth verified in CI.",
   },
   phase5WasmSimdHardwareSqrtRoundingAndF32Clamp: {
     status: "accretive",
@@ -924,6 +924,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp --version --json` emitting structured runtime/caps/features/aotTargets JSON and `exocomp completion bash`, `zsh`, and `fish` generating complete shell completion scripts covering all 19 subcommands and flags.",
+  },
+  phase5WasmSimdFloatThresholdCountAndI32RangeClamp: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 32-byte/iter WASM 128-bit SIMD threshold counting for Float32Array (8 floats/iter via `f32x4.gt`/`ge`/`lt`/`le` + `i32x4.bitmask` + `i32.popcnt`, exact-f32 guard) and Float64Array (4 doubles/iter via `f64x2.gt`/`ge`/`lt`/`le` + `i64x2.bitmask` + `i32.popcnt`), plus 8-elem/iter Int32Array range count (`i32x4.ge_s`/`le_s` + `v128.and` + `bitmask` + `popcnt`) and Int32Array vector clamp (`i32x4.max_s`/`min_s`) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >3x-18x with 100% IEEE-754/i32 parity and zero Tier 0 VM overhead.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AB, 28/28 PASS): 9 kernels in 1,993B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on NaN/-0/±Inf/0.1 non-f32 fallback/INT32_MIN/INT32_MAX & reversed-bounds fallback) runs n=15 medians vs V8 JIT (n=4096): clampI32=0.666us (**17.94x**, 24.6 GB/s), countRangeI32=1.312us (**9.30x**, 12.5 GB/s), countLeF32=1.070us (**6.13x**, 15.3 GB/s), countGtF32=1.089us (**5.91x**, 15.0 GB/s), countLeF64=2.179us (3.09x, 15.0 GB/s), countGtF64=2.217us (2.96x, 14.8 GB/s); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompMcpResourcesCapabilitiesAndStats: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding MCP `resources/list` and `resources/read` support to `exocomp --mcp` in bin/exocomp.ts exposing live `exocomp://capabilities` (zero-cap security profile, AOT/SIMD targets, tool manifest) and `exocomp://stats` (live Tier 0/Tier 1 evals, AOT cache hits, fuel) lets MCP AI clients inspect sandbox posture and telemetry natively with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp --mcp` advertising `capabilities.resources`, `resources/list` returning `['exocomp://capabilities', 'exocomp://stats']`, and `resources/read` serving live zero-cap security posture, 11-tool manifest, and real-time session eval/tier telemetry.",
   },
 });
 

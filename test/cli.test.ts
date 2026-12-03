@@ -858,6 +858,40 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const fishComp = execFileSync(process.execPath, [CLI, "completion", "fish"], { encoding: "utf8" });
     assert.ok(fishComp.includes("complete -c exocomp") && fishComp.includes("completion"));
 
+    // 27. `exocomp --mcp` resources/list + resources/read (exocomp://capabilities & exocomp://stats)
+    const mcpResLines = execFileSync(process.execPath, [CLI, "--mcp"], {
+      input:
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) +
+        "\n" +
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "resources/list", params: {} }) +
+        "\n" +
+        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "exocomp://capabilities" } }) +
+        "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "exocomp_eval", arguments: { code: "return 6 * 7;" } },
+        }) +
+        "\n" +
+        JSON.stringify({ jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: "exocomp://stats" } }) +
+        "\n",
+      encoding: "utf8",
+    })
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.ok(mcpResLines[0].result.capabilities.resources, "MCP initialize must advertise resources capability");
+    const resUris = mcpResLines[1].result.resources.map((r: any) => r.uri);
+    assert.deepEqual(resUris, ["exocomp://capabilities", "exocomp://stats"]);
+    const capsDoc = JSON.parse(mcpResLines[2].result.contents[0].text);
+    assert.equal(capsDoc.caps, "none");
+    assert.equal(capsDoc.security.evalDisabled, true);
+    assert.equal(capsDoc.tools.length, 11);
+    const statsDoc = JSON.parse(mcpResLines[4].result.contents[0].text);
+    assert.equal(statsDoc.totalEvals, 1);
+    assert.equal(statsDoc.tier0Evals, 1);
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {

@@ -766,6 +766,21 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
     },
   ];
 
+  const resources = [
+    {
+      uri: "exocomp://capabilities",
+      name: "Exocomp Sandbox Capabilities",
+      description: "Zero-capability security posture, native TypeScript profile, AOT/SIMD targets, and MCP tool manifest.",
+      mimeType: "application/json",
+    },
+    {
+      uri: "exocomp://stats",
+      name: "Exocomp Live Session Telemetry",
+      description: "Live Tier 0 / Tier 1 eval counts, AOT cache hits, cumulative fuel, and engine mode.",
+      mimeType: "application/json",
+    },
+  ];
+
   const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\n");
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const rawLine of rl) {
@@ -787,12 +802,66 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
         id,
         result: {
           protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, resources: {} },
           serverInfo: { name: "exocomp", version: VERSION },
         },
       });
     } else if (method === "tools/list") {
       send({ jsonrpc: "2.0", id, result: { tools } });
+    } else if (method === "resources/list") {
+      send({ jsonrpc: "2.0", id, result: { resources } });
+    } else if (method === "resources/read") {
+      const uri = String(msg.params?.uri ?? "");
+      if (uri === "exocomp://capabilities") {
+        const capsPayload = {
+          name: "exocomp",
+          version: VERSION,
+          engine: mode,
+          caps: "none",
+          defaultFuel,
+          defaultMaxMem,
+          aotTargets: ["wasm", "llvm"],
+          security: {
+            evalDisabled: true,
+            newFunctionDisabled: true,
+            withDisabled: true,
+            protoMutationDisabled: true,
+            frozenRomIntrinsics: true,
+            mandatoryBytecodeVerifier: true,
+            linearTimeNfaRegex: true,
+            tamperEvidentSnapshots: "EXOC-SHA256",
+          },
+          simdTypedArrays: ["Float64Array", "Float32Array", "Int32Array", "Uint8Array"],
+          tools: tools.map((t) => t.name),
+        };
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            contents: [{ uri, mimeType: "application/json", text: JSON.stringify(capsPayload) }],
+          },
+        });
+      } else if (uri === "exocomp://stats") {
+        const statsPayload = {
+          status: "completed",
+          engine: mode,
+          caps: "none",
+          totalEvals,
+          tier0Evals,
+          tier1Evals,
+          aotCacheHits,
+          totalFuel,
+        };
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            contents: [{ uri, mimeType: "application/json", text: JSON.stringify(statsPayload) }],
+          },
+        });
+      } else {
+        send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown resource URI '${uri}'` } });
+      }
     } else if (method === "tools/call") {
       const name = String(msg.params?.name ?? "");
       const a = msg.params?.arguments ?? {};
