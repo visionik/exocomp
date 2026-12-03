@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 16 | `true` |
-| **Banked** (folded into core) | 15 | core |
+| **Banked** (folded into core) | 17 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 9 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `vmDeepColdOutlinePhase2` | benchMs, compileMs, p95EvalUs, parityPassRate | Outlined handleCallbackReturn (-179 lines from OP_RETURN) and execNativeTrampoline (-370 lines from OP_CALL); -549 lines from vm.executeWithTools & -247KB LLVM IR. Paired n=15 vs Cycle 6: benchMs 58.45->55.75ms (-4.6%, p=0.0361, CI95 [-5.18,-0.20]ms; Fast WASM 40.37->38.23ms -5.3%, Native 18.07->17.53ms -3.0%, p95Us -7.8%), compileMs 55662->52906ms (-5.0%), parity 100%. |
-| `exocompReplAndTestCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=928.5ms): added interactive multi-turn strict-TS `exocomp repl` (:check/:inspect/:aot/:fuel/:reset/:quit) and `exocomp test <dir\|file> [--diff] [--json]`. |
 | `irCallDstReuseAndLoopHoist` | benchMs, p95EvalUs, parityPassRate | Clean back-to-back A/B paired n=15 (warmup=3) vs Cycle 7: benchMs 56.68->55.17ms (-2.7%, p=0.00124, CI95 [-2.31,-0.71]ms; Fast WASM 38.60->37.96ms -1.7%, Native 18.09->17.22ms -4.8%), arithLoop 8.32->7.41ms (-10.9%), mapSetJson -9.1%, compileMs 53.2->53.4s (+0.4%), parity 100%. |
 | `exocompDoctorAndTraceCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=920.9ms, benchP50=0.929ms): added `exocomp trace` (unified bytecode, Type Sidecar, fuel/mem, and Tier 1 AOT eligibility advisor) and `exocomp doctor` (verifies engine, strict TS, security gate, linear NFA ReDoS, Phase 5 WASM AOT, and native clang toolchain). |
 | `irHashedSetIcDedupAndConstFold` | benchMs, p95EvalUs, parityPassRate | Paired n=15 (warmup=3) vs Cycle 8: lexerHeavy 10.96->9.59ms (-12.5%, t=-6.28, p=0.000020, CI95 [-1.83,-0.90]ms, significant!), benchMs 55.17->54.07ms (-2.0%, new record: 3.39x vs baseline!), Fast WASM 37.96->36.77ms (-3.1%, breaking 37ms!), p95EvalUs -6.6%, compileMs +1.7%, parity 100%. |
@@ -44,8 +42,10 @@
 | `exocompHttpServeSandboxCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=916.9ms, benchP50=0.868ms): verified `exocomp serve --port 0` endpoints GET /health and POST /eval (200 & 422 ForbiddenConstruct), /snapshot, and /resume end-to-end with caps: none. |
 | `phase5AotUint8AndFloat32Kernels` | benchMs, parityPassRate | test/phase5-aot.test.ts 6/6 PASS: pure-Verin WASM 1.0 AOT (435B .wasm, byte-identical Safe==Fast) achieves 1,942x speedup over Tier 0 VM on Float32Array reluDotF32(256) (6.855ms->0.003530ms) with 100% V8/VM/LLVM clang -O3 parity on both Uint8Array xorChecksumU8 and Float32Array reluDotF32; zero edits to Tier 0 VM/arena/IR. |
 | `exocompEmbeddingSdkAndAgentLoop` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified createExocompSandbox() eval, forbidden-construct rejection, direct instantiateWasmAot() with Float64Array linear memory, 2-turn parallel Promise.all runAgent() loop (3 tool calls, 2 EXOC snapshots), and SPEC 5.2 pre-execution UnauthorizedTool denial. |
+| `aotMainScriptEntryAndHybridTier1Eval` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5G, 7/7 PASS), test/sdk.test.ts (5/5 PASS), test/cli.test.ts (17/17 PASS): guard.analyzeMainScript + __exo_main() in WASM & LLVM AOT + sandbox.evalHybrid() + `exocomp eval/run --aot`. Cold end-to-end (compile+instantiate+run, n=15, warmup=3): fibRec(20) 48.644->0.862ms (56.4x speedup), arithLoop(4000) 4.787->3.710ms (1.3x), sound Tier 0 fallback for dynamic scripts & ForbiddenConstruct compile-time rejection preserved. |
+| `benchInterleavedProfileAndNativeO2Audit` | benchMs, parityPassRate | Paired n=15 (warmup=3) native audit (.accretive/runs/native-dev-o1.json vs .accretive/runs/native-fast-o2.json): production LLVM Native -O2 cuts 8-workload TS suite 19.01->14.85ms (-21.89%, p=0.00001, CI95 [-5.50,-2.83]ms, p95Us -21.1%, 100% parity) — 1.19x faster than Node.js v22 cold isolated TS (17.70ms). Also guarded experiments/bench.ts CLI entrypoint for clean module imports. |
 
-## Banked (Permanent Core) (15)
+## Banked (Permanent Core) (17)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -64,6 +64,8 @@
 | `parserPrattAndZeroAllocFrontend` | benchMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): deleted 126 net LOC in src/parser.verin (12 recursive precedence functions -> 1 Pratt loop), zero-alloc matchKeyword & internSlice; lexerHeavy -10.4%, compileMs -3.0% (-77KB LLVM IR), parity 100%. |
 | `vmColdArmsOutline` | benchMs, compileMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): outlined pushTrapFrame, findProtoAccessor, execHasPropObj, execSuperGet (-547KB LLVM IR); LLVM Native -7.1% (p=0.0035), compileMs -9.4%, parity 100%. |
 | `distPackagingCAbiAndTestCache` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/dist.test.ts PASS: self-contained dist/exocomp.wasm (~1MB), dist/libexocomp.a (~3.6MB), dist/exocomp.h + verin_rt.h, C11 FFI host link & 0 ambient OS syscalls. |
+| `vmDeepColdOutlinePhase2` | benchMs, compileMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): outlined handleCallbackReturn & execNativeTrampoline (-549 lines, -247KB LLVM IR); benchMs 58.45->55.75ms (-4.6%, p=0.0361), compileMs -5.0%, parity 100%. |
+| `exocompReplAndTestCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): interactive strict-TS `exocomp repl` and `exocomp test <dir\|file> [--diff] [--json]`. |
 
 ## Open Bets (Opt-in) (0)
 

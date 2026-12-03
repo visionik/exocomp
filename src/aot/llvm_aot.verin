@@ -457,6 +457,31 @@ impl {
       expCount += 1
     }
 
+    mainPlan = guard.analyzeMainScript(ast, tbl)
+    hasMain = mainPlan.eligible
+    if hasMain {
+      stM = i32[1]
+      stM[0] = 0
+      bodyLl.push("define double @exo_aot___exo_main() {\nentry:\n")
+      for v in 0..mainPlan.localCount {
+        bodyLl.push("  "); bodyLl.push(slotPtr(v)); bodyLl.push(" = alloca double\n")
+      }
+      terminated = false
+      for i in 0..rootLen {
+        stmt = ast.children[rootOff + i]
+        sk = ast.kind[stmt]
+        if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY) { continue }
+        if emitStmt(ast, tbl, mainPlan, stmt, bodyLl, stM, usedMath, "", "") {
+          terminated = true
+          break
+        }
+      }
+      if !terminated {
+        bodyLl.push("  ret double 0.000000e+00\n")
+      }
+      bodyLl.push("}\n\n")
+    }
+
     ll = str.builder(cap: 640)
     ll.push("; Exocomp Phase 5 TypeScript-Guided Tier 1 LLVM IR (zero ambient OS caps)\n")
     if usedMath[guard.MATH_ABS] == 1 { ll.push("declare double @llvm.fabs.f64(double)\n") }
@@ -470,7 +495,9 @@ impl {
 
     irStr = ll.str()
     sb = str.builder(cap: 256 + irStr.len)
-    sb.push("{\"status\":\"completed\",\"target\":\"llvm\",\"exported\":[")
+    sb.push("{\"status\":\"completed\",\"target\":\"llvm\",\"hasMain\":")
+    sb.push(hasMain ? "true" : "false")
+    sb.push(",\"exported\":[")
     sb.push(exportedJson.str())
     sb.push("],\"skipped\":[")
     sb.push(skippedJson.str())

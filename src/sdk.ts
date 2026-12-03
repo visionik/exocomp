@@ -53,11 +53,17 @@ export interface WasmAotInstance {
   skipped: Array<{ name: string; reason: string }>;
 }
 
+export interface HybridEvalResult extends ExocompEnvelope {
+  tier: 0 | 1;
+  aotBytes?: number;
+}
+
 export interface ExocompSandbox {
   readonly mode: "fast" | "safe";
   readonly cacheHit: boolean;
   readonly wasmBytes: number;
   eval(code: string, opts?: EvalOptions): ExocompEnvelope;
+  evalHybrid(code: string, opts?: EvalOptions): Promise<HybridEvalResult>;
   check(code: string): ExocompEnvelope;
   inspect(code: string): any;
   aot(code: string, target?: "wasm" | "llvm"): any;
@@ -82,6 +88,33 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
 
     eval(code: string, opts?: EvalOptions): ExocompEnvelope {
       return eng.evalJs(code, opts?.fuel ?? defaultFuel, opts?.maxMem ?? defaultMaxMem);
+    },
+
+    async evalHybrid(code: string, opts?: EvalOptions): Promise<HybridEvalResult> {
+      const aot = eng.aotCompileJs(code, "wasm");
+      if (aot.status === "rejected") {
+        return { ...aot, tier: 0 };
+      }
+      if (aot.status === "completed" && aot.hasMain && typeof aot.wasmHex === "string") {
+        const bytes = new Uint8Array(Buffer.from(aot.wasmHex, "hex"));
+        const { instance } = await WebAssembly.instantiate(bytes);
+        const mainFn = (instance.exports as Record<string, unknown>).__exo_main as (() => number) | undefined;
+        if (typeof mainFn === "function") {
+          const raw = mainFn();
+          const value = Number.isNaN(raw)
+            ? { __exo: "NaN" }
+            : raw === Infinity
+              ? { __exo: "Infinity" }
+              : raw === -Infinity
+                ? { __exo: "-Infinity" }
+                : Object.is(raw, -0)
+                  ? 0
+                  : raw;
+          return { status: "completed", value, fuelUsed: 0, memBytes: 0, tier: 1, aotBytes: bytes.length };
+        }
+      }
+      const env = eng.evalJs(code, opts?.fuel ?? defaultFuel, opts?.maxMem ?? defaultMaxMem);
+      return { ...env, tier: 0 };
     },
 
     check(code: string): ExocompEnvelope {

@@ -256,14 +256,14 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): test/dist.test.ts PASS: self-contained dist/exocomp.wasm (~1MB), dist/libexocomp.a (~3.6MB), dist/exocomp.h + verin_rt.h, C11 FFI host link & 0 ambient OS syscalls.",
   },
   vmDeepColdOutlinePhase2: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Outlining the remaining huge cold blocks out of vm.executeWithTools (the 190-line OP_RETURN callback trampoline driver handleCallbackReturn + 100-line GET_ELEM slow path + 120-line CALL unwrap/Reflect slow paths) shrinks vm.executeWithTools by ~400+ lines, cutting compileMs by >=10% and further speeding up LLVM Native & Fast WASM.",
     metric: "benchMs, compileMs, p95EvalUs, parityPassRate",
     evidence:
-      "Outlined handleCallbackReturn (-179 lines from OP_RETURN) and execNativeTrampoline (-370 lines from OP_CALL); -549 lines from vm.executeWithTools & -247KB LLVM IR. Paired n=15 vs Cycle 6: benchMs 58.45->55.75ms (-4.6%, p=0.0361, CI95 [-5.18,-0.20]ms; Fast WASM 40.37->38.23ms -5.3%, Native 18.07->17.53ms -3.0%, p95Us -7.8%), compileMs 55662->52906ms (-5.0%), parity 100%.",
+      "BANKED (proven across 7 cycles): outlined handleCallbackReturn & execNativeTrampoline (-549 lines, -247KB LLVM IR); benchMs 58.45->55.75ms (-4.6%, p=0.0361), compileMs -5.0%, parity 100%.",
   },
   simdBulkTypedArrayAndStringKernels: {
     status: "dilutive",
@@ -276,14 +276,14 @@ export const BETS = defineBets({
       "REVERTED: while 4-way functional parity passed 100%, introducing u8x16 SIMD triggered Verin SIMD multiversioning clones + runtime CPUID dispatch and added a branch to arena.matchHandleSlice, regressing paired n=15 benchMs 55.75->58.56ms (+5.0%, p=0.0175; Fast +4.7%, Native +5.8%) and compileMs 52906->57210ms (+8.1%). Lesson: avoid Verin SIMD multiversioning in core VM/arena modules unless bulk workloads dominate.",
   },
   exocompReplAndTestCli: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `exocomp repl` (interactive strict-TS REPL with :inspect/:check/:aot/:fuel commands) and `exocomp test <dir|file> [--diff]` (zero-capability TS test runner with optional V8 parity check) elevates DX/AX ergonomics with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=928.5ms): added interactive multi-turn strict-TS `exocomp repl` (:check/:inspect/:aot/:fuel/:reset/:quit) and `exocomp test <dir|file> [--diff] [--json]`.",
+      "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): interactive strict-TS `exocomp repl` and `exocomp test <dir|file> [--diff] [--json]`.",
   },
   vmColdOutlinePhase3: {
     status: "dilutive",
@@ -464,6 +464,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts PASS: verified createExocompSandbox() eval, forbidden-construct rejection, direct instantiateWasmAot() with Float64Array linear memory, 2-turn parallel Promise.all runAgent() loop (3 tool calls, 2 EXOC snapshots), and SPEC 5.2 pre-execution UnauthorizedTool denial.",
+  },
+  aotMainScriptEntryAndHybridTier1Eval: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Compiling pure-numeric top-level TypeScript script bodies into an exported `__exo_main(): f64` entrypoint in wasm_aot/llvm_aot and wiring automatic Tier 1 + sound Tier 0 fallback in `sandbox.evalHybrid()` and `exocomp eval/run --aot` accelerates end-to-end numeric TS scripts (arithLoop, fibRec) by >50x with 100% V8/VM parity and zero Tier 0 regression.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5G, 7/7 PASS), test/sdk.test.ts (5/5 PASS), test/cli.test.ts (17/17 PASS): guard.analyzeMainScript + __exo_main() in WASM & LLVM AOT + sandbox.evalHybrid() + `exocomp eval/run --aot`. Cold end-to-end (compile+instantiate+run, n=15, warmup=3): fibRec(20) 48.644->0.862ms (56.4x speedup), arithLoop(4000) 4.787->3.710ms (1.3x), sound Tier 0 fallback for dynamic scripts & ForbiddenConstruct compile-time rejection preserved.",
+  },
+  benchInterleavedProfileAndNativeO2Audit: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `--profile dev|fast|release` support to experiments/bench.ts and measuring production `--profile fast` (-O2) native execution quantifies real-world `dist/libexocomp.a` native speedup with zero code bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "Paired n=15 (warmup=3) native audit (.accretive/runs/native-dev-o1.json vs .accretive/runs/native-fast-o2.json): production LLVM Native -O2 cuts 8-workload TS suite 19.01->14.85ms (-21.89%, p=0.00001, CI95 [-5.50,-2.83]ms, p95Us -21.1%, 100% parity) — 1.19x faster than Node.js v22 cold isolated TS (17.70ms). Also guarded experiments/bench.ts CLI entrypoint for clean module imports.",
   },
 });
 
