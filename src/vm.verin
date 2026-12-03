@@ -652,11 +652,14 @@ impl {
           a.arrPush(out, val.HI_STR, sh0)
         } else if regsHi[argStart] == val.HI_REGEX {
           reId = regsLo[argStart]
-          prog = regex.compile(a.strToVerin(a.rePatHandle[reId]), a.reFlagsBits[reId])
+          rePatH = a.rePatHandle[reId]
+          reFb = a.reFlagsBits[reId]
+          reSlot = regex.findCached(a.reCache, rePatH, reFb)
+          if reSlot < 0 { reSlot = regex.getOrCompile(a.reCache, rePatH, a.strToVerin(rePatH), reFb) }
           pos = 0
           lastEnd = 0
-          while pos <= s.len {
-            mr = regex.exec(prog, s, pos, fuel - steps)
+          while reSlot >= 0 && pos <= s.len {
+            mr = regex.execCached(a.reCache, reSlot, s, pos, fuel - steps)
             steps += mr.stepsUsed
             if mr.fuelExhausted {
               return stdlib_dispatch.StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: steps, errKind: stdlib_dispatch.ERR_FUEL, errMsg: "Fuel exhausted in String.split" }

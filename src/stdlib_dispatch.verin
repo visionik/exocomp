@@ -997,9 +997,12 @@ impl {
         flgStr = builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1])
       }
       fb = regex.parseFlags(flgStr)
-      prog = regex.compile(patStr, fb)
-      if prog.errMsg != "" { return errRes(ERR_SYNTAX, prog.errMsg, 1) }
       pH = a.internStr(patStr)
+      rSlot = regex.getOrCompile(a.reCache, pH, patStr, fb)
+      if rSlot < 0 {
+        prog = regex.compile(patStr, fb)
+        return errRes(ERR_SYNTAX, prog.errMsg, 1)
+      }
       fH = a.internStr(flgStr)
       rid = a.allocRegex(pH, fH, fb)
       return okRes(val.mkTagged(val.HI_REGEX, rid), 1)
@@ -1007,44 +1010,54 @@ impl {
     if nfId == builtins.NF_REGEXP_TEST || nfId == builtins.NF_REGEXP_EXEC {
       if thisHi != val.HI_REGEX { return errRes(ERR_TYPE, "RegExp method called on non-RegExp", 1) }
       text = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
-      pat = a.strToVerin(a.rePatHandle[thisLo])
+      pH = a.rePatHandle[thisLo]
       fb = a.reFlagsBits[thisLo]
       isGlobal = fb.and(regex.FLAG_G) != 0
       startPos = isGlobal ? a.reLastIndex[thisLo] : 0
       if startPos < 0 { startPos = 0 }
-      prog = regex.compile(pat, fb)
+      rSlot = regex.findCached(a.reCache, pH, fb)
+      if rSlot < 0 { rSlot = regex.getOrCompile(a.reCache, pH, a.strToVerin(pH), fb) }
+      if rSlot < 0 { return okRes(nfId == builtins.NF_REGEXP_TEST ? val.mkBool(false) : val.mkNull(), 1) }
       if nfId == builtins.NF_REGEXP_TEST && !isGlobal {
-        tr = regex.testWithSteps(prog, text, 0, fuelRem)
+        tr = regex.testCached(a.reCache, rSlot, text, 0, fuelRem)
         if tr.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in RegExp", tr.stepsUsed) }
         return okRes(val.mkBool(tr.matched), tr.stepsUsed + 1)
       }
-      r = regex.exec(prog, text, startPos, fuelRem)
+      r = regex.execCached(a.reCache, rSlot, text, startPos, fuelRem)
       if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in RegExp", r.stepsUsed) }
       if isGlobal {
         a.reLastIndex[thisLo] = r.matched ? r.endPos : 0
       }
       if nfId == builtins.NF_REGEXP_TEST { return okRes(val.mkBool(r.matched), r.stepsUsed + 1) }
       if !r.matched { return okRes(val.mkNull(), r.stepsUsed + 1) }
-      return okRes(buildMatchArr(a, text, r, prog.numGroups), r.stepsUsed + 1)
+      return okRes(buildMatchArr(a, text, r, a.reCache.numGroups[rSlot]), r.stepsUsed + 1)
     }
     if nfId == builtins.NF_STR_MATCH {
       text = builtins.valToStr(a, thisHi, thisLo)
       pat = ""
+      pH = 0
       fb = 0
       if nArgs > 0 && argHi[argOff] == val.HI_REGEX {
-        pat = a.strToVerin(a.rePatHandle[argLo[argOff]])
+        pH = a.rePatHandle[argLo[argOff]]
+        pat = a.strToVerin(pH)
         fb = a.reFlagsBits[argLo[argOff]]
       } else if nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) {
         pat = builtins.valToStr(a, argHi[argOff], argLo[argOff])
+        pH = a.internStr(pat)
+      } else {
+        pH = a.internStr("")
       }
-      prog = regex.compile(pat, fb)
-      if prog.errMsg != "" { return errRes(ERR_SYNTAX, prog.errMsg, 1) }
+      rSlot = regex.getOrCompile(a.reCache, pH, pat, fb)
+      if rSlot < 0 {
+        prog = regex.compile(pat, fb)
+        return errRes(ERR_SYNTAX, prog.errMsg, 1)
+      }
       if fb.and(regex.FLAG_G) != 0 {
         out = a.allocArr(4)
         pos = 0
         steps = 0
         while pos <= text.len {
-          r = regex.exec(prog, text, pos, fuelRem - steps)
+          r = regex.execCached(a.reCache, rSlot, text, pos, fuelRem - steps)
           steps += r.stepsUsed
           if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in String.match", steps) }
           if !r.matched { break }
@@ -1055,24 +1068,32 @@ impl {
         if a.arrLength(out) == 0 { return okRes(val.mkNull(), steps + 1) }
         return okRes(val.mkArr(out), steps + 1)
       }
-      r = regex.exec(prog, text, 0, fuelRem)
+      r = regex.execCached(a.reCache, rSlot, text, 0, fuelRem)
       if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in String.match", r.stepsUsed) }
       if !r.matched { return okRes(val.mkNull(), r.stepsUsed + 1) }
-      return okRes(buildMatchArr(a, text, r, prog.numGroups), r.stepsUsed + 1)
+      return okRes(buildMatchArr(a, text, r, a.reCache.numGroups[rSlot]), r.stepsUsed + 1)
     }
     if nfId == builtins.NF_STR_SEARCH {
       text = builtins.valToStr(a, thisHi, thisLo)
       pat = ""
+      pH = 0
       fb = 0
       if nArgs > 0 && argHi[argOff] == val.HI_REGEX {
-        pat = a.strToVerin(a.rePatHandle[argLo[argOff]])
+        pH = a.rePatHandle[argLo[argOff]]
+        pat = a.strToVerin(pH)
         fb = a.reFlagsBits[argLo[argOff]]
       } else if nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) {
         pat = builtins.valToStr(a, argHi[argOff], argLo[argOff])
+        pH = a.internStr(pat)
+      } else {
+        pH = a.internStr("")
       }
-      prog = regex.compile(pat, fb)
-      if prog.errMsg != "" { return errRes(ERR_SYNTAX, prog.errMsg, 1) }
-      r = regex.exec(prog, text, 0, fuelRem)
+      rSlot = regex.getOrCompile(a.reCache, pH, pat, fb)
+      if rSlot < 0 {
+        prog = regex.compile(pat, fb)
+        return errRes(ERR_SYNTAX, prog.errMsg, 1)
+      }
+      r = regex.execCached(a.reCache, rSlot, text, 0, fuelRem)
       if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in String.search", r.stepsUsed) }
       return okRes(val.mkSmi(r.matched ? r.start : -1), r.stepsUsed + 1)
     }
@@ -1081,23 +1102,26 @@ impl {
       if nArgs < 1 { sh = a.internStr(text); return okRes(val.mkStr(sh), 1) }
       repl = nArgs >= 2 ? builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1]) : "undefined"
       if argHi[argOff] == val.HI_REGEX {
-        pat = a.strToVerin(a.rePatHandle[argLo[argOff]])
+        pH = a.rePatHandle[argLo[argOff]]
         fb = a.reFlagsBits[argLo[argOff]]
         isG = nfId == builtins.NF_STR_REPLACE_ALL || fb.and(regex.FLAG_G) != 0
         if nfId == builtins.NF_STR_REPLACE_ALL && fb.and(regex.FLAG_G) == 0 {
           return errRes(ERR_TYPE, "String.prototype.replaceAll called with a non-global RegExp", 1)
         }
-        prog = regex.compile(pat, fb)
+        rSlot = regex.findCached(a.reCache, pH, fb)
+        if rSlot < 0 { rSlot = regex.getOrCompile(a.reCache, pH, a.strToVerin(pH), fb) }
+        if rSlot < 0 { sh = a.internStr(text); return okRes(val.mkStr(sh), 1) }
+        nGrp = a.reCache.numGroups[rSlot]
         sb = str.builder(cap: text.len + 16)
         pos = 0
         steps = 0
         while pos <= text.len {
-          r = regex.exec(prog, text, pos, fuelRem - steps)
+          r = regex.execCached(a.reCache, rSlot, text, pos, fuelRem - steps)
           steps += r.stepsUsed
           if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in String.replace", steps) }
           if !r.matched { break }
           if r.start > pos { sb.push(text.slice(pos, r.start)) }
-          sb.push(expandRepl(repl, text, r, prog.numGroups))
+          sb.push(expandRepl(repl, text, r, nGrp))
           if !isG {
             pos = r.endPos
             break

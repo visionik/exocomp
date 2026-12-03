@@ -59,10 +59,36 @@ interface {
     fuelExhausted: bool
   }
 
+  /// Flat SoA per-isolate cache of compiled Thompson NFA programs (zero bytes allocated when unused).
+  struct RegexCache {
+    keyPat: u32[]
+    keyFlags: u32[]
+    opOff: u32[]
+    opLen: u32[]
+    numGroups: u32[]
+    op: u32[]
+    a: u32[]
+    b: u32[]
+    classOff: u32[]
+    classLen: u32[]
+    rangeLo: u8[]
+    rangeHi: u8[]
+  }
+
   /// Parse flag string ("gimsu...") into a bitmask (-1 on invalid flag).
   pure fn parseFlags(flags: str): int
   /// Compile a JS regular expression pattern + flags bitmask into a Thompson NFA.
   pure fn compile(pattern: str, flags: int): RegexProg
+  /// Create an empty flat SoA NFA cache (zero initial slab allocation).
+  pure fn newCache(): RegexCache
+  /// Look up an already-cached `(patKey, flags)` slot without allocating a pattern string (-1 on miss).
+  pure fn findCached(c: RegexCache, patKey: int, flags: int): int
+  /// Look up or compile & cache a pattern by `(patKey, flags)`, returning slot index or -1 on SyntaxError.
+  fn getOrCompile(c: RegexCache, patKey: int, pattern: str, flags: int): int
+  /// Execute a cached Thompson NFA slot against `text` starting at `startPos`.
+  pure fn execCached(c: RegexCache, slot: int, text: str, startPos: int, maxSteps: int): MatchResult
+  /// Fast zero-slot boolean match on a cached Thompson NFA slot.
+  pure fn testCached(c: RegexCache, slot: int, text: str, startPos: int, maxSteps: int): TestResult
   /// Execute `prog` against `text` starting at byte index `startPos` with a step budget `maxSteps`.
   pure fn exec(prog: RegexProg, text: str, startPos: int, maxSteps: int): MatchResult
   /// Fast zero-slot boolean match with deterministic step metering (for non-global RegExp.prototype.test).
@@ -553,16 +579,75 @@ impl {
     }
   }
 
-  pure fn matchClass(prog: RegexProg, cid: int, neg: int, ch: int, ignoreCase: bool): bool {
-    off = prog.classOff[cid]
-    ln = prog.classLen[cid]
+  fn newCache {
+    return RegexCache {
+      keyPat: u32[](cap: 0),
+      keyFlags: u32[](cap: 0),
+      opOff: u32[](cap: 0),
+      opLen: u32[](cap: 0),
+      numGroups: u32[](cap: 0),
+      op: u32[](cap: 0),
+      a: u32[](cap: 0),
+      b: u32[](cap: 0),
+      classOff: u32[](cap: 0),
+      classLen: u32[](cap: 0),
+      rangeLo: u8[](cap: 0),
+      rangeHi: u8[](cap: 0),
+    }
+  }
+
+  fn findCached {
+    cnt = c.keyPat.len
+    for i in 0..cnt {
+      if c.keyPat[i] == patKey && c.keyFlags[i] == flags {
+        return i
+      }
+    }
+    return -1
+  }
+
+  fn getOrCompile {
+    hit = findCached(c, patKey, flags)
+    if hit >= 0 { return hit }
+    prog = compile(pattern, flags)
+    if prog.errMsg != "" { return -1 }
+    opBase = c.op.len
+    clsBase = c.classOff.len
+    rngBase = c.rangeLo.len
+    for i in 0..prog.instCount {
+      iop = prog.op[i]
+      ia = prog.a[i]
+      if iop == OP_CLASS { ia += clsBase }
+      c.op.push(iop)
+      c.a.push(ia)
+      c.b.push(prog.b[i])
+    }
+    for ci in 0..prog.classCount {
+      c.classOff.push(prog.classOff[ci] + rngBase)
+      c.classLen.push(prog.classLen[ci])
+    }
+    for ri in 0..prog.rangeLo.len {
+      c.rangeLo.push(prog.rangeLo[ri])
+      c.rangeHi.push(prog.rangeHi[ri])
+    }
+    slot = c.keyPat.len
+    c.keyPat.push(patKey)
+    c.keyFlags.push(flags)
+    c.opOff.push(opBase)
+    c.opLen.push(prog.instCount)
+    c.numGroups.push(prog.numGroups)
+    return slot
+  }
+
+  pure fn matchClassRaw(classOff: u32[], classLen: u32[], rangeLo: u8[], rangeHi: u8[], cid: int, neg: int, ch: int, ignoreCase: bool): bool {
+    off = classOff[cid]
+    ln = classLen[cid]
     c = ignoreCase ? toLowerByte(ch) : ch
     hit = false
     for i in 0..ln {
-      lo = prog.rangeLo[off + i]
-      hi = prog.rangeHi[off + i]
+      lo = rangeLo[off + i]
+      hi = rangeHi[off + i]
       if ignoreCase {
-        // Check both original and lowercased bounds cleanly
         if (ch >= lo && ch <= hi) || (c >= toLowerByte(lo) && c <= toLowerByte(hi)) {
           hit = true
           break
@@ -579,15 +664,15 @@ impl {
 
   /// Find deterministic first consuming instruction (OP_CHAR or OP_CLASS) reachable from pc=0
   /// without branching (only crossing OP_SAVE, OP_JMP, and non-multiline OP_BOL). Returns pc or -1.
-  pure fn findPrefilterPc(prog: RegexProg, multiline: bool): int {
+  pure fn findPrefilterPcRaw(pOp: u32[], pA: u32[], opBase: int, instCount: int, multiline: bool): int {
     pc = 0
     hops = 0
-    while pc < prog.instCount && hops < 16 {
-      op = prog.op[pc]
+    while pc < instCount && hops < 16 {
+      op = pOp[opBase + pc]
       if op == OP_SAVE {
         pc += 1
       } else if op == OP_JMP {
-        pc = prog.a[pc]
+        pc = pA[opBase + pc]
       } else if op == OP_BOL && !multiline {
         pc += 1
       } else if op == OP_CHAR || op == OP_CLASS {
@@ -600,12 +685,12 @@ impl {
     return -1
   }
 
-  fn exec {
-    nSlots = (prog.numGroups + 1) * 2
+  pure fn execRaw(pOp: u32[], pA: u32[], pB: u32[], opBase: int, nInst: int, classOff: u32[], classLen: u32[], rangeLo: u8[], rangeHi: u8[], numGroups: int, flags: int, text: str, startPos: int, maxSteps: int): MatchResult {
+    nSlots = (numGroups + 1) * 2
     bestSlots = i32[nSlots]
     for i in 0..nSlots { bestSlots[i] = -1 }
 
-    if prog.errMsg != "" || prog.instCount == 0 {
+    if nInst == 0 {
       return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: 0, fuelExhausted: false }
     }
 
@@ -615,10 +700,9 @@ impl {
       return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: 0, fuelExhausted: false }
     }
 
-    nInst = prog.instCount
-    ignoreCase = prog.flags.and(FLAG_I) != 0
-    multiline = prog.flags.and(FLAG_M) != 0
-    dotAll = prog.flags.and(FLAG_S) != 0
+    ignoreCase = flags.and(FLAG_I) != 0
+    multiline = flags.and(FLAG_M) != 0
+    dotAll = flags.and(FLAG_S) != 0
 
     // Lockstep Thompson NFA thread pools (at most nInst active states per byte!)
     curStates = u32[nInst + 2]
@@ -636,14 +720,14 @@ impl {
     found = false
 
     // Try leftmost start positions in order (exact JS leftmost-first semantics)
-    anchoredStart = !multiline && nInst >= 2 && prog.op[1] == OP_BOL
+    anchoredStart = !multiline && nInst >= 2 && pOp[opBase + 1] == OP_BOL
     maxTry = anchoredStart ? (startPos == 0 ? 0 : -1) : tLen
 
     // Deterministic first-byte prefilter (skips impossible start positions in O(1)!)
-    prefPc = findPrefilterPc(prog, multiline)
-    prefOp = prefPc >= 0 ? prog.op[prefPc] : 0
-    prefA = prefPc >= 0 ? prog.a[prefPc] : 0
-    prefB = prefPc >= 0 ? prog.b[prefPc] : 0
+    prefPc = findPrefilterPcRaw(pOp, pA, opBase, nInst, multiline)
+    prefOp = prefPc >= 0 ? pOp[opBase + prefPc] : 0
+    prefA = prefPc >= 0 ? pA[opBase + prefPc] : 0
+    prefB = prefPc >= 0 ? pB[opBase + prefPc] : 0
     prefLower = (prefOp == OP_CHAR && ignoreCase) ? toLowerByte(prefA) : prefA
 
     tryStart = startPos
@@ -655,7 +739,7 @@ impl {
           ok0 = ignoreCase ? (toLowerByte(b0) == prefLower) : (b0 == prefA)
           if !ok0 { tryStart += 1; continue }
         } else {
-          if !matchClass(prog, prefA, prefB, b0, ignoreCase) { tryStart += 1; continue }
+          if !matchClassRaw(classOff, classLen, rangeLo, rangeHi, prefA, prefB, b0, ignoreCase) { tryStart += 1; continue }
         }
       }
 
@@ -676,15 +760,15 @@ impl {
           return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: steps, fuelExhausted: true }
         }
         eOff = epsTop * nSlots
-        op = prog.op[st]
+        op = pOp[opBase + st]
         match op {
           5 => { // OP_JMP
-            epsState[epsTop] = prog.a[st]
+            epsState[epsTop] = pA[opBase + st]
             epsTop += 1
           }
           4 => { // OP_SPLIT
-            s2 = prog.b[st]
-            s1 = prog.a[st]
+            s2 = pB[opBase + st]
+            s1 = pA[opBase + st]
             if epsTop + 2 < nInst * 2 + 8 {
               dOff = (epsTop + 1) * nSlots
               for si in 0..nSlots { epsSlots[dOff + si] = epsSlots[eOff + si] }
@@ -694,7 +778,7 @@ impl {
             }
           }
           9 => { // OP_SAVE
-            slotIdx = prog.a[st]
+            slotIdx = pA[opBase + st]
             if slotIdx < nSlots { epsSlots[eOff + slotIdx] = pos }
             epsState[epsTop] = st + 1
             epsTop += 1
@@ -713,7 +797,7 @@ impl {
             prevW = pos > 0 && isWordByte(tb[pos - 1])
             curW = pos < tLen && isWordByte(tb[pos])
             isB = prevW != curW
-            if (prog.a[st] == 0 ? isB : !isB) {
+            if (pA[opBase + st] == 0 ? isB : !isB) {
               epsState[epsTop] = st + 1; epsTop += 1
             }
           }
@@ -741,15 +825,15 @@ impl {
         for ti in 0..curCnt {
           st = curStates[ti]
           tOff = ti * nSlots
-          op = prog.op[st]
+          op = pOp[opBase + st]
           hit = false
           if op == OP_CHAR {
-            want = prog.a[st]
+            want = pA[opBase + st]
             hit = ignoreCase ? (toLowerByte(ch) == toLowerByte(want)) : (ch == want)
           } else if op == OP_ANY {
             hit = dotAll ? true : (ch != 10 && ch != 13)
           } else if op == OP_CLASS {
-            hit = matchClass(prog, prog.a[st], prog.b[st], ch, ignoreCase)
+            hit = matchClassRaw(classOff, classLen, rangeLo, rangeHi, pA[opBase + st], pB[opBase + st], ch, ignoreCase)
           }
           if !hit { continue }
 
@@ -766,15 +850,15 @@ impl {
               return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: steps, fuelExhausted: true }
             }
             eOff = epsTop * nSlots
-            eop = prog.op[es]
+            eop = pOp[opBase + es]
             match eop {
               5 => { // OP_JMP
-                epsState[epsTop] = prog.a[es]
+                epsState[epsTop] = pA[opBase + es]
                 epsTop += 1
               }
               4 => { // OP_SPLIT
-                s2 = prog.b[es]
-                s1 = prog.a[es]
+                s2 = pB[opBase + es]
+                s1 = pA[opBase + es]
                 if epsTop + 2 < nInst * 2 + 8 {
                   dOff = (epsTop + 1) * nSlots
                   for si in 0..nSlots { epsSlots[dOff + si] = epsSlots[eOff + si] }
@@ -784,7 +868,7 @@ impl {
                 }
               }
               9 => { // OP_SAVE
-                slotIdx = prog.a[es]
+                slotIdx = pA[opBase + es]
                 if slotIdx < nSlots { epsSlots[eOff + slotIdx] = nextPos }
                 epsState[epsTop] = es + 1
                 epsTop += 1
@@ -803,7 +887,7 @@ impl {
                 prevW = nextPos > 0 && isWordByte(tb[nextPos - 1])
                 curW = nextPos < tLen && isWordByte(tb[nextPos])
                 isB = prevW != curW
-                if (prog.a[es] == 0 ? isB : !isB) {
+                if (pA[opBase + es] == 0 ? isB : !isB) {
                   epsState[epsTop] = es + 1; epsTop += 1
                 }
               }
@@ -848,8 +932,8 @@ impl {
     return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: steps, fuelExhausted: false }
   }
 
-  fn testWithSteps {
-    if prog.errMsg != "" || prog.instCount == 0 {
+  pure fn testRaw(pOp: u32[], pA: u32[], pB: u32[], opBase: int, nInst: int, classOff: u32[], classLen: u32[], rangeLo: u8[], rangeHi: u8[], flags: int, text: str, startPos: int, maxSteps: int): TestResult {
+    if nInst == 0 {
       return TestResult { matched: false, stepsUsed: 0, fuelExhausted: false }
     }
     tb = bytes(text)
@@ -857,12 +941,10 @@ impl {
     if startPos > tLen {
       return TestResult { matched: false, stepsUsed: 0, fuelExhausted: false }
     }
-    nInst = prog.instCount
-    ignoreCase = prog.flags.and(FLAG_I) != 0
-    multiline = prog.flags.and(FLAG_M) != 0
-    dotAll = prog.flags.and(FLAG_S) != 0
+    ignoreCase = flags.and(FLAG_I) != 0
+    multiline = flags.and(FLAG_M) != 0
+    dotAll = flags.and(FLAG_S) != 0
 
-    // Zero-slot Thompson NFA (no capture slot copies at all!)
     curStates = u32[nInst + 2]
     nextStates = u32[nInst + 2]
     seenGen = u32[nInst + 2]
@@ -871,13 +953,13 @@ impl {
     gen = 1
     steps = 0
     budget = maxSteps > 0 ? maxSteps : 1000000
-    anchoredStart = !multiline && nInst >= 2 && prog.op[1] == OP_BOL
+    anchoredStart = !multiline && nInst >= 2 && pOp[opBase + 1] == OP_BOL
     maxTry = anchoredStart ? (startPos == 0 ? 0 : -1) : tLen
 
-    prefPc = findPrefilterPc(prog, multiline)
-    prefOp = prefPc >= 0 ? prog.op[prefPc] : 0
-    prefA = prefPc >= 0 ? prog.a[prefPc] : 0
-    prefB = prefPc >= 0 ? prog.b[prefPc] : 0
+    prefPc = findPrefilterPcRaw(pOp, pA, opBase, nInst, multiline)
+    prefOp = prefPc >= 0 ? pOp[opBase + prefPc] : 0
+    prefA = prefPc >= 0 ? pA[opBase + prefPc] : 0
+    prefB = prefPc >= 0 ? pB[opBase + prefPc] : 0
     prefLower = (prefOp == OP_CHAR && ignoreCase) ? toLowerByte(prefA) : prefA
 
     tryStart = startPos
@@ -889,7 +971,7 @@ impl {
           ok0 = ignoreCase ? (toLowerByte(b0) == prefLower) : (b0 == prefA)
           if !ok0 { tryStart += 1; continue }
         } else {
-          if !matchClass(prog, prefA, prefB, b0, ignoreCase) { tryStart += 1; continue }
+          if !matchClassRaw(classOff, classLen, rangeLo, rangeHi, prefA, prefB, b0, ignoreCase) { tryStart += 1; continue }
         }
       }
 
@@ -907,12 +989,12 @@ impl {
         if steps > budget {
           return TestResult { matched: false, stepsUsed: steps, fuelExhausted: true }
         }
-        match prog.op[st] {
-          5 => { epsState[epsTop] = prog.a[st]; epsTop += 1 }
+        match pOp[opBase + st] {
+          5 => { epsState[epsTop] = pA[opBase + st]; epsTop += 1 }
           4 => {
             if epsTop + 2 < nInst * 2 + 8 {
-              epsState[epsTop] = prog.b[st]
-              epsState[epsTop + 1] = prog.a[st]
+              epsState[epsTop] = pB[opBase + st]
+              epsState[epsTop + 1] = pA[opBase + st]
               epsTop += 2
             }
           }
@@ -931,7 +1013,7 @@ impl {
             prevW = pos > 0 && isWordByte(tb[pos - 1])
             curW = pos < tLen && isWordByte(tb[pos])
             isB = prevW != curW
-            if (prog.a[st] == 0 ? isB : !isB) { epsState[epsTop] = st + 1; epsTop += 1 }
+            if (pA[opBase + st] == 0 ? isB : !isB) { epsState[epsTop] = st + 1; epsTop += 1 }
           }
           10 => { return TestResult { matched: true, stepsUsed: steps, fuelExhausted: false } }
           _ => { curStates[curCnt] = st; curCnt += 1 }
@@ -945,15 +1027,15 @@ impl {
         gen += 1
         for ti in 0..curCnt {
           st = curStates[ti]
-          op = prog.op[st]
+          op = pOp[opBase + st]
           hit = false
           if op == OP_CHAR {
-            want = prog.a[st]
+            want = pA[opBase + st]
             hit = ignoreCase ? (toLowerByte(ch) == toLowerByte(want)) : (ch == want)
           } else if op == OP_ANY {
             hit = dotAll ? true : (ch != 10 && ch != 13)
           } else if op == OP_CLASS {
-            hit = matchClass(prog, prog.a[st], prog.b[st], ch, ignoreCase)
+            hit = matchClassRaw(classOff, classLen, rangeLo, rangeHi, pA[opBase + st], pB[opBase + st], ch, ignoreCase)
           }
           if !hit { continue }
           epsState[0] = st + 1
@@ -967,12 +1049,12 @@ impl {
             if steps > budget {
               return TestResult { matched: false, stepsUsed: steps, fuelExhausted: true }
             }
-            match prog.op[es] {
-              5 => { epsState[epsTop] = prog.a[es]; epsTop += 1 }
+            match pOp[opBase + es] {
+              5 => { epsState[epsTop] = pA[opBase + es]; epsTop += 1 }
               4 => {
                 if epsTop + 2 < nInst * 2 + 8 {
-                  epsState[epsTop] = prog.b[es]
-                  epsState[epsTop + 1] = prog.a[es]
+                  epsState[epsTop] = pB[opBase + es]
+                  epsState[epsTop + 1] = pA[opBase + es]
                   epsTop += 2
                 }
               }
@@ -991,7 +1073,7 @@ impl {
                 prevW = nextPos > 0 && isWordByte(tb[nextPos - 1])
                 curW = nextPos < tLen && isWordByte(tb[nextPos])
                 isB = prevW != curW
-                if (prog.a[es] == 0 ? isB : !isB) { epsState[epsTop] = es + 1; epsTop += 1 }
+                if (pA[opBase + es] == 0 ? isB : !isB) { epsState[epsTop] = es + 1; epsTop += 1 }
               }
               10 => { return TestResult { matched: true, stepsUsed: steps, fuelExhausted: false } }
               _ => { nextStates[nextCnt] = es; nextCnt += 1 }
@@ -1005,6 +1087,30 @@ impl {
       tryStart += 1
     }
     return TestResult { matched: false, stepsUsed: steps, fuelExhausted: false }
+  }
+
+  fn execCached {
+    return execRaw(c.op, c.a, c.b, c.opOff[slot], c.opLen[slot], c.classOff, c.classLen, c.rangeLo, c.rangeHi, c.numGroups[slot], c.keyFlags[slot], text, startPos, maxSteps)
+  }
+
+  fn testCached {
+    return testRaw(c.op, c.a, c.b, c.opOff[slot], c.opLen[slot], c.classOff, c.classLen, c.rangeLo, c.rangeHi, c.keyFlags[slot], text, startPos, maxSteps)
+  }
+
+  fn exec {
+    if prog.errMsg != "" {
+      emptySlots = i32[(prog.numGroups + 1) * 2]
+      for i in 0..emptySlots.len { emptySlots[i] = -1 }
+      return MatchResult { matched: false, start: -1, endPos: -1, slots: emptySlots, stepsUsed: 0, fuelExhausted: false }
+    }
+    return execRaw(prog.op, prog.a, prog.b, 0, prog.instCount, prog.classOff, prog.classLen, prog.rangeLo, prog.rangeHi, prog.numGroups, prog.flags, text, startPos, maxSteps)
+  }
+
+  fn testWithSteps {
+    if prog.errMsg != "" {
+      return TestResult { matched: false, stepsUsed: 0, fuelExhausted: false }
+    }
+    return testRaw(prog.op, prog.a, prog.b, 0, prog.instCount, prog.classOff, prog.classLen, prog.rangeLo, prog.rangeHi, prog.flags, text, startPos, maxSteps)
   }
 
   fn testMatch {

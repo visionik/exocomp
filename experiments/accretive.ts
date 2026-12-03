@@ -706,24 +706,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `exocomp explain` & `GET /metrics` verified in CI.",
   },
   phase5AotModuleNumericConstsAndMathConstants: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Supporting top-level `const` numeric/boolean globals and `Math.PI`/`E`/`SQRT2`/`SQRT1_2`/`LN2`/`LN10`/`LOG2E`/`LOG10E` constants in src/aot/guard.verin, src/aot/wasm_aot.verin (inlined as zero-overhead f64.const immediates and allowed in SIMD fill/scale loops), and src/aot/llvm_aot.verin eliminates unnecessary Tier 0 VM fallbacks on real-world numeric TS scripts, unlocking >200x Tier 1 WASM/LLVM AOT speedups with 100% bit-exact IEEE-754 parity.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5R, 18/18 PASS): top-level `const` globals (TDZ-sound, local-shadow safe) & all 8 IEEE-754 `Math.*` constants inline to zero-overhead immediates across WASM AOT, 128-bit SIMD (`countLines` with `const NEWLINE = 10`, `fillPi` with `Math.PI`), `__exo_main()`, and LLVM `-O3` (`opt -passes=verify` + clang native 0-ULP bit-exact match vs V8); `area(1..4000)` with `const SCALE = 0.25` + `Math.PI` speeds up 27.044ms -> 0.01734ms (**1,559x** over Tier 0 VM).",
+      "BANKED (proven across 7 cycles): module-level `const` globals & 8 IEEE-754 `Math.*` constants across WASM/SIMD/LLVM (`1,559x` over Tier 0 VM).",
   },
   expandedTsCorpus50RealWorldPrograms: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Expanding the standalone TypeScript verification corpus from 40 to 50 real-world systems & AI-agent programs (SemVer solver, HTTP param router, SQL WHERE engine, A* grid pathfinder, Markdown table parser, Tarjan SCC, Circuit Breaker FSM, Count-Min Sketch, Fixed-Point Ledger, JWT claims verifier) verified 4-way (Safe WASM == Fast WASM == LLVM Native == Node.js V8) strengthens real-world TypeScript correctness and DX with zero runtime regression.",
     metric: "parityPassRate, dxAxScore",
     evidence:
-      "test/corpus.test.ts PASS: 50/50 standalone .ts programs 100% 4-way parity (Safe WASM == Fast WASM == LLVM Native == Node.js V8). New corpus files #44/#45/#46/#49 caught & led to fixing TypeScript chained non-null assertions (`arr[i]!.push(v)`, `map.get(k)!.format()`) in `parseCallAndMemberTail` in src/parser.verin (3-line fix), and corpus #41 exposed a >1,000ms `String.prototype.split(RegExp)` bottleneck queued for Cycle 26.",
+      "BANKED (proven across 7 cycles; now expanded to 60 programs): 50/50 4-way parity & chained non-null assertion fix in src/parser.verin.",
   },
   phase5AotDoWhileLogicalOpsAndWasmSimdClampBias: {
     status: "accretive",
@@ -844,6 +844,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts PASS: verified `onToolCall` & `onTurn` firing accurately across multi-turn parallel tool batches, pre-aborted `AbortSignal` returning `status: 'aborted'` (0 turns), and `timeoutMs: 40` promptly aborting a 2s stalled tool handler cleanly.",
+  },
+  tier0RegexNfaCompilationCache: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Caching compiled Thompson NFA `RegexProg` instances by `(patStrId, flagsBits)` in a flat SoA `RegexCache` on `Arena` (zero initial allocation when unused, zero pattern-string allocation on cache hit via `findCached`) eliminates redundant `regex.compile()` allocations across `.test()`, `.exec()`, `String.match`, `search`, `replace`, and `split`, accelerating regex-heavy workloads with zero regression on core Tier 0 `benchMs`.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "Interleaved ABBA (`n=15`) on repeated-RegExp loop (`.test()` + `.match()` + `.replace()` across 3 alternating patterns): `81.272ms -> 37.103ms` (**2.19x speedup**, `-54.3%` latency, value=1920 identical). Core Tier 0 `experiments/bench.ts ab` (`n=15`): `44.265ms -> 40.169ms` (`-9.25%`, zero regression). Phase 2 4-way RegExp + ReDoS NFA (`22.8ms` / `16.8ms` 3-engine total) 100% PASS.",
+  },
+  expandedTsCorpus60RealWorldPrograms: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Expanding `test/corpus/` from 50 to 60 standalone real-world TypeScript programs (Bloom Filter, EventEmitter, Sliding-Window Rate Limiter, HTML Tokenizer, Glob Matcher, Merkle Tree, Raft Log Replication, Matrix LU Solver, Myers Diff, Cron Next-Trigger Evaluator) verified across all 4 engines (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`) hardens real-world TypeScript compatibility and surfaces edge-case gaps with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/corpus.test.ts PASS: 60/60 standalone .ts programs 100% 4-way parity (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`). Corpus #53 & #55 caught & led to implementing array/object destructuring parameters (`([k, t]) => ...`, `({ id }) => ...`) across arrows, functions & methods plus fixing speculative `errBytes` cleanup in src/parser.verin.",
   },
 });
 
