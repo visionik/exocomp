@@ -312,6 +312,12 @@ impl {
         pushF64Const(buf, guard.mathConstLo(mc), guard.mathConstHi(mc))
         return
       }
+      slLen = guard.matchStaticArrLen(ast, plan, nodeId)
+      if slLen >= 0 {
+        fLen = slLen + 0.0
+        pushF64Const(buf, f64.bitsLo(fLen), f64.bitsHi(fLen))
+        return
+      }
       arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
       vt = emitElemAddr(ast, tbl, plan, fnIdx, arrSl, b, buf, tmpSlot, tmpAddrSlot)
       emitTypedLoad(buf, vt)
@@ -649,7 +655,7 @@ impl {
     if (nodeId == parser.NO_NODE) { return false }
     k = ast.kind[nodeId]
     if k == parser.NK_NUM_LIT { return true }
-    if k == parser.NK_MEMBER { return guard.matchMathConst(ast, nodeId, plan.varNameIds) != guard.MC_NONE }
+    if k == parser.NK_MEMBER { return guard.matchMathConst(ast, nodeId, plan.varNameIds) != guard.MC_NONE || guard.matchStaticArrLen(ast, plan, nodeId) >= 0 }
     if k == parser.NK_IDENT {
       sl = guard.resolveVarSlot(ast, plan, ast.a[nodeId])
       if sl >= 0 { return sl != idxSlot && plan.varTypes[sl] == guard.VT_F64 }
@@ -682,8 +688,12 @@ impl {
     boundSlot = -1
     if ast.kind[boundNode] == parser.NK_IDENT {
       boundSlot = guard.resolveVarSlot(ast, plan, ast.a[boundNode])
-      if (boundSlot < 0 || boundSlot == idxSlot || plan.varTypes[boundSlot] != guard.VT_F64) { return none }
-    } else if ast.kind[boundNode] != parser.NK_NUM_LIT {
+      if boundSlot >= 0 {
+        if (boundSlot == idxSlot || plan.varTypes[boundSlot] != guard.VT_F64) { return none }
+      } else if guard.resolveModConst(ast, tbl, ast.a[boundNode]) < 0 {
+        return none
+      }
+    } else if ast.kind[boundNode] != parser.NK_NUM_LIT && guard.matchStaticArrLen(ast, plan, boundNode) < 0 {
       return none
     }
 
@@ -2837,6 +2847,22 @@ impl {
     }
     if k == parser.NK_VAR_DECL {
       sl = guard.resolveVarSlot(ast, plan, b)
+      if plan.varTypes[sl] != guard.VT_F64 {
+        off = plan.varStaticOff[sl]
+        sLen = plan.varStaticLen[sl]
+        vtA = plan.varTypes[sl]
+        elemB = vtA == guard.VT_F64_ARR ? 8 : (vtA == guard.VT_U8_ARR ? 1 : 4)
+        byteLen = sLen * elemB
+        buf.push(65); pushSleb(buf, off)
+        buf.push(33); pushUleb(buf, sl)
+        if byteLen > 0 {
+          buf.push(65); pushSleb(buf, off)
+          buf.push(65); buf.push(0)
+          buf.push(65); pushSleb(buf, byteLen)
+          buf.push(252); buf.push(11); buf.push(0) // memory.fill 0
+        }
+        return
+      }
       if c != parser.NO_NODE {
         emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
       } else {
@@ -3149,7 +3175,20 @@ impl {
     // Check if the entire top-level script body can also compile to exported `__exo_main(): f64`!
     mainPlan = guard.analyzeMainScript(ast, tbl)
     hasMain = mainPlan.eligible
+    mainHasSimd = false
     if hasMain {
+      if mainPlan.usesMemory { anyMemory = true }
+      if mainPlan.usesMemory {
+        for i in 0..rootLen {
+          stS = ast.children[rootOff + i]
+          skS = ast.kind[stS]
+          if (skS == parser.NK_FUNC_DECL || skS == parser.NK_EMPTY) { continue }
+          if hasSimdReduction(ast, tbl, mainPlan, stS) {
+            mainHasSimd = true
+            break
+          }
+        }
+      }
       mainIdx = expCount
       typeBodies.push(96) // 0x60 func () -> f64
       pushUleb(typeBodies, 0)
@@ -3160,17 +3199,42 @@ impl {
       expBodies.push(0)
       pushUleb(expBodies, mainIdx)
 
-      extraF64m = mainPlan.localCount + 3
       tmpSlotM = mainPlan.localCount
+      tmpAddrSlotM = mainPlan.localCount + 3
+      locTypes = u8[](cap: mainPlan.localCount + 12)
+      for v in 0..mainPlan.localCount {
+        locTypes.push(mainPlan.varTypes[v] == guard.VT_F64 ? VAL_F64 : VAL_I32)
+      }
+      locTypes.push(VAL_F64); locTypes.push(VAL_F64); locTypes.push(VAL_F64)
+      if mainHasSimd {
+        for z in 0..6 { locTypes.push(VAL_I32) }
+        for z in 0..3 { locTypes.push(VAL_V128) }
+      } else if mainPlan.usesMemory {
+        locTypes.push(VAL_I32)
+      }
+      // Run-length encode local declaration groups
+      nGroups = 0
+      gIdx = 0
+      while gIdx < locTypes.len {
+        curT = locTypes[gIdx]
+        while gIdx < locTypes.len && locTypes[gIdx] == curT { gIdx += 1 }
+        nGroups += 1
+      }
       fnBodyM = u8[](cap: 128)
-      fnBodyM.push(1)
-      pushUleb(fnBodyM, extraF64m)
-      fnBodyM.push(VAL_F64)
+      pushUleb(fnBodyM, nGroups)
+      gIdx = 0
+      while gIdx < locTypes.len {
+        curT = locTypes[gIdx]
+        runStart = gIdx
+        while gIdx < locTypes.len && locTypes[gIdx] == curT { gIdx += 1 }
+        pushUleb(fnBodyM, gIdx - runStart)
+        fnBodyM.push(curT)
+      }
       for i in 0..rootLen {
         stmt = ast.children[rootOff + i]
         sk = ast.kind[stmt]
         if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY) { continue }
-        emitStmt(ast, tbl, mainPlan, mainIdx, stmt, fnBodyM, tmpSlotM, tmpSlotM + 3, 0, 0, false)
+        emitStmt(ast, tbl, mainPlan, mainIdx, stmt, fnBodyM, tmpSlotM, tmpAddrSlotM, 0, 0, mainHasSimd)
       }
       pushF64Const(fnBodyM, 0, 0)
       fnBodyM.push(11)
@@ -3195,8 +3259,13 @@ impl {
 
       totalExports = expCount
       if anyMemory {
-        // Section 5: 1 linear memory with initial 1 page (64KB), unbounded max
-        memSec.push(1); memSec.push(0); memSec.push(1)
+        initPages = 1
+        if hasMain && mainPlan.staticMemBytes > 0 {
+          needPages = (mainPlan.staticMemBytes + 65535).shr.u(16)
+          if needPages > initPages { initPages = needPages }
+        }
+        // Section 5: 1 linear memory with initial `initPages` pages (64KB each), unbounded max
+        memSec.push(1); memSec.push(0); pushUleb(memSec, initPages)
         pushSection(wasm, 5, memSec)
         pushStr(expBodies, "memory")
         expBodies.push(2) // export kind: memory
@@ -3217,6 +3286,8 @@ impl {
     sb = str.builder(cap: 256 + hexOut.len)
     sb.push("{\"status\":\"completed\",\"target\":\"wasm\",\"hasMain\":")
     sb.push(hasMain ? "true" : "false")
+    sb.push(",\"mainSimd\":")
+    sb.push(mainHasSimd ? "true" : "false")
     sb.push(",\"usesMemory\":")
     sb.push(anyMemory ? "true" : "false")
     sb.push(",\"exported\":[")

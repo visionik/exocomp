@@ -522,7 +522,11 @@ export function explainCode(eng: Awaited<ReturnType<typeof loadExocompEngine>>, 
     engine: eng.mode,
     caps: "none" as const,
     tools: Array.isArray(chk.tools) ? chk.tools : [],
+    hasMain: Boolean(wasmAot.hasMain),
     hasMainTier1: Boolean(wasmAot.hasMain),
+    mainSimd: Boolean(wasmAot.mainSimd),
+    usesMemory: Boolean(wasmAot.usesMemory),
+    llvmHasMain: Boolean(llvmAot.hasMain),
     wasmBytes: wasmAot.wasmBytes ?? 0,
     llvmIrBytes: typeof llvmAot.llvmIr === "string" ? Buffer.byteLength(llvmAot.llvmIr) : 0,
     bytecode: {
@@ -1700,8 +1704,15 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       console.log(
         `  Bytecode (Tier 0): fns=${report.bytecode.fnCount} insts=${report.bytecode.codeCount} pics=${report.bytecode.icCount} tsTypes=${report.bytecode.typeAnnotations}`,
       );
+      const mainTierLabel = report.hasMainTier1
+        ? report.mainSimd
+          ? "Tier 1 WASM AOT + 128-bit SIMD (__exo_main)"
+          : "Tier 1 WASM AOT (__exo_main)"
+        : report.llvmHasMain
+          ? "Tier 0 Bytecode VM (LLVM AOT __exo_main eligible)"
+          : "Tier 0 Bytecode VM";
       console.log(
-        `  Top-level script: ${report.hasMainTier1 ? "Tier 1 WASM AOT (__exo_main)" : "Tier 0 Bytecode VM"} · wasm=${report.wasmBytes}B · llvmIr=${report.llvmIrBytes}B`,
+        `  Top-level script: ${mainTierLabel}${report.usesMemory ? " [linear-mem]" : ""} · wasm=${report.wasmBytes}B · llvmIr=${report.llvmIrBytes}B`,
       );
       for (const f of report.tier1Functions) {
         const badge = f.simd ? "Tier 1 WASM AOT + 128-bit SIMD" : "Tier 1 WASM AOT";

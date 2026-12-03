@@ -7,9 +7,9 @@ Named after the small autonomous repair drones in *Star Trek: The Next Generatio
 ## Highlights
 
 - **Safer QuickJS + Native TypeScript:** Runs strict ES2023+ and TypeScript directly with zero `tsc` or `esbuild` step, compile-time rejection of `eval()` / `new Function()` / `with` / `__proto__` mutation / dynamic `import()`, frozen shared ROM intrinsics (`bit 31 == 1`), mandatory static pre-execution Bytecode Verifier, and Thompson-NFA linear-time ReDoS-proof `RegExp`.
-- **Built in Verin (Triple-Target Output):** Written in strict TP7 `unit` modules with `u32` arena slab handles (zero raw C pointers), compiling from one codebase under `--allow-cap ""` to **LLVM Native** (`dist/libexocomp.a` + `dist/exocomp.h`), **Fast i64 WASM** (`dist/exocomp.wasm`, ~1 MB), and **Safe WASM** — verified 100% 4-way bit-identical against Node.js (V8) across 350+ test programs + 210-program differential AST fuzzer + ASAN/UBSAN.
-- **Built for AI Agent Code Mode:** First-class `async`/`await` flat heap state machines, `function*` generators, `Promise.all`/`race`/`allSettled` parallel host tool batching (SPEC 5.3.2), static pre-execution `tools.*` manifest auditing (SPEC 5.2), deterministic fuel & memory caps, SPEC Section 12 SHA-256 tamper-evident `EXOC` binary snapshots, CORE-style `--stdio` NDJSON bridge, and a drop-in `--mcp` JSON-RPC 2.0 server.
-- **Bytecode Today, Fast AOT Today:** Unified 3-address Register IR + preserved TypeScript Type Sidecar powers both the Tier 0 Register Bytecode VM (4-way PIC, verified superinstructions) and the Phase 5 Tier 1 AOT compiler (`wasm` & `llvm` targets, supporting cross-function calls, hardware `Math.*` intrinsics, `break`/`continue` loops, and `Float64Array`/`Int32Array` linear-memory vector kernels with sound Tier 0 fallback).
+- **Built in Verin (Triple-Target Output):** Written in strict TP7 `unit` modules with `u32` arena slab handles (zero raw C pointers), compiling from one codebase under `--allow-cap ""` to **LLVM Native** (`dist/libexocomp.a` + `dist/exocomp.h`), **Fast i64 WASM** (`dist/exocomp.wasm`, ~1 MB), and **Safe WASM** — verified 100% 4-way bit-identical against Node.js (V8) across 50+ test suites (70-program standalone `.ts` corpus, 108-program diff suite, 210-program differential AST fuzzer) + ASAN/UBSAN.
+- **Built for AI Agent Code Mode:** First-class `async`/`await` flat heap state machines, `function*` generators, `Promise.all`/`race`/`allSettled` parallel host tool batching (SPEC 5.3.2), static pre-execution `tools.*` manifest auditing (SPEC 5.2), deterministic fuel & memory caps, SPEC Section 12 SHA-256 tamper-evident `EXOC` binary snapshots, CORE-style `--stdio` NDJSON bridge, a drop-in `--mcp` JSON-RPC 2.0 server (with `exocomp://capabilities` & `exocomp://stats` resources), and an HTTP JSON server (`exocomp serve`, with OpenAPI 3.1.0 at `GET /openapi.json` & `POST /inspect`).
+- **Bytecode Today, Fast AOT Today:** Unified 3-address Register IR + preserved TypeScript Type Sidecar powers both the Tier 0 Register Bytecode VM (4-way PIC, verified superinstructions) and the Phase 5 Tier 1 AOT compiler (`wasm` 1.0 + 128-bit `v128` SIMD & `llvm` IR targets, supporting zero-annotation closed-script JS inference, local `new TypedArray(N)` + `.length` SIMD in `__exo_main()`, cross-function calls, hardware + LLVM transcendental `Math.*` intrinsics, `break`/`continue`/`switch` `br_table`, and 131+ `Float64Array`/`Float32Array`/`Int32Array`/`Uint8Array` SIMD vector kernels with sound Tier 0 fallback).
 
 ## Architecture at a Glance
 
@@ -41,9 +41,11 @@ node --experimental-strip-types bin/exocomp.ts check agent.ts --json
 # Generate TypeScript ambient `declare const tools` types from an agent script
 node --experimental-strip-types bin/exocomp.ts dts agent.ts --out tools.d.ts
 
-# Inspect verified bytecode, Type Sidecar, or run full execution + Tier 1 AOT trace
+# Inspect verified bytecode, Type Sidecar, Tier 1 AOT/SIMD advisor, or run full execution trace
 node --experimental-strip-types bin/exocomp.ts inspect script.ts
+node --experimental-strip-types bin/exocomp.ts explain script.ts
 node --experimental-strip-types bin/exocomp.ts trace script.ts
+node --experimental-strip-types bin/exocomp.ts completion bash   # or zsh | fish
 
 # Phase 5 TypeScript-guided AOT compile to standalone .wasm or verified LLVM .ll (add --bench for Tier0/Tier1/V8 report)
 node --experimental-strip-types bin/exocomp.ts aot kernel.ts --target wasm --out kernel.wasm --bench
@@ -92,6 +94,9 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
   - Elementwise & 3-array transforms (`n=4096`): `saxpyF64` **`2.02 µs` (`3.8x` vs V8)**, `saxpyF32` **`2.60 µs` (`4.3x` vs V8)**, `vecAddF64` **`2.05 µs` (`3.5x` vs V8)**, `vecSubF64` **`2.03 µs` (`3.5x` vs V8)**, `vecScaleF32` **`1.68 µs` (`4.4x` vs V8)**, `fillF64` **`1.16 µs` (`3.4x` vs V8)**, `copyF64` **`1.48 µs` (`5.7x` vs V8)**, `copyF32` **`0.68 µs` (`12.3x` vs V8, 24.3 GB/s)**, `floor/ceil/truncF64` **`1.39–1.53 µs` (`3.7x` vs V8, 23.6 GB/s)**, `absF64`/`negF64` **`1.57 µs` (`3.1x` vs V8, 20.9 GB/s)**, `add3F64`/`mul3F64`/`sub3F32` (**`3.4x–7.2x` vs V8**)
   - **8-element/iter (32B/iter) `i32x4`/`i64x2`/`f32x4` SIMD (`n=4096`):** `minI32` **`0.41 µs` (`20.5x` vs V8, 40.1 GB/s)**, `addBiasI32` **`0.65 µs` (`16.7x` vs V8, 25.2 GB/s)**, `and/or/xorMaskI32` **`0.62–0.65 µs` (`14.5x–15.8x` vs V8, 26.7 GB/s)**, `maxI32` **`0.45 µs` (`12.0x` vs V8, 36.4 GB/s)**, `ceil/floor/truncF32` **`0.71–0.74 µs` (`9.8x–10.8x` vs V8, 23.1 GB/s)**, `mulF32`/`absI32`/`sqrtOutF32` **`0.58–1.25 µs` (`9.9x` vs V8, 28.1 GB/s)**, `addI32` **`0.69 µs` (`9.6x` vs V8)**, `neg/absF32` **`0.76 µs` (`8.5x–9.1x` vs V8, 21.5 GB/s)**, `reluF32` **`0.63 µs` (`7.6x` vs V8, 26.0 GB/s)**, `scaleF32` **`0.81 µs` (`5.5x` vs V8, 20.1 GB/s)**, `maxF32` **`0.82 µs` (`6.0x` vs V8, 19.9 GB/s)**, `sumI32` **`1.17 µs` (`5.3x` vs V8)**
   - **32-byte/iter `Uint8Array` SIMD (`16 KB` buffers, 612–3,329B `.wasm`):** `minU8Math` **`0.46 µs` (`71.4x` vs V8, 36.0 GB/s)**, `isAscii` **`0.45 µs` (`69.9x` vs V8, 36.5 GB/s)**, `xorMaskU8` **`0.70 µs` (`54.8x` vs V8, 23.5 GB/s)**, `orMaskU8` **`0.64 µs` (`47.8x` vs V8, 25.8 GB/s)**, `maxU8` **`0.43 µs` (`47.1x` vs V8, 38.5 GB/s)**, `countRangeU8` **`1.01 µs` (`46.3x` vs V8)**, `toLowerAscii` **`1.19 µs` (`44.8x` vs V8)**, `fillU8` **`0.48 µs` (`43.5x` vs V8, 34.2 GB/s)**, `replaceByte` **`0.84 µs` (`38.7x` vs V8)**, `xorBufU8` **`0.77 µs` (`36.1x` vs V8)**, `notU8` **`0.88 µs` (`35.8x` vs V8)**, `indexOfByte` (`memchr`) **`0.88 µs` (`35.3x` vs V8)**, `bytesEqual` (`memcmp`) **`1.12 µs` (`34.3x` vs V8)**, `countByte` **`1.14 µs` (`31.5x` vs V8)**, `copyU8` **`0.76 µs` (`28.3x` vs V8)**, `sumU8` **`1.18 µs` (`16.9x` vs V8)**
+- **Zero-Annotation Plain-JS Closed-Script AOT & Local TypedArray SIMD:** Plain JS `fib(26)` **`1.18 ms` (`2.14x` vs V8 JIT, 138B `.wasm`)**, `sumPrimes(4000)` **`138.9 µs` (`4,209x` vs Tier 0 VM & `1.35x` vs V8 JIT, 309B `.wasm`)**; self-contained zero-annotation `new Float32Array(4096)` fill+add+dot **`5.24 µs` (`14.94x` vs V8 JIT, `117,476x` vs Tier 0 VM, 1,210B `.wasm`)**, `new Uint8Array(16384)` fill+xor+sum **`2.22 µs` (`78.55x` vs V8 JIT, `110,404x` vs Tier 0 VM, 878B `.wasm`)**
+- **LLVM IR Transcendental `Math.*` (`exp`/`log`/`sin`/`cos`/`tan`/`tanh`/`atan2`/`pow`, `N=4096`):** `softmaxEntropy(512)` **`60,525x` vs Tier 0 VM**, `sigmoidVec` **`2.20x` vs V8 JIT**, `softmaxEntropy` **`1.88x` vs V8 JIT**, `geluVec` **`1.18x` vs V8 JIT**
+- **32B/Iter Shifts, Threshold Counts, Clamps, Elementwise Min/Max & Early-Exit Float Search (`n=4096`):** `min3U8` **`41.27x`**, `maxBufU8` **`30.59x`**, `clampI32` **`17.94x`**, `maxBufI32` **`14.22x`**, `replaceI32` **`10.46x`**, `eqF32` **`10.00x`**, `countRangeI32` **`9.30x`**, `arraysEqualI32` **`9.28x`**, `countEqI32` **`7.52x`**, `min3F32` **`7.40x`**, `countLeF32` **`6.13x`**, `indexOfF32` **`4.69x`** vs V8 JIT
 - `Float32Array` ReLU+dot & `Uint8Array` XOR checksum (`reluDotF32(256)`): `6.86 ms -> 0.00353 ms` (**`1,942x`**, 435B `.wasm`)
 
 ## TypeScript Embedding SDK
@@ -129,7 +134,7 @@ sandbox.close();
 ## Testing & Distribution Packaging
 
 ```bash
-# Run all 44 test suites (4-way differential, 60-file TS corpus, 210-program fuzzer, ASAN/UBSAN, Phase 2/3/5, CLI, SDK, C11/TS examples, dist FFI)
+# Run all 50+ test suites (4-way differential, 70-file TS corpus, 210-program fuzzer, ASAN/UBSAN, Phase 2/3/5, CLI, SDK, C11/TS examples, dist FFI)
 npm test
 
 # Build self-contained SPEC 13.1 artifacts (dist/exocomp.wasm, dist/libexocomp.a, dist/exocomp.h)

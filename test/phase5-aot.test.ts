@@ -3271,3 +3271,121 @@ return fib(20) + gcd(1071, 462) + primeSum;
     assert.equal(out.exported.length, 0, `${label} MUST NOT export unverified helper`);
   }
 });
+
+test("Phase 5AG: Local Static TypedArray Allocation & .length Folding + 128-bit SIMD in __exo_main (WASM + LLVM -O3 + Zero-Init Repeatability)", async () => {
+  const LOCAL_TA_JS = `
+const N = 4096;
+const a = new Float32Array(N);
+const b = new Float32Array(N);
+const c = new Int32Array(1024);
+const u = new Uint8Array(1024);
+const z = new Float64Array(0);
+for (let i = 0; i < a.length; i++) a[i] = 1.5;
+for (let i = 0; i < b.length; i++) b[i] = 2.25;
+for (let i = 0; i < a.length; i++) a[i] = a[i] + b[i];
+let dot = 0;
+for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+for (let i = 0; i < c.length; i++) c[i] = 7;
+let sumI = 0;
+for (let i = 0; i < c.length; i++) sumI += c[i];
+for (let i = 0; i < u.length; i++) u[i] = 3;
+let sumU = 0;
+for (let i = 0; i < u.length; i++) sumU += u[i];
+return dot + sumI + sumU + z.length;
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", LOCAL_TA_JS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", LOCAL_TA_JS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.equal(safeOut.mainSimd, true, "__exo_main should trigger 128-bit WASM SIMD on local TypedArray .length loops");
+  assert.equal(safeOut.usesMemory, true);
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const mainFn = (instance.exports as Record<string, () => number>).__exo_main;
+  const v8Res = new Function(`"use strict";\n${LOCAL_TA_JS}`)();
+  assert.equal(mainFn(), v8Res);
+  // Repeat call on same WASM instance verifies memory.fill cleanly zero-initializes every invocation!
+  assert.equal(mainFn(), v8Res);
+
+  // Verify uninitialized-read zero-init repeatability explicitly (reads a[i] before mutating!)
+  const REPEAT_ZERO_JS = `
+const a = new Float64Array(64);
+let before = 0;
+for (let i = 0; i < a.length; i++) before += a[i];
+for (let i = 0; i < a.length; i++) a[i] = i + 1;
+let after = 0;
+for (let i = 0; i < a.length; i++) after += a[i];
+return before * 1000 + after;
+`;
+  const rzOut = JSON.parse(String(fastM.view("aotCompileJs", REPEAT_ZERO_JS, "wasm")));
+  assert.equal(rzOut.hasMain, true);
+  assert.equal(rzOut.mainSimd, true);
+  const { instance: rzInst } = await WebAssembly.instantiate(Buffer.from(rzOut.wasmHex, "hex"));
+  const rzMain = (rzInst.exports as Record<string, () => number>).__exo_main;
+  const rzV8 = new Function(`"use strict";\n${REPEAT_ZERO_JS}`)();
+  assert.equal(rzMain(), rzV8);
+  assert.equal(rzMain(), rzV8, "second call must see zeroed memory via memory.fill");
+  const rzVm = JSON.parse(String(fastM.view("evalJs", REPEAT_ZERO_JS, 500000, 4 * 1024 * 1024)));
+  assert.equal(rzVm.status, "completed");
+  assert.equal(rzVm.value, rzV8);
+
+  // Passing local TypedArray from __exo_main into a typed helper fn (WASM + LLVM opt/clang -O3)
+  const PASS_HELPER_TS = `
+function dotArr(x: Float64Array, y: Float64Array, n: number): number {
+  let s: number = 0;
+  for (let i: number = 0; i < n; i++) s += x[i] * y[i];
+  return s;
+}
+const a = new Float64Array(128);
+const b = new Float64Array(128);
+for (let i = 0; i < a.length; i++) {
+  a[i] = i * 0.5;
+  b[i] = 2.0;
+}
+return dotArr(a, b, a.length);
+`;
+  const phWasm = JSON.parse(String(fastM.view("aotCompileJs", PASS_HELPER_TS, "wasm")));
+  assert.equal(phWasm.hasMain, true);
+  assert.equal(phWasm.exported.length, 1);
+  assert.equal(phWasm.exported[0].simd, true);
+  const { instance: phInst } = await WebAssembly.instantiate(Buffer.from(phWasm.wasmHex, "hex"));
+  const phWant = 128 * 127 * 0.5;
+  assert.equal((phInst.exports as Record<string, () => number>).__exo_main(), phWant);
+
+  // LLVM IR parity (opt -passes=verify + clang -O3 native) for BOTH local SIMD script & helper-passing script
+  for (const [tag, src, want] of [
+    ["c41_local_ta", LOCAL_TA_JS, v8Res],
+    ["c41_pass_helper", PASS_HELPER_TS, phWant],
+  ] as const) {
+    const llOut = JSON.parse(String(fastM.view("aotCompileJs", src, "llvm")));
+    assert.equal(llOut.status, "completed");
+    assert.equal(llOut.hasMain, true);
+    const llPath = join(tmpDir, `${tag}.ll`);
+    const drvPath = join(tmpDir, `${tag}.c`);
+    const binPath = join(tmpDir, `${tag}.bin`);
+    writeFileSync(llPath, llOut.llvmIr, "utf8");
+    execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+    writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void){ printf("%.6f\\n", exo_aot___exo_main()); return 0; }\n`, "utf8");
+    execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+    const gotLl = Number(execFileSync(binPath, { encoding: "utf8" }).trim());
+    assert.ok(Math.abs(gotLl - want) < 1e-6, `${tag} LLVM mismatch: ${gotLl} vs ${want}`);
+  }
+
+  // Soundness negative guards: MUST fall back cleanly to Tier 0 (hasMain=false)
+  const negTaCases: Array<[string, string]> = [
+    ["lenOver65536", `const a = new Float64Array(100000); return a.length;`],
+    ["dynamicLen", `let n = 16; const a = new Float64Array(n); return a.length;`],
+    ["returnTypedArray", `const a = new Float64Array(8); return a;`],
+    ["shadowTypedArray", `const a = new Float64Array(4); { let a = 5; } return 1;`],
+    [
+      "over8MBStatic",
+      Array.from({ length: 17 }, (_, i) => `const a${i} = new Float64Array(65536);`).join("\n") + "\nreturn a0.length;",
+    ],
+  ];
+  for (const [label, src] of negTaCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed", `${label} compile failed`);
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
+  }
+});

@@ -55,8 +55,9 @@ impl {
     gep = reg(nextId(st))
     vt = plan.varTypes[arrSlot]
     elemTy = vt == guard.VT_F64_ARR ? "double" : (vt == guard.VT_I32_ARR ? "i32" : (vt == guard.VT_U8_ARR ? "i8" : "float"))
+    arrPtr = arrSlot < plan.paramCount ? paramReg(arrSlot) : slotPtr(arrSlot)
     sb.push("  "); sb.push(idxI); sb.push(" = fptosi double "); sb.push(idxF); sb.push(" to i64\n")
-    sb.push("  "); sb.push(gep); sb.push(" = getelementptr inbounds "); sb.push(elemTy); sb.push(", ptr "); sb.push(paramReg(arrSlot)); sb.push(", i64 "); sb.push(idxI); sb.push("\n")
+    sb.push("  "); sb.push(gep); sb.push(" = getelementptr inbounds "); sb.push(elemTy); sb.push(", ptr "); sb.push(arrPtr); sb.push(", i64 "); sb.push(idxI); sb.push("\n")
     return gep
   }
 
@@ -130,6 +131,11 @@ impl {
       mc = guard.matchMathConst(ast, nodeId, plan.varNameIds)
       if mc != guard.MC_NONE {
         return formatF64Llvm(guard.mathConstLo(mc), guard.mathConstHi(mc))
+      }
+      slLen = guard.matchStaticArrLen(ast, plan, nodeId)
+      if slLen >= 0 {
+        fLen = slLen + 0.0
+        return formatF64Llvm(f64.bitsLo(fLen), f64.bitsHi(fLen))
       }
       arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
       gep = emitGep(ast, tbl, plan, arrSl, b, sb, st, usedMath)
@@ -326,7 +332,7 @@ impl {
         if wantTy != guard.VT_F64 {
           asl = guard.resolveVarSlot(ast, plan, ast.a[argN])
           argsStr.push("ptr ")
-          argsStr.push(paramReg(asl))
+          argsStr.push(asl < plan.paramCount ? paramReg(asl) : slotPtr(asl))
         } else {
           av = emitExpr(ast, tbl, plan, argN, sb, st, usedMath)
           argsStr.push("double ")
@@ -425,6 +431,20 @@ impl {
     }
     if k == parser.NK_VAR_DECL {
       sl = guard.resolveVarSlot(ast, plan, b)
+      if plan.varTypes[sl] != guard.VT_F64 {
+        vtA = plan.varTypes[sl]
+        elemB = vtA == guard.VT_F64_ARR ? 8 : (vtA == guard.VT_U8_ARR ? 1 : 4)
+        byteLen = plan.varStaticLen[sl] * elemB
+        if byteLen > 0 {
+          usedMath[22] = 1
+          sb.push("  call void @llvm.memset.p0.i64(ptr ")
+          sb.push(slotPtr(sl))
+          sb.push(", i8 0, i64 ")
+          sb.push(builtins.formatNum(byteLen + 0.0))
+          sb.push(", i1 false)\n")
+        }
+        return false
+      }
       v = c != parser.NO_NODE ? emitExpr(ast, tbl, plan, c, sb, st, usedMath) : "0.000000e+00"
       sb.push("  store double "); sb.push(v); sb.push(", ptr "); sb.push(slotPtr(sl)); sb.push("\n")
       return false
@@ -637,7 +657,14 @@ impl {
       stM[0] = 0
       bodyLl.push("define double @exo_aot___exo_main() {\nentry:\n")
       for v in 0..mainPlan.localCount {
-        bodyLl.push("  "); bodyLl.push(slotPtr(v)); bodyLl.push(" = alloca double\n")
+        if mainPlan.varTypes[v] != guard.VT_F64 {
+          vtV = mainPlan.varTypes[v]
+          elemTyV = vtV == guard.VT_F64_ARR ? "double" : (vtV == guard.VT_I32_ARR ? "i32" : (vtV == guard.VT_U8_ARR ? "i8" : "float"))
+          allocLen = mainPlan.varStaticLen[v] > 0 ? mainPlan.varStaticLen[v] : 1
+          bodyLl.push("  "); bodyLl.push(slotPtr(v)); bodyLl.push(" = alloca ["); bodyLl.push(builtins.formatNum(allocLen + 0.0)); bodyLl.push(" x "); bodyLl.push(elemTyV); bodyLl.push("], align 16\n")
+        } else {
+          bodyLl.push("  "); bodyLl.push(slotPtr(v)); bodyLl.push(" = alloca double\n")
+        }
       }
       terminated = false
       for i in 0..rootLen {
@@ -675,6 +702,7 @@ impl {
     if usedMath[guard.MATH_TAN] == 1 { ll.push("declare double @tan(double)\n") }
     if usedMath[guard.MATH_TANH] == 1 { ll.push("declare double @tanh(double)\n") }
     if usedMath[guard.MATH_ATAN2] == 1 { ll.push("declare double @atan2(double, double)\n") }
+    if usedMath[22] == 1 { ll.push("declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n") }
     ll.push(bodyLl.str())
 
     irStr = ll.str()

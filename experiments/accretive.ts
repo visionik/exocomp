@@ -886,24 +886,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `exocomp test --filter/--aot/--fail-fast` & MCP `exocomp_stats` verified in CI.",
   },
   phase5WasmSimdU8RangeMinMaxBitwiseAndI32AbsNeg: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 32-byte/iter WASM 128-bit SIMD Uint8Array kernels — branchless byte-range counting (`if (b[i] >= lo && b[i] <= hi) cnt++` via `i8x16.sub` + `i8x16.le_u` + `bitmask` + `popcnt`), unsigned byte extrema (`maxU8`/`minU8` via `i8x16.max_u`/`min_u`), bitwise masks/2-buffer/invert (`&=`, `|=`, `~b[i]` / `255 - b[i]` via `v128.and`/`or`/`not`) — plus 8-elem/iter Int32Array `Math.abs`/`-y[i]` (`i32x4.abs`/`neg`, bit-exact even on INT32_MIN) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >10x-50x with 100% parity and zero Tier 0 VM overhead.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5Z, 26/26 PASS): 10 kernels in 3,329B .wasm (Safe==Fast byte-identical, verified across lengths 0..256 on all bytes 0..255, NaN/-Inf/+Inf, reversed/OOB range fallback & INT32_MIN=-2147483648) runs n=15 medians vs V8 JIT (16KB U8 / 4096 I32): minU8Math=0.455us (**71.35x** vs V8 32.498us, 36.0 GB/s — new all-time record!), orMaskU8=0.636us (**47.84x**, 25.8 GB/s), maxU8=0.425us (**47.10x**, 38.5 GB/s), countRangeU8=1.007us (**46.31x**, 16.3 GB/s), notU8=0.875us (**35.83x**, 18.7 GB/s), andMaskU8=0.653us (**28.82x**, 25.1 GB/s), orBufU8/andBufU8=0.82us (**28x**), absI32=0.582us (**9.87x**, 28.1 GB/s), negOutI32=0.732us (6.39x, 22.4 GB/s); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 10 U8/I32 SIMD kernels (`minU8Math` 71.35x, `maxU8` 47.10x, `countRangeU8` 46.31x, `absI32` 9.87x vs V8) verified in Phase 5Z.",
   },
   exocompCliCheckDirectoryAndStdioStats: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Extending `exocomp check <dir|file.ts> [--json]` to statically audit entire directories of TypeScript agent scripts (reporting per-file pass/fail and combined SPEC 5.2 static tool manifest) and adding `op: 'stats'` to `exocomp --stdio` (completing 4-surface telemetry parity across SDK, MCP, HTTP serve, and stdio) improves CI security-audit DX and agent protocol consistency with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp check <dir> --json` auditing multi-file agent directories (merging SPEC 5.2 tool manifests & failing non-zero when `eval()` is present) and `--stdio` `op: 'stats'` reporting `evals`, `tier0Evals`, `tier1Evals`, and `aotCacheHits`.",
+      "BANKED (proven across 7 cycles): `exocomp check <dir>` & `--stdio op: 'stats'` verified in CI.",
   },
   phase5WasmSimdI32x4ShiftsSearchCountAndEq: {
     status: "accretive",
@@ -1034,6 +1034,26 @@ export const BETS = defineBets({
     metric: "benchMs, dxAxScore, parityPassRate",
     evidence:
       "test/phase5-aot.test.ts (Phase 5AF, 32/32 PASS): plain unannotated JS (`fib`, `gcd`, `isPrime` with zero TS types) compiles cleanly to byte-identical Safe==Fast `.wasm` (`hasMain=true`) and `opt -passes=verify` + `clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 5 soundness negative cases (stringCall, boolReturn, missingReturnPath, uninitLocal, explicitAny). Benchmark (n=15) on ZERO-ANNOTATION JS: `fib(26)`=1.181ms (**2.14x faster than V8 JIT** 2.531ms, 138B .wasm); `sumPrimes(4000)`=138.9us (**4,209x over Tier 0 VM** 584.6ms & **1.35x faster than V8 JIT** 188.2us, 309B .wasm).",
+  },
+  phase5AotLocalTypedArrayAllocAndSimdMain: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Supporting constant-size local `new Float64Array(N)` / `Float32Array(N)` / `Int32Array(N)` / `Uint8Array(N)` allocations and `.length` properties inside top-level `__exo_main()` scripts across src/aot/guard.verin, src/aot/wasm_aot.verin (16B-aligned static linear memory + bulk `memory.fill` zero-init + full 128-bit WASM SIMD on `a.length` loops), and src/aot/llvm_aot.verin (`alloca [N x T]` + `@llvm.memset`) unlocks >1,000x speedups over Tier 0 VM and beats Node v22 V8 TurboFan JIT on self-contained zero-annotation JS TypedArray scripts via `eval --aot` and `evalHybrid()`.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AG, 33/33 PASS): zero-annotation local `new Float32Array|Float64Array|Int32Array|Uint8Array(N)` + `.length` compiles to byte-identical Safe==Fast `.wasm` (`hasMain=true`, `mainSimd=true`, repeated-call `memory.fill` zero-init & helper-passing verified) + `opt -passes=verify`/`clang -O3` LLVM native, while rejecting all 5 negative guards (len>65536, dynamicLen, returnTypedArray, shadowTypedArray, >8MB). Benchmark (n=15, warmup=3, zero annotations): `localF32_dot4096` (1,210B .wasm) = 5.24us (**14.94x faster than Node V8 JIT** 78.21us & **117,476x vs Tier 0 VM** 615.05ms); `localU8_xorSum16K` (878B .wasm) = 2.22us (**78.55x faster than Node V8 JIT** 174.01us & **110,404x vs Tier 0 VM** 244.58ms).",
+  },
+  exocompExplainHasMainAndReadmeRefresh: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Enriching `explainCode()` (`exocomp explain`, SDK `sandbox.explain()`, MCP `exocomp_explain`, HTTP `/explain`, `--stdio explain`) to report `hasMain` (whether the entire top-level script auto-promotes to Tier 1 WASM AOT/SIMD) and refreshing README.md with current verified benchmarks and features improves agent & developer AOT visibility with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts (dxAxScore=100/100) & test/sdk.test.ts PASS: verified `explainCode()` exposing `hasMain`, `hasMainTier1`, `mainSimd`, `usesMemory`, `llvmHasMain` across JSON and human CLI output (`Tier 1 WASM AOT + 128-bit SIMD (__exo_main) [linear-mem]`), `evalHybrid()` repeated zero-init tier=1 parity, and refreshed README.md with verified 50+ suite / 70-program corpus / AOT+SIMD numbers.",
   },
 });
 

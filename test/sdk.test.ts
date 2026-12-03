@@ -205,6 +205,22 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     assert.equal(expRep.tier0Fallbacks[0].name, "fmt");
     assert.ok(expRep.tier0Fallbacks[0].hint.length > 10);
 
+    // 11b. SDK `explain()` + `evalHybrid()` on zero-annotation local TypedArray SIMD script (repeated calls stay zero-init!)
+    const localSimdSrc = `const a = new Float32Array(256); let pre = 0; for (let i = 0; i < a.length; i++) pre += a[i]; for (let i = 0; i < a.length; i++) a[i] = 3.0; let sum = 0; for (let i = 0; i < a.length; i++) sum += a[i]; return pre + sum;`;
+    const expMain = sb.explain(localSimdSrc);
+    assert.equal(expMain.status, "completed");
+    assert.equal(expMain.hasMain, true);
+    assert.equal(expMain.mainSimd, true);
+    assert.equal(expMain.usesMemory, true);
+    const h1 = await sb.evalHybrid(localSimdSrc);
+    const h2 = await sb.evalHybrid(localSimdSrc);
+    assert.equal(h1.status, "completed");
+    assert.equal(h1.tier, 1);
+    assert.equal(h1.value, 768);
+    assert.equal(h2.status, "completed");
+    assert.equal(h2.tier, 1);
+    assert.equal(h2.value, 768);
+
     // 12. SDK `runAgent()` lifecycle hooks (`onToolCall`, `onTurn`) & cooperative `AbortSignal` / `timeoutMs`
     const toolEvents: Array<{ name: string; turn: number }> = [];
     const turnEvents: Array<{ turn: number; toolCalls: number; hasSnap: boolean }> = [];
