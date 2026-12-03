@@ -246,6 +246,61 @@ impl {
       return res
     }
     if k == parser.NK_CALL {
+      rOp = guard.matchArrayReduce(ast, nodeId, plan.varNameIds, plan.varStaticLen)
+      if rOp != guard.RED_NONE {
+        accSlR = guard.resolveReduceAccSlot(plan, nodeId)
+        idxSlR = guard.resolveReduceIdxSlot(plan, nodeId)
+        arrSlR = guard.resolveVarSlot(ast, plan, ast.a[ast.a[a]])
+        sLenR = plan.varStaticLen[arrSlR]
+        vtR = plan.varTypes[arrSlR]
+        elemTyR = vtR == guard.VT_F64_ARR ? "double" : (vtR == guard.VT_I32_ARR ? "i32" : (vtR == guard.VT_U8_ARR ? "i8" : "float"))
+        arrPtrR = arrSlR < plan.paramCount ? paramReg(arrSlR) : slotPtr(arrSlR)
+        initV = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
+        sb.push("  store double "); sb.push(initV); sb.push(", ptr "); sb.push(slotPtr(accSlR)); sb.push("\n")
+        sb.push("  store double 0.000000e+00, ptr "); sb.push(slotPtr(idxSlR)); sb.push("\n")
+        if rOp == guard.RED_MAX { usedMath[guard.MATH_MAX] = 1 }
+        if rOp == guard.RED_MIN { usedMath[guard.MATH_MIN] = 1 }
+        rUid = builtins.formatNum(nextId(st) + 0.0)
+        lblC = "red_cond_" + rUid
+        lblB = "red_body_" + rUid
+        lblE = "red_end_" + rUid
+        sb.push("  br label %"); sb.push(lblC); sb.push("\n")
+        sb.push(lblC); sb.push(":\n")
+        ivR = reg(nextId(st)); cmpR = reg(nextId(st))
+        fLenR = sLenR + 0.0
+        sb.push("  "); sb.push(ivR); sb.push(" = load double, ptr "); sb.push(slotPtr(idxSlR)); sb.push("\n")
+        sb.push("  "); sb.push(cmpR); sb.push(" = fcmp olt double "); sb.push(ivR); sb.push(", "); sb.push(formatF64Llvm(f64.bitsLo(fLenR), f64.bitsHi(fLenR))); sb.push("\n")
+        sb.push("  br i1 "); sb.push(cmpR); sb.push(", label %"); sb.push(lblB); sb.push(", label %"); sb.push(lblE); sb.push("\n")
+        sb.push(lblB); sb.push(":\n")
+        i64R = reg(nextId(st)); gpR = reg(nextId(st))
+        sb.push("  "); sb.push(i64R); sb.push(" = fptosi double "); sb.push(ivR); sb.push(" to i64\n")
+        sb.push("  "); sb.push(gpR); sb.push(" = getelementptr inbounds "); sb.push(elemTyR); sb.push(", ptr "); sb.push(arrPtrR); sb.push(", i64 "); sb.push(i64R); sb.push("\n")
+        elV = emitLlvmTypedLoad(vtR, gpR, sb, st)
+        curAcc = reg(nextId(st)); nxtAcc = reg(nextId(st))
+        sb.push("  "); sb.push(curAcc); sb.push(" = load double, ptr "); sb.push(slotPtr(accSlR)); sb.push("\n")
+        if rOp == guard.RED_SUM {
+          sb.push("  "); sb.push(nxtAcc); sb.push(" = fadd double "); sb.push(curAcc); sb.push(", "); sb.push(elV); sb.push("\n")
+        } else if rOp == guard.RED_SUMSQ {
+          sqV = reg(nextId(st))
+          sb.push("  "); sb.push(sqV); sb.push(" = fmul double "); sb.push(elV); sb.push(", "); sb.push(elV); sb.push("\n")
+          sb.push("  "); sb.push(nxtAcc); sb.push(" = fadd double "); sb.push(curAcc); sb.push(", "); sb.push(sqV); sb.push("\n")
+        } else if rOp == guard.RED_MAX {
+          sb.push("  "); sb.push(nxtAcc); sb.push(" = call double @llvm.maximum.f64(double "); sb.push(curAcc); sb.push(", double "); sb.push(elV); sb.push(")\n")
+        } else if rOp == guard.RED_MIN {
+          sb.push("  "); sb.push(nxtAcc); sb.push(" = call double @llvm.minimum.f64(double "); sb.push(curAcc); sb.push(", double "); sb.push(elV); sb.push(")\n")
+        } else {
+          sb.push("  "); sb.push(nxtAcc); sb.push(" = fmul double "); sb.push(curAcc); sb.push(", "); sb.push(elV); sb.push("\n")
+        }
+        sb.push("  store double "); sb.push(nxtAcc); sb.push(", ptr "); sb.push(slotPtr(accSlR)); sb.push("\n")
+        nxtI = reg(nextId(st))
+        sb.push("  "); sb.push(nxtI); sb.push(" = fadd double "); sb.push(ivR); sb.push(", 1.000000e+00\n")
+        sb.push("  store double "); sb.push(nxtI); sb.push(", ptr "); sb.push(slotPtr(idxSlR)); sb.push("\n")
+        sb.push("  br label %"); sb.push(lblC); sb.push("\n")
+        sb.push(lblE); sb.push(":\n")
+        resR = reg(nextId(st))
+        sb.push("  "); sb.push(resR); sb.push(" = load double, ptr "); sb.push(slotPtr(accSlR)); sb.push("\n")
+        return resR
+      }
       mathOp = guard.matchMathIntrinsic(ast, a, c, plan.varNameIds)
       if mathOp != guard.MATH_NONE {
         if (mathOp != guard.MATH_POW) { usedMath[mathOp] = 1 }

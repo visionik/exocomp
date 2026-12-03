@@ -1036,24 +1036,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): zero-annotation closed-script numeric inference (`fib(26)` 2.14x vs V8, `sumPrimes(4000)` 4,209x vs Tier 0 / 1.35x vs V8) verified in Phase 5AF.",
   },
   phase5AotLocalTypedArrayAllocAndSimdMain: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Supporting constant-size local `new Float64Array(N)` / `Float32Array(N)` / `Int32Array(N)` / `Uint8Array(N)` allocations and `.length` properties inside top-level `__exo_main()` scripts across src/aot/guard.verin, src/aot/wasm_aot.verin (16B-aligned static linear memory + bulk `memory.fill` zero-init + full 128-bit WASM SIMD on `a.length` loops), and src/aot/llvm_aot.verin (`alloca [N x T]` + `@llvm.memset`) unlocks >1,000x speedups over Tier 0 VM and beats Node v22 V8 TurboFan JIT on self-contained zero-annotation JS TypedArray scripts via `eval --aot` and `evalHybrid()`.",
     metric: "benchMs, dxAxScore, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5AG, 33/33 PASS): zero-annotation local `new Float32Array|Float64Array|Int32Array|Uint8Array(N)` + `.length` compiles to byte-identical Safe==Fast `.wasm` (`hasMain=true`, `mainSimd=true`, repeated-call `memory.fill` zero-init & helper-passing verified) + `opt -passes=verify`/`clang -O3` LLVM native, while rejecting all 5 negative guards (len>65536, dynamicLen, returnTypedArray, shadowTypedArray, >8MB). Benchmark (n=15, warmup=3, zero annotations): `localF32_dot4096` (1,210B .wasm) = 5.24us (**14.94x faster than Node V8 JIT** 78.21us & **117,476x vs Tier 0 VM** 615.05ms); `localU8_xorSum16K` (878B .wasm) = 2.22us (**78.55x faster than Node V8 JIT** 174.01us & **110,404x vs Tier 0 VM** 244.58ms).",
+      "BANKED (proven across 7 cycles): local static TypedArray allocations + 128-bit SIMD in `__exo_main()` (`localF32_dot4096` 14.94x vs V8, `localU8_xorSum16K` 78.55x vs V8) verified in Phase 5AG.",
   },
   exocompExplainHasMainAndReadmeRefresh: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Enriching `explainCode()` (`exocomp explain`, SDK `sandbox.explain()`, MCP `exocomp_explain`, HTTP `/explain`, `--stdio explain`) to report `hasMain` (whether the entire top-level script auto-promotes to Tier 1 WASM AOT/SIMD) and refreshing README.md with current verified benchmarks and features improves agent & developer AOT visibility with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts (dxAxScore=100/100) & test/sdk.test.ts PASS: verified `explainCode()` exposing `hasMain`, `hasMainTier1`, `mainSimd`, `usesMemory`, `llvmHasMain` across JSON and human CLI output (`Tier 1 WASM AOT + 128-bit SIMD (__exo_main) [linear-mem]`), `evalHybrid()` repeated zero-init tier=1 parity, and refreshed README.md with verified 50+ suite / 70-program corpus / AOT+SIMD numbers.",
+      "BANKED (proven across 7 cycles): `explainCode()` `hasMain`/`mainSimd`/`usesMemory`/`llvmHasMain` parity verified across CLI, SDK, MCP, HTTP, and stdio.",
   },
   phase5AotUnannotatedTypedArrayParamInference: {
     status: "accretive",
@@ -1174,6 +1174,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts (2/2 PASS): verified `sandbox.profile()` (profiling `for..of` SIMD script -> `tier1.eligible=true`, `tier1.simd=true`, `value=512`) and `pool.profile()` (profiling SROA + destructuring script -> `tier1.eligible=true`, `value=42`), plus refreshed README.md with all verified Cycles 41–47 milestones.",
+  },
+  phase5AotArrayReduceSimdAndForOfExtrema: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Lowering static local TypedArray and dense numeric JS array `.reduce((acc, x) => <acc+x | acc+x*x | Math.max(acc,x) | Math.min(acc,x) | acc*x>, init)` calls across src/aot/guard.verin, wasm_aot.verin (with 128-bit WASM SIMD acceleration for sum/sumSq/max/min), and llvm_aot.verin, plus extending `matchForOfSimd` to accelerate `for (const v of arr)` sum-of-squares (`s += v * v`) and extrema (`m = Math.max(m, v)` / `if (v > m) m = v`) unlocks 10x–100x speedups over Node v22 V8 TurboFan JIT on idiomatic functional JS reductions with 100% IEEE-754 soundness.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AN, 40/40 PASS): static `.reduce()` (sum/sumSq/max/min/prod across U8/I32/F32/F64/dense-Array/empty-Array + nested/chained reduces) and extended `for..of` SIMD (sumSq, Math.max/min, NaN-skipping branch pmax/pmin) compile cleanly to Safe==Fast byte-identical `.wasm` & `opt -passes=verify`/`clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit (also added Tier 0 `TypedArray.prototype.{reduce,forEach,find,findIndex,some,every}` parity), while rejecting all 5 negative soundness guards. Benchmark (n=15, warmup=3, zero annotations): `reduceU8_max16K_simd` (703B .wasm) = 1.09us (**314.93x faster than Node V8 JIT** 344.50us & **195,698x vs Tier 0 VM** 214.07ms); `reduceU8_sum16K_simd` (603B .wasm) = 1.63us (**185.88x faster than V8 JIT** 302.76us & **487,281x vs Tier 0 VM** 793.69ms); `reduceArray_sumSq4096` (449B .wasm, plain JS Array!) = 2.72us (**6.98x faster than V8 JIT** 19.02us & **7,726x vs Tier 0 VM** 21.03ms); `forOfF32_pmax4096` (484B .wasm) = 14.28us (**3.84x faster than V8 JIT** 54.81us & **3,762x vs Tier 0 VM** 53.72ms).",
+  },
+  expandedTsCorpus90RealWorldPrograms: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Expanding test/corpus/ from 80 to 90 standalone real-world TypeScript programs (Fenwick BIT tree, A* grid pathfinder, interval sweep merge, SemVer comparator, JSON Schema validator, consistent hash ring, shunting-yard expression evaluator, token-bucket rate limiter, Merkle tree proof verifier, and DFA automaton) verified 100% 4-way (Safe WASM == Fast WASM == LLVM Native == Node.js V8) strengthens real-world TS/JS differential test coverage with zero runtime regression.",
+    metric: "parityPassRate, dxAxScore",
+    evidence:
+      "test/corpus.test.ts PASS: 90/90 standalone .ts programs (including new 81_fenwick_bit_tree.ts through 90_finite_automaton_dfa.ts) PASSED 100% 4-way differential parity (Safe WASM == Fast WASM == LLVM Native == Node.js V8).",
   },
 });
 

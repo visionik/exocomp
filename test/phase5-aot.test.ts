@@ -3915,3 +3915,112 @@ return sumU + sumF + sumI + pairs + x + yy + z + a0 + a1 + a2 + t0 + t1;
     assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
   }
 });
+
+test("Phase 5AN: Static `arr.reduce(...)` (sum/sumSq/max/min/prod) + `for..of` sumSq/max/min 128-bit WASM SIMD & LLVM -O3", async () => {
+  const REDUCE_SIMD_JS = `
+const u = new Uint8Array(1027);
+const iv = new Int32Array(259);
+const f32 = new Float32Array(261);
+const f64 = new Float64Array(259);
+for (let i = 0; i < u.length; i++) u[i] = (i * 37 + 11) & 255;
+for (let i = 0; i < iv.length; i++) iv[i] = (i * 17) - 1000;
+for (let i = 0; i < f32.length; i++) f32[i] = (i - 120) * 0.25;
+for (let i = 0; i < f64.length; i++) f64[i] = (i - 100) * 0.5;
+const dense = new Array(131).fill(2.5);
+const small = [2, 3, 5, 7];
+const empty = [];
+
+// 1. All 5 .reduce() ops across U8, I32, F32, F64, dense JS Array, and empty array!
+const rSumU = u.reduce((s, x) => s + x, 10);
+const rMaxU = u.reduce((m, x) => Math.max(m, x), -Infinity);
+const rMinU = u.reduce((m, x) => Math.min(m, x), Infinity);
+const rSumI = iv.reduce((s, x) => s + x, 0);
+const rMaxI = iv.reduce((m, x) => Math.max(m, x), -Infinity);
+const rMinI = iv.reduce((m, x) => Math.min(m, x), Infinity);
+const rSumSqF32 = f32.reduce((s, x) => s + x * x, 0);
+const rMaxF32 = f32.reduce((m, x) => Math.max(m, x), -Infinity);
+const rMinF32 = f32.reduce((m, x) => Math.min(m, x), Infinity);
+const rSumF64 = f64.reduce((s, x) => s + x, 0);
+const rSumSqF64 = f64.reduce((s, x) => s + x * x, 1.5);
+const rMaxF64 = f64.reduce((m, x) => Math.max(m, x), -Infinity);
+const rMinF64 = f64.reduce((m, x) => Math.min(m, x), Infinity);
+const rDenseSum = dense.reduce((s, x) => s + x, 0);
+const rProd = small.reduce((p, x) => p * x, 1);
+const rEmpty = empty.reduce((s, x) => s + x, 42);
+// Nested & chained reduce expressions!
+const rChain = small.reduce((s, x) => s + x, 0) + small.reduce((s, x) => s + x * x, small.reduce((s, x) => s + x, 0));
+
+// 2. Extended for..of SIMD reductions (sumSq, Math.max/min, branch pmax/pmin)
+let foSqF64 = 0;
+for (const v of f64) foSqF64 += v * v;
+let foMaxU = -Infinity;
+for (const v of u) foMaxU = Math.max(foMaxU, v);
+let foMinI = Infinity;
+for (const v of iv) foMinI = Math.min(foMinI, v);
+let foPmaxF32 = -Infinity;
+for (const v of f32) { if (v > foPmaxF32) foPmaxF32 = v; }
+let foPminF64 = Infinity;
+for (const v of f64) { if (v < foPminF64) foPminF64 = v; }
+
+return rSumU + rMaxU + rMinU + rSumI + rMaxI + rMinI + rSumSqF32 + rMaxF32 + rMinF32 + rSumF64 + rSumSqF64 + rMaxF64 + rMinF64 + rDenseSum + rProd + rEmpty + rChain + foSqF64 + foMaxU + foMinI + foPmaxF32 + foPminF64;
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", REDUCE_SIMD_JS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", REDUCE_SIMD_JS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.equal(safeOut.mainSimd, true, "arr.reduce & for..of extrema/sumSq must emit 128-bit WASM SIMD");
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const wMain = (instance.exports as Record<string, () => number>).__exo_main;
+  const v8Res = new Function(`"use strict";\n${REDUCE_SIMD_JS}`)();
+  assert.ok(Math.abs(wMain() - v8Res) <= 1e-6, `WASM reduce mismatch: ${wMain()} vs ${v8Res}`);
+  assert.ok(Math.abs(wMain() - v8Res) <= 1e-6);
+
+  const vmEnv = JSON.parse(String(fastM.view("evalJs", REDUCE_SIMD_JS, 1_500_000, 8 * 1024 * 1024)));
+  assert.equal(vmEnv.status, "completed");
+  assert.ok(Math.abs(vmEnv.value - v8Res) <= 1e-6, `Tier 0 reduce mismatch: ${vmEnv.value} vs ${v8Res}`);
+
+  // NaN semantics check: `if (v > m) m = v` skips NaN, while `arr.reduce((m, x) => Math.max(m, x), -Inf)` propagates NaN!
+  const NAN_SEM_JS = `
+const a = new Float64Array(16);
+for (let i = 0; i < 16; i++) a[i] = i + 1;
+a[7] = NaN;
+let pmax = -Infinity;
+for (const v of a) { if (v > pmax) pmax = v; }
+const rmax = a.reduce((m, x) => Math.max(m, x), -Infinity);
+return pmax + (rmax !== rmax ? 1000 : 0);
+`;
+  const nanOut = JSON.parse(String(fastM.view("aotCompileJs", NAN_SEM_JS, "wasm")));
+  assert.equal(nanOut.hasMain, true);
+  assert.equal(nanOut.mainSimd, true);
+  const { instance: nanInst } = await WebAssembly.instantiate(Buffer.from(nanOut.wasmHex, "hex"));
+  assert.equal((nanInst.exports as Record<string, () => number>).__exo_main(), 1016);
+
+  // LLVM IR parity (opt -passes=verify + clang -O3 native)
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", REDUCE_SIMD_JS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  assert.equal(llOut.hasMain, true);
+  const llPath = join(tmpDir, "c48_reduce.ll");
+  const drvPath = join(tmpDir, "c48_reduce.c");
+  const binPath = join(tmpDir, "c48_reduce.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void){ printf("%.6f\\n", exo_aot___exo_main()); return 0; }\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  assert.ok(Math.abs(Number(execFileSync(binPath, { encoding: "utf8" }).trim()) - v8Res) < 1e-4);
+
+  // Negative soundness guards: 1-arg reduce (throws on empty), 3-param reduce, unsupported op, shadowed Math MUST fall back!
+  const negRedCases: Array<[string, string]> = [
+    ["oneArgReduce", `const a = [1, 2, 3]; return a.reduce((s, x) => s + x);`],
+    ["threeParamReduce", `const a = [1, 2, 3]; return a.reduce((s, x, i) => s + x + i, 0);`],
+    ["unsupportedOpReduce", `const a = [1, 2, 3]; return a.reduce((s, x) => s - x, 0);`],
+    ["shadowedMathReduce", `const a = [1, 2, 3]; return a.reduce((Math, x) => Math.max(Math, x), 0);`],
+    ["blockBodyReduce", `const a = [1, 2, 3]; return a.reduce((s, x) => { return s + x; }, 0);`],
+  ];
+  for (const [label, src] of negRedCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed");
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
+  }
+});
