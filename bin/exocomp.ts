@@ -195,9 +195,10 @@ Usage:
   exocomp check <file.ts> [--json]         Static syntax, security, verifier & tool manifest check
   exocomp inspect <file.ts|-e 'code'>      Inspect verified bytecode, Type Sidecar & tool manifest
   exocomp bench <file.ts|-e 'code'>        Run warmup + N-iter microbenchmark (min/p50/p95/mean)
-  exocomp aot <file.ts|-e 'code'>          Phase 5 TS-guided AOT compile to standalone .wasm or .ll
+  exocomp aot <file.ts|-e 'code'>          Phase 5 TS-guided AOT compile to .wasm/.ll (--bench for speedup)
   exocomp diff <file.ts|-e 'code'>         Differential parity check: Exocomp vs Node.js V8 oracle
   exocomp repl [options]                   Interactive strict-TS/JS REPL (:inspect, :check, :aot, :fuel)
+  exocomp watch <file.ts> [--aot] [--json] Live file-watch strict-TS runner (re-evaluates on save)
   exocomp test <dir|file.ts> [--diff]      Run .ts/.js scripts in zero-cap isolates (optional V8 diff)
   exocomp trace <file.ts|-e 'code'>        Execution telemetry + Type Sidecar & Tier 1 AOT advisor
   exocomp snapshot <file.ts|-e 'code'>     Run to tool suspension & write SPEC 12 EXOC .exoc snapshot
@@ -211,8 +212,9 @@ Usage:
 Options:
   --fuel <n>          Deterministic fuel budget (default: 100000)
   --max-mem <bytes>   Hard isolate memory cap in bytes (default: 4194304)
-  --iters <n>         Benchmark iterations for 'bench' command (default: 20)
+  --iters <n>         Benchmark iterations for 'bench' / 'aot --bench' (default: 20)
   --target wasm|llvm  AOT output target for 'aot' command (default: wasm)
+  --bench             Run Tier 0 VM vs Tier 1 WASM AOT vs V8 speedup benchmark on 'aot'
   --results <json>    JSON array of host tool results for 'snapshot' / 'resume'
   --port <n>          HTTP port for 'serve' (default: 8787; 0 for ephemeral)
   --host <addr>       HTTP bind host for 'serve' (default: 127.0.0.1)
@@ -874,12 +876,13 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     const target: "wasm" | "llvm" = tgtIdx >= 0 && args[tgtIdx + 1] === "llvm" ? "llvm" : "wasm";
     const outIdx = args.indexOf("--out");
     const outPath = outIdx >= 0 && outIdx + 1 < args.length ? resolve(args[outIdx + 1]) : null;
+    const doBench = args.includes("--bench");
+    const benchIters = parseFlagNum(args, "--iters", 20);
 
     const eng = await loadExocompEngine(mode);
     const t0 = performance.now();
     const res = eng.aotCompileJs(code, target);
     const dt = performance.now() - t0;
-    eng.close();
 
     if (res.status === "completed" && outPath) {
       if (target === "wasm") {
@@ -889,15 +892,63 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       }
     }
 
+    let benchReport: any = undefined;
+    if (doBench && res.status === "completed" && target === "wasm" && res.hasMain && typeof res.wasmHex === "string") {
+      const wasmBuf = Buffer.from(res.wasmHex, "hex");
+      const { instance } = await WebAssembly.instantiate(wasmBuf);
+      const mainFn = (instance.exports as Record<string, () => number>).__exo_main;
+
+      // Warmup Tier 0, Tier 1, and V8
+      const vmWarm = eng.evalJs(code, Math.max(fuel, 10_000_000), maxMem);
+      const aotVal = mainFn();
+      const jsStripped = stripTypeScriptTypes(`function __v8(){\n${code}\n}`, { mode: "transform" });
+      const v8Fn = new Function(`${jsStripped}\nreturn __v8;`)() as () => unknown;
+      const v8Val = v8Fn();
+      for (let i = 0; i < 5; i++) {
+        mainFn();
+        v8Fn();
+      }
+
+      const vmIters = Math.min(benchIters, 5);
+      const tVm0 = performance.now();
+      for (let i = 0; i < vmIters; i++) eng.evalJs(code, Math.max(fuel, 10_000_000), maxMem);
+      const tier0Ms = (performance.now() - tVm0) / vmIters;
+
+      const aotReps = Math.max(benchIters * 25, 200);
+      const tAot0 = performance.now();
+      for (let i = 0; i < aotReps; i++) mainFn();
+      const tier1Ms = (performance.now() - tAot0) / aotReps;
+
+      const tV80 = performance.now();
+      for (let i = 0; i < aotReps; i++) v8Fn();
+      const v8Ms = (performance.now() - tV80) / aotReps;
+
+      benchReport = {
+        value: aotVal,
+        parity: vmWarm.status === "completed" && vmWarm.value === aotVal && v8Val === aotVal,
+        tier0Ms: Number(tier0Ms.toFixed(4)),
+        tier1Ms: Number(tier1Ms.toFixed(6)),
+        v8Ms: Number(v8Ms.toFixed(6)),
+        speedupVsTier0: Number((tier0Ms / Math.max(tier1Ms, 0.000001)).toFixed(1)),
+        speedupVsV8: Number((v8Ms / Math.max(tier1Ms, 0.000001)).toFixed(2)),
+      };
+    }
+    eng.close();
+
     if (jsonOut) {
-      console.log(JSON.stringify({ ...res, elapsedMs: Number(dt.toFixed(3)), outPath }));
+      console.log(JSON.stringify({ ...res, elapsedMs: Number(dt.toFixed(3)), outPath, ...(benchReport ? { bench: benchReport } : {}) }));
     } else if (res.status === "completed") {
-      const expNames = (res.exported ?? []).map((e: any) => e.name).join(", ") || "none";
+      const expNames = (res.exported ?? []).map((e: any) => (e.simd ? `${e.name}[SIMD]` : e.name)).join(", ") || "none";
       const skipCount = (res.skipped ?? []).length;
       const sizeStr = target === "wasm" ? `${res.wasmBytes}B .wasm` : `${String(res.llvmIr ?? "").length}B .ll`;
       console.log(
-        `AOT (${target}) · ${sizeStr} · exported=[${expNames}] · fallback=${skipCount} · ${dt.toFixed(2)}ms${outPath ? ` · wrote ${outPath}` : ""}`,
+        `AOT (${target}) · ${sizeStr} · exported=[${expNames}] · main=${res.hasMain ? "yes" : "no"} · fallback=${skipCount} · ${dt.toFixed(2)}ms${outPath ? ` · wrote ${outPath}` : ""}`,
       );
+      if (benchReport) {
+        console.log(
+          `  BENCH: value=${benchReport.value} · parity=${benchReport.parity ? "OK" : "DIFF"} · Tier0=${benchReport.tier0Ms}ms · Tier1=${benchReport.tier1Ms}ms (${benchReport.speedupVsTier0}x vs Tier0) · V8=${benchReport.v8Ms}ms (${benchReport.speedupVsV8}x vs V8)`,
+        );
+      }
       for (const s of res.skipped ?? []) {
         console.log(`  fallback ${s.name}: ${s.reason}`);
       }

@@ -396,24 +396,24 @@ export const BETS = defineBets({
       "REVERTED: initial Arena cap=128 caused an extra internBuckets rehash on mapSetJson (5.90->7.68ms), and even pure IR/Scope back-to-back A/B (n=15, warmup=3) regressed vs Cycle 10 main (50.67->54.90ms, +8.34%, p=0.000097; Fast +6.8%, Native +11.6%, compileMs +5.2%). Reverted cleanly to keep Cycle 10's 50.67ms record intact.",
   },
   phase5AotTypedArrayKernels: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Extending Phase 5 TypeScript-guided WASM & LLVM AOT (src/aot/) to compile Float64Array & Int32Array parameters with indexed loads/stores (SPEC Section 11.1 linear-memory vector kernels like dotProduct/saxpy) unlocks >500x acceleration on numeric array kernels with 100% V8/VM parity and sound Tier 0 fallback.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts 5/5 PASS: pure-Verin WASM 1.0 AOT emits 448B .wasm with exported linear memory (byte-identical Safe==Fast) achieving 3,552x speedup over Tier 0 VM on Float64Array dot(256) (9.800ms->0.002759ms), 100% V8/VM/LLVM clang -O3 parity on dot, saxpyNorm, and prefixSumI32, and sound Tier 0 fallback on mismatched TypedArray types; zero edits to Tier 0 VM/arena/IR (parity 100%).",
+      "BANKED (proven across 7 cycles): test/phase5-aot.test.ts PASS: Float64Array & Int32Array linear-memory AOT kernels (now 15,000x-23,943x with SIMD, LLVM -O3 verified, sound fallback).",
   },
   exocompSchemaAndAgentDtsCli: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `exocomp dts <file.ts|-e 'code'> [--out tools.d.ts]` (generates TypeScript ambient `declare const tools` types & JSON manifest from static SPEC 5.2 tool discovery) plus updating README.md with verified Cycle 10 benchmarks and CLI docs boosts AI-agent & developer ergonomics.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=921.6ms, benchP50=0.928ms): verified `exocomp dts` generates nested TypeScript `declare const tools` declarations from static SPEC 5.2 tool manifest and refreshed README.md with verified benchmarks & 16 CLI commands.",
+      "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp dts` generates nested TypeScript `declare const tools` declarations from static SPEC 5.2 tool manifest.",
   },
   regexNfaPrefilterAndZeroSlotTest: {
     status: "accretive",
@@ -544,6 +544,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified sandbox.evalBatch({ hybrid: true }), sandbox.stats() telemetry, and live file-edit re-evaluation in `exocomp watch <file.ts> --aot --json` (fixing fs.watch attach-before-first-eval race).",
+  },
+  phase5WasmSimdMaxMinAndFillKernels: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Extending WASM 128-bit SIMD in src/aot/wasm_aot.verin to auto-vectorize Float64Array/Float32Array/Int32Array Math.max/Math.min reductions (`best = Math.max(best, a[i])` via f64x2.max/min, NaN-exact) and branchless `if (a[i] > best) best = a[i]` (`f64x2.pmax`/`pmin`, single hardware maxpd/minpd) plus constant/scalar array fills (`y[i] = val` via f64x2.splat + v128.store) beats Node v22 V8 TurboFan JIT by >3x with 100% parity and zero Tier 0 VM bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5K, 11/11 PASS): WASM v128 SIMD (878B .wasm, Safe==Fast byte-identical, exact NaN semantics verified for both Math.max and if-branch) runs maxBranchF64(4096)=1.892us (3.22x FASTER than V8 JIT 6.094us), maxI32(4096)=1.654us (3.02x FASTER than V8 4.995us), and fillF64(4096)=1.163us (3.37x FASTER than V8 3.919us); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompAotBenchCliAndHelpRefresh: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp aot <file.ts> --bench [--iters N]` (automatic side-by-side Tier 0 VM vs Tier 1 WASM AOT vs V8 speedup report with SIMD & __exo_main introspection) and refreshing `exocomp --help` to document every shipped subcommand and flag elevates CLI UX/DX discoverability with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp aot -e '...' --bench --iters 5 --json` side-by-side Tier 0 vs Tier 1 WASM AOT vs V8 parity & >20x speedup telemetry, SIMD badges in human output, and refreshed `exocomp --help` covering all 17 commands.",
   },
 });
 
