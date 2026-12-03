@@ -3837,3 +3837,81 @@ return integrate(500, 0.01) + stats.sum / stats.n + (stats.max - stats.min) + pt
     assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
   }
 });
+
+test("Phase 5AM: `for..of` Loops (with 128-bit WASM SIMD Sum, Nested Loops & break/continue) + Object/Array Destructuring (WASM + LLVM -O3)", async () => {
+  const FOROF_DESTR_JS = `
+const u = new Uint8Array(1024);
+const f = new Float32Array(256);
+const iv = new Int32Array(128);
+for (let i = 0; i < u.length; i++) u[i] = (i * 7) & 255;
+for (let i = 0; i < f.length; i++) f[i] = 1.5;
+for (let i = 0; i < iv.length; i++) iv[i] = i - 40;
+let sumU = 0;
+for (const b of u) sumU += b;
+let sumF = 0;
+for (const x of f) sumF += x;
+let sumI = 0;
+for (const k of iv) sumI += k;
+
+// Nested for..of + continue/break on dense numeric array literals
+const a = [1, 2, 3, 4, 5];
+const bArr = [10, 20, 30];
+let pairs = 0;
+for (const x of a) {
+  if (x === 3) continue;
+  for (const y of bArr) {
+    if (y === 30) break;
+    pairs += x * y;
+  }
+}
+
+// Object destructuring on SROA object (including alias rename!) + Array destructuring on static array & literal!
+const pt = { x: 3, y: 4, z: 5 };
+const { x, y: yy, z } = pt;
+const [a0, a1, a2] = a;
+const [t0, t1] = [x * 2, yy * 3];
+return sumU + sumF + sumI + pairs + x + yy + z + a0 + a1 + a2 + t0 + t1;
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", FOROF_DESTR_JS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", FOROF_DESTR_JS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.equal(safeOut.mainSimd, true, "for..of sum over TypedArrays must trigger 128-bit WASM SIMD");
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const wMain = (instance.exports as Record<string, () => number>).__exo_main;
+  const v8Res = new Function(`"use strict";\n${FOROF_DESTR_JS}`)();
+  assert.equal(wMain(), v8Res);
+  assert.equal(wMain(), v8Res);
+
+  const vmEnv = JSON.parse(String(fastM.view("evalJs", FOROF_DESTR_JS, 500000, 4 * 1024 * 1024)));
+  assert.equal(vmEnv.status, "completed");
+  assert.equal(vmEnv.value, v8Res);
+
+  // LLVM IR parity (opt -passes=verify + clang -O3 native)
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", FOROF_DESTR_JS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  assert.equal(llOut.hasMain, true);
+  const llPath = join(tmpDir, "c47_forof.ll");
+  const drvPath = join(tmpDir, "c47_forof.c");
+  const binPath = join(tmpDir, "c47_forof.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void){ printf("%.6f\\n", exo_aot___exo_main()); return 0; }\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  assert.ok(Math.abs(Number(execFileSync(binPath, { encoding: "utf8" }).trim()) - v8Res) < 1e-6);
+
+  // Soundness negative guards: OOB array destructuring, rest pattern, default value, unknown obj destructuring key MUST fall back!
+  const negFoCases: Array<[string, string]> = [
+    ["oobArrDestr", `const a = [1, 2]; const [x, y, z] = a; return x;`],
+    ["restArrDestr", `const a = [1, 2, 3]; const [x, ...rest] = a; return x;`],
+    ["defaultObjDestr", `const p = { x: 1 }; const { x = 2 } = p; return x;`],
+    ["missingObjDestr", `const p = { x: 1 }; const { y } = p; return y;`],
+  ];
+  for (const [label, src] of negFoCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed");
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
+  }
+});

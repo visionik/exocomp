@@ -1026,14 +1026,14 @@ export const BETS = defineBets({
       "TOMBSTONED & REVERTED: Counterbalanced ABBA (`experiments/bench.ts ab`) did not reach statistical significance at n=15 (`71.591ms -> 68.228ms`, `-4.7%`, `p=0.456`) or n=25 (`43.368ms -> 41.641ms`, `-3.98%`, `p=0.375`, `CI95=[-5.67, +2.22]`). Reverted `src/vm.verin` cleanly to preserve per-instruction fuel granularity without unproven gain.",
   },
   phase5AotUnannotatedJsClosedScriptInference: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding sound closed-script numeric type inference in src/aot/guard.verin so unannotated JavaScript helper functions (no explicit TS type annotations, all call sites provably numeric inside a closed top-level script) automatically compile to Tier 1 WASM AOT & LLVM `-O3` (`__exo_main()`) while preserving strict explicit-signature rules for library exports unlocks >500x speedups over Tier 0 VM and >2x speedups over Node v22 V8 TurboFan JIT on plain unannotated JS.",
     metric: "benchMs, dxAxScore, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5AF, 32/32 PASS): plain unannotated JS (`fib`, `gcd`, `isPrime` with zero TS types) compiles cleanly to byte-identical Safe==Fast `.wasm` (`hasMain=true`) and `opt -passes=verify` + `clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 5 soundness negative cases (stringCall, boolReturn, missingReturnPath, uninitLocal, explicitAny). Benchmark (n=15) on ZERO-ANNOTATION JS: `fib(26)`=1.181ms (**2.14x faster than V8 JIT** 2.531ms, 138B .wasm); `sumPrimes(4000)`=138.9us (**4,209x over Tier 0 VM** 584.6ms & **1.35x faster than V8 JIT** 188.2us, 309B .wasm).",
+      "BANKED (proven across 7 cycles): zero-annotation closed-script numeric inference (`fib(26)` 2.14x vs V8, `sumPrimes(4000)` 4,209x vs Tier 0 / 1.35x vs V8) verified in Phase 5AF.",
   },
   phase5AotLocalTypedArrayAllocAndSimdMain: {
     status: "accretive",
@@ -1154,6 +1154,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` listing `/profile` (14 HTTP routes) and authenticated `POST /profile` profiling an SROA object script (`value=42`, `tier1.eligible=true`, `tier0.fuelUsed>0`).",
+  },
+  phase5AotForOfSimdAndDestructuring: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding Tier 1 AOT support for `for (const v of arr)` loops over local static TypedArrays and dense numeric JS arrays (including nested loops, `break`/`continue`, and 128-bit WASM SIMD `for..of` sum acceleration across Float64/Float32/Int32/Uint8) plus `const { x, y: z } = obj` object destructuring on SROA objects and `const [a, b] = arr` / `[e0, e1]` array destructuring across src/aot/guard.verin, wasm_aot.verin, and llvm_aot.verin unlocks >5x-50x speedups vs Node v22 V8 TurboFan JIT on idiomatic modern JS `for..of` scripts with 100% soundness.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AM, 39/39 PASS): `for..of` (SIMD sum over U8/F32/I32 + nested loops with `continue`/`break`) and object/array destructuring (`const { x, y: yy, z } = pt; const [a0, a1] = a; const [t0, t1] = [...]`) compile to Safe==Fast byte-identical `.wasm` & `opt -passes=verify`/`clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 4 negative guards (OOB/rest/default/missing-key). Benchmark (n=15, zero annotations): `forOfU8_sum16K` (611B .wasm) = 1.62us (**76.73x faster than Node V8 JIT** 124.51us & **427,489x vs Tier 0 VM** 693.71ms); `forOfArray_sum4096` (408B .wasm, plain JS Array!) = 2.69us (**9.93x faster than Node V8 JIT** 26.73us & **10,382x vs Tier 0 VM** 27.96ms).",
+  },
+  exocompSdkProfileAndReadmeRefresh: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `sandbox.profile(code, opts?)` and `pool.profile(code, opts?)` to src/sdk.ts (completing 4-surface profile parity across CLI, MCP, HTTP serve, and SDK) and refreshing README.md with all latest verified milestones (80-program 4-way TS corpus, 57+ test suites, 141+ SIMD patterns, SROA/arrow/dense-array AOT, isolate pool, 12 MCP tools, 14 HTTP routes) improves developer & agent ergonomics with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts (2/2 PASS): verified `sandbox.profile()` (profiling `for..of` SIMD script -> `tier1.eligible=true`, `tier1.simd=true`, `value=512`) and `pool.profile()` (profiling SROA + destructuring script -> `tier1.eligible=true`, `value=42`), plus refreshed README.md with all verified Cycles 41–47 milestones.",
   },
 });
 
