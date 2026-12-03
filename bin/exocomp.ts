@@ -201,6 +201,7 @@ Usage:
   exocomp trace <file.ts|-e 'code'>        Execution telemetry + Type Sidecar & Tier 1 AOT advisor
   exocomp doctor [--json]                  Verify runtime, toolchain, security gate, NFA & WASM AOT
   exocomp --stdio [options]                Persistent CORE-style NDJSON Code Mode protocol
+  exocomp --mcp [options]                  Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
 
 Options:
   --fuel <n>          Deterministic fuel budget (default: 100000)
@@ -415,6 +416,129 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
   eng.close();
 }
 
+/** Model Context Protocol (MCP) JSON-RPC 2.0 stdio server exposing zero-capability Exocomp Code Mode tools. */
+async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultMaxMem: number) {
+  const eng = await loadExocompEngine(mode);
+  const tools = [
+    {
+      name: "exocomp_eval",
+      description: "Execute strict TypeScript or JavaScript inside a zero-capability (caps: none) Exocomp sandbox with deterministic fuel & memory limits.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          code: { type: "string", description: "Strict TypeScript or JavaScript source code to execute (return a value)." },
+          fuel: { type: "integer", description: "Deterministic fuel budget (default 100000)." },
+          maxMem: { type: "integer", description: "Hard isolate memory cap in bytes (default 4194304)." },
+        },
+        required: ["code"],
+      },
+    },
+    {
+      name: "exocomp_check",
+      description: "Statically validate TypeScript/JavaScript syntax, security invariants (blocks eval/Function/with/__proto__), bytecode verifier, and SPEC 5.2 static tool manifest.",
+      inputSchema: {
+        type: "object",
+        properties: { code: { type: "string" } },
+        required: ["code"],
+      },
+    },
+    {
+      name: "exocomp_trace",
+      description: "Run code and return unified bytecode stats, Type Sidecar annotations, fuel/memory usage, and Phase 5 Tier 1 AOT eligibility advisor.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          code: { type: "string" },
+          fuel: { type: "integer" },
+          maxMem: { type: "integer" },
+        },
+        required: ["code"],
+      },
+    },
+    {
+      name: "exocomp_aot",
+      description: "Phase 5 TypeScript-guided AOT compile numeric Type Sidecar functions directly into standalone WebAssembly 1.0 (.wasm hex) or verified LLVM IR (.ll).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          code: { type: "string" },
+          target: { type: "string", enum: ["wasm", "llvm"] },
+        },
+        required: ["code"],
+      },
+    },
+  ];
+
+  const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\n");
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const rawLine of rl) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let msg: any;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+      continue;
+    }
+    const id = msg.id;
+    const method = String(msg.method ?? "");
+    if (method === "notifications/initialized") continue;
+    if (method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: "2024-11-05",
+          capabilities: { tools: {} },
+          serverInfo: { name: "exocomp", version: VERSION },
+        },
+      });
+    } else if (method === "tools/list") {
+      send({ jsonrpc: "2.0", id, result: { tools } });
+    } else if (method === "tools/call") {
+      const name = String(msg.params?.name ?? "");
+      const a = msg.params?.arguments ?? {};
+      const code = String(a.code ?? "");
+      const fuel = Number(a.fuel ?? defaultFuel);
+      const maxMem = Number(a.maxMem ?? defaultMaxMem);
+      let payload: any;
+      let isError = false;
+      if (name === "exocomp_eval") {
+        payload = eng.evalJs(code, fuel, maxMem);
+        isError = payload.status !== "completed";
+      } else if (name === "exocomp_check") {
+        payload = eng.checkJs(code);
+        isError = payload.status !== "completed";
+      } else if (name === "exocomp_trace") {
+        const inspect = eng.inspectJs(code);
+        const aot = eng.aotCompileJs(code, "wasm");
+        const execution = eng.evalJs(code, fuel, maxMem);
+        payload = { inspect, aotEligible: (aot.exported ?? []).map((e: any) => e.name), execution };
+        isError = execution.status !== "completed";
+      } else if (name === "exocomp_aot") {
+        const target: "wasm" | "llvm" = a.target === "llvm" ? "llvm" : "wasm";
+        payload = eng.aotCompileJs(code, target);
+        isError = payload.status !== "completed";
+      } else {
+        send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool '${name}'` } });
+        continue;
+      }
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(payload) }],
+          isError,
+        },
+      });
+    } else if (id !== undefined) {
+      send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
+    }
+  }
+  eng.close();
+}
+
 // Direct CLI execution
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const args = process.argv.slice(2);
@@ -435,6 +559,10 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
 
   if (args.includes("--stdio")) {
     await runStdioServer(mode, fuel, maxMem);
+    process.exit(0);
+  }
+  if (args.includes("--mcp")) {
+    await runMcpServer(mode, fuel, maxMem);
     process.exit(0);
   }
 

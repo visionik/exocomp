@@ -5,7 +5,7 @@
 
 | Stage | Count | Default |
 |---|---:|---|
-| **Accretive** (proven, live) | 16 | `true` |
+| **Accretive** (proven, live) | 18 | `true` |
 | **Banked** (folded into core) | 4 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 5 | `false` |
@@ -24,7 +24,7 @@
 | Objective | `compileMs` | lower | Verin + LLVM native build compile latency |
 | Objective | `dxAxScore` | higher | Automated DX/AX/CLI capability & ergonomics scorecard (0..100) |
 
-## Accretive (Live Defaults) (16)
+## Accretive (Live Defaults) (18)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -44,6 +44,8 @@
 | `exocompReplAndTestCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=928.5ms): added interactive multi-turn strict-TS `exocomp repl` (:check/:inspect/:aot/:fuel/:reset/:quit) and `exocomp test <dir\|file> [--diff] [--json]`. |
 | `irCallDstReuseAndLoopHoist` | benchMs, p95EvalUs, parityPassRate | Clean back-to-back A/B paired n=15 (warmup=3) vs Cycle 7: benchMs 56.68->55.17ms (-2.7%, p=0.00124, CI95 [-2.31,-0.71]ms; Fast WASM 38.60->37.96ms -1.7%, Native 18.09->17.22ms -4.8%), arithLoop 8.32->7.41ms (-10.9%), mapSetJson -9.1%, compileMs 53.2->53.4s (+0.4%), parity 100%. |
 | `exocompDoctorAndTraceCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=920.9ms, benchP50=0.929ms): added `exocomp trace` (unified bytecode, Type Sidecar, fuel/mem, and Tier 1 AOT eligibility advisor) and `exocomp doctor` (verifies engine, strict TS, security gate, linear NFA ReDoS, Phase 5 WASM AOT, and native clang toolchain). |
+| `irHashedSetIcDedupAndConstFold` | benchMs, p95EvalUs, parityPassRate | Paired n=15 (warmup=3) vs Cycle 8: lexerHeavy 10.96->9.59ms (-12.5%, t=-6.28, p=0.000020, CI95 [-1.83,-0.90]ms, significant!), benchMs 55.17->54.07ms (-2.0%, new record: 3.39x vs baseline!), Fast WASM 37.96->36.77ms (-3.1%, breaking 37ms!), p95EvalUs -6.6%, compileMs +1.7%, parity 100%. |
+| `exocompMcpJsonRpcServer` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=946.1ms): verified `exocomp --mcp` JSON-RPC 2.0 initialize, tools/list, and tools/call (exocomp_eval, exocomp_check, exocomp_trace, exocomp_aot) end-to-end with caps: none. |
 
 ## Banked (Permanent Core) (4)
 

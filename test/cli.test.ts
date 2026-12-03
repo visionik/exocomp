@@ -222,6 +222,40 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(docEnv.caps, "none");
     assert.ok(docEnv.checks.every((c: any) => c.ok));
 
+    // 12. `exocomp --mcp` JSON-RPC 2.0 MCP stdio server
+    const mcpProc = spawn(process.execPath, [CLI, "--mcp"], { stdio: ["pipe", "pipe", "pipe"] });
+    const mcpRl = createInterface({ input: mcpProc.stdout });
+    const mcpIt = mcpRl[Symbol.asyncIterator]();
+    const mcpRpc = async (req: unknown) => {
+      mcpProc.stdin.write(JSON.stringify(req) + "\n");
+      const { value } = await mcpIt.next();
+      return JSON.parse(String(value));
+    };
+    const initRes = await mcpRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    assert.equal(initRes.result.serverInfo.name, "exocomp");
+    const listRes = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    assert.deepEqual(
+      listRes.result.tools.map((t: any) => t.name),
+      ["exocomp_eval", "exocomp_check", "exocomp_trace", "exocomp_aot"],
+    );
+    const evalCall = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "exocomp_eval", arguments: { code: "const n: number = 21; return n * 2;" } },
+    });
+    assert.equal(evalCall.result.isError, false);
+    assert.equal(JSON.parse(evalCall.result.content[0].text).value, 42);
+    const aotCall = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "exocomp_aot", arguments: { code: "function inc(x: number): number { return x + 1; }", target: "wasm" } },
+    });
+    assert.equal(aotCall.result.isError, false);
+    assert.equal(JSON.parse(aotCall.result.content[0].text).exported[0].name, "inc");
+    mcpProc.stdin.end();
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {
