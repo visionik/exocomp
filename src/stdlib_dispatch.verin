@@ -412,6 +412,8 @@ impl {
       if k == "findIndex" { return val.mkNativeFn(builtins.NF_ARR_FIND_INDEX) }
       if k == "some" { return val.mkNativeFn(builtins.NF_ARR_SOME) }
       if k == "every" { return val.mkNativeFn(builtins.NF_ARR_EVERY) }
+      if k == "indexOf" { return val.mkNativeFn(builtins.NF_ARR_INDEX_OF) }
+      if k == "includes" { return val.mkNativeFn(builtins.NF_ARR_INCLUDES) }
       return val.mkUndefined()
     }
     if objHi == val.HI_TEXT_ENC {

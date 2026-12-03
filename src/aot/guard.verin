@@ -59,6 +59,13 @@ interface {
   const RED_MIN: int = 4
   const RED_PROD: int = 5
 
+  // Supported static array search & predicate methods (`.indexOf`/`.includes`/`.some`/`.every`)
+  const QRY_NONE: int = 0
+  const QRY_INDEX_OF: int = 1
+  const QRY_INCLUDES: int = 2
+  const QRY_SOME: int = 3
+  const QRY_EVERY: int = 4
+
   /// Module-wide table of top-level functions (fixed-point AOT eligibility) and compile-time numeric constants.
   struct AotModTable {
     fnNodeIds: u32[]
@@ -162,6 +169,15 @@ interface {
 
   /// Resolve hidden loop-index f64 slot for a matched `arr.reduce(...)` node, or -1.
   pure fn resolveReduceIdxSlot(plan: AotFnPlan, nodeId: int): int
+
+  /// Match a static 1-arg `arr.indexOf(v)` / `arr.includes(v)` / `arr.some(x => x <cmp> rhs)` / `arr.every(x => x <cmp> rhs)` call.
+  pure fn matchArrayQuery(ast: parser.AstPool, nodeId: int, vars: u32[], vLens: i32[]): int
+
+  /// Normalized comparison operator (`TK_EQEQ`/`NEQEQ`/`LT`/`LE`/`GT`/`GE`, as `x <op> rhs`) for a matched query call.
+  pure fn queryPredOp(ast: parser.AstPool, callNode: int): int
+
+  /// Target / RHS expression AST node for a matched query call.
+  pure fn queryPredRhs(ast: parser.AstPool, callNode: int): int
 
   /// Extract function AST node from top-level `function f()` or `const f = (...) => ...` / `function(...) {}` (else NO_NODE).
   pure fn topFnNode(ast: parser.AstPool, stmt: int): int
@@ -387,6 +403,94 @@ impl {
       }
     }
     return RED_NONE
+  }
+
+  pure fn isPureInvariantExpr(ast: parser.AstPool, nodeId: int, forbidNameId: int, depth: int): bool {
+    if (nodeId == parser.NO_NODE || depth > 16) { return false }
+    k = ast.kind[nodeId]
+    if k == parser.NK_NUM_LIT || k == parser.NK_BOOL_LIT { return true }
+    if k == parser.NK_IDENT {
+      return !astNamesEq(ast, ast.a[nodeId], forbidNameId)
+    }
+    if k == parser.NK_MEMBER {
+      if ast.c[nodeId] != 0 || ast.d[nodeId] != 0 { return false }
+      return isPureInvariantExpr(ast, ast.a[nodeId], forbidNameId, depth + 1)
+    }
+    if k == parser.NK_UNARY {
+      return isPureInvariantExpr(ast, ast.b[nodeId], forbidNameId, depth + 1)
+    }
+    if k == parser.NK_BINARY {
+      return isPureInvariantExpr(ast, ast.b[nodeId], forbidNameId, depth + 1) && isPureInvariantExpr(ast, ast.c[nodeId], forbidNameId, depth + 1)
+    }
+    return false
+  }
+
+  pure fn isCmpOp(op: int): bool {
+    return op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ || op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE
+  }
+
+  pure fn flipCmpOp(op: int): int {
+    if op == lexer.TK_LT { return lexer.TK_GT }
+    if op == lexer.TK_LE { return lexer.TK_GE }
+    if op == lexer.TK_GT { return lexer.TK_LT }
+    if op == lexer.TK_GE { return lexer.TK_LE }
+    return op
+  }
+
+  fn matchArrayQuery {
+    if (nodeId == parser.NO_NODE || ast.kind[nodeId] != parser.NK_CALL || ast.c[nodeId] != 1) { return QRY_NONE }
+    cal = ast.a[nodeId]
+    if (cal == parser.NO_NODE || ast.kind[cal] != parser.NK_MEMBER || ast.c[cal] != 0 || ast.d[cal] != 0) { return QRY_NONE }
+    arrN = ast.a[cal]
+    if (arrN == parser.NO_NODE || ast.kind[arrN] != parser.NK_IDENT) { return QRY_NONE }
+    arrSl = resolveSlotList(ast, vars, ast.a[arrN])
+    if (arrSl < 0 || arrSl >= vLens.len || vLens[arrSl] < 0) { return QRY_NONE }
+    propId = ast.b[cal]
+    if astNameEqStr(ast, propId, "indexOf") { return QRY_INDEX_OF }
+    if astNameEqStr(ast, propId, "includes") { return QRY_INCLUDES }
+    isSome = astNameEqStr(ast, propId, "some")
+    isEvery = !isSome && astNameEqStr(ast, propId, "every")
+    if !isSome && !isEvery { return QRY_NONE }
+    fnN = ast.children[ast.b[nodeId]]
+    if (fnN == parser.NO_NODE || ast.kind[fnN] != parser.NK_ARROW_FN || ast.d[fnN] != 1) { return QRY_NONE }
+    if (ast.flags[fnN].and(parser.NF_ASYNC) != 0 || ast.b[fnN] != 1) { return QRY_NONE }
+    p0 = ast.children[ast.a[fnN]]
+    if (ast.b[p0] != parser.NO_NODE || ast.c[p0] != 0) { return QRY_NONE }
+    xId = ast.a[p0]
+    body = ast.c[fnN]
+    if (body == parser.NO_NODE || ast.kind[body] != parser.NK_BINARY || !isCmpOp(ast.a[body])) { return QRY_NONE }
+    bl = ast.b[body]
+    br = ast.c[body]
+    if isIdentName(ast, bl, xId) && isPureInvariantExpr(ast, br, xId, 0) {
+      return isSome ? QRY_SOME : QRY_EVERY
+    }
+    if isIdentName(ast, br, xId) && isPureInvariantExpr(ast, bl, xId, 0) {
+      return isSome ? QRY_SOME : QRY_EVERY
+    }
+    return QRY_NONE
+  }
+
+  fn queryPredOp {
+    propId = ast.b[ast.a[callNode]]
+    if astNameEqStr(ast, propId, "indexOf") || astNameEqStr(ast, propId, "includes") {
+      return lexer.TK_EQEQ
+    }
+    fnN = ast.children[ast.b[callNode]]
+    xId = ast.a[ast.children[ast.a[fnN]]]
+    body = ast.c[fnN]
+    op = ast.a[body]
+    return isIdentName(ast, ast.b[body], xId) ? op : flipCmpOp(op)
+  }
+
+  fn queryPredRhs {
+    propId = ast.b[ast.a[callNode]]
+    if astNameEqStr(ast, propId, "indexOf") || astNameEqStr(ast, propId, "includes") {
+      return ast.children[ast.b[callNode]]
+    }
+    fnN = ast.children[ast.b[callNode]]
+    xId = ast.a[ast.children[ast.a[fnN]]]
+    body = ast.c[fnN]
+    return isIdentName(ast, ast.b[body], xId) ? ast.c[body] : ast.b[body]
   }
 
   fn matchMathIntrinsic {
@@ -773,6 +877,23 @@ impl {
         rNodes.push(nodeId)
         rAcc.push(accSlR)
         rIdx.push(idxSlR)
+        return true
+      }
+      qOp = matchArrayQuery(ast, nodeId, vars, vLens)
+      if qOp != QRY_NONE {
+        rhsQ = queryPredRhs(ast, nodeId)
+        if !checkExpr(ast, tbl, rhsQ, vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1) { return false }
+        rhsSlQ = vars.len
+        vars.push(parser.NO_NODE)
+        vTypes.push(VT_F64)
+        vLens.push(-1)
+        idxSlQ = vars.len
+        vars.push(parser.NO_NODE)
+        vTypes.push(VT_F64)
+        vLens.push(-1)
+        rNodes.push(nodeId)
+        rAcc.push(rhsSlQ)
+        rIdx.push(idxSlQ)
         return true
       }
       mOp = matchMathIntrinsic(ast, a, c, vars)
@@ -1631,6 +1752,12 @@ impl {
     }
     if (k == parser.NK_LOGICAL) {
       return isNumericValueExpr(ast, ast.b[nodeId]) && isNumericValueExpr(ast, ast.c[nodeId])
+    }
+    if (k == parser.NK_CALL && ast.a[nodeId] != parser.NO_NODE && ast.kind[ast.a[nodeId]] == parser.NK_MEMBER && ast.c[ast.a[nodeId]] == 0) {
+      pIdQ = ast.b[ast.a[nodeId]]
+      if astNameEqStr(ast, pIdQ, "includes") || astNameEqStr(ast, pIdQ, "some") || astNameEqStr(ast, pIdQ, "every") {
+        return false
+      }
     }
     return true
   }

@@ -557,15 +557,16 @@ impl {
         }
       }
       38 | 39 => {
-        if thisHi == val.HI_ARR {
-          n = a.arrLength(thisLo)
+        isTaView = thisHi == val.HI_VIEW && a.bufs.viewKind[thisLo] != typed_array.KIND_DATAVIEW
+        if thisHi == val.HI_ARR || isTaView {
+          n = isTaView ? a.bufs.viewElemLen[thisLo] : a.arrLength(thisLo)
           sh = argc >= 1 ? regsHi[argStart] : val.HI_PRIM
           sl = argc >= 1 ? regsLo[argStart] : val.PRIM_UNDEFINED
           fromI = argc >= 2 ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : 0
           if fromI < 0 { fromI = n + fromI; if fromI < 0 { fromI = 0 } }
           foundIdx = -1
           for i in fromI..n {
-            el = a.getArrElem(thisLo, i)
+            el = isTaView ? a.bufs.taGet(thisLo, i) : a.getArrElem(thisLo, i)
             matched = val.strictEqFast(el.hi, el.lo, sh, sl)
             if !matched && nfId == 39 && val.isNanVal(el.hi, el.lo) && val.isNanVal(sh, sl) { matched = true }
             if matched { foundIdx = i; break }

@@ -636,6 +636,13 @@ return u.name.toUpperCase() + ":" + u.score;`,
         "\n" +
         JSON.stringify({ id: "e1", op: "explain", code: "function sq(x: number): number { return x * x; }" }) +
         "\n" +
+        JSON.stringify({
+          id: "p1",
+          op: "profile",
+          iters: 2,
+          code: "const a = new Uint8Array(64); a[42] = 99; return a.indexOf(99);",
+        }) +
+        "\n" +
         JSON.stringify({ id: "q", op: "quit" }) +
         "\n",
       encoding: "utf8",
@@ -656,6 +663,11 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(stdioLines[3].results[1].value, "batch-42");
     assert.equal(stdioLines[4].ok, true);
     assert.equal(stdioLines[4].tier1Functions[0].name, "sq");
+    assert.equal(stdioLines[5].ok, true);
+    assert.equal(stdioLines[5].value, 42);
+    assert.equal(stdioLines[5].tier1.eligible, true);
+    assert.equal(stdioLines[5].tier1.simd, true);
+    assert.ok(stdioLines[5].tier0.fuelUsed > 0);
 
     // 21. `exocomp explain` Tier 1 AOT/SIMD vs Tier 0 fallback advisor with actionable hints
     const explainOut = JSON.parse(

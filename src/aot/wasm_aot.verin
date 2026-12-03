@@ -507,6 +507,11 @@ impl {
         buf.push(32); pushUleb(buf, accSlR)
         return
       }
+      qOp = guard.matchArrayQuery(ast, nodeId, plan.varNameIds, plan.varStaticLen)
+      if qOp != guard.QRY_NONE {
+        emitArrayQuery(ast, tbl, plan, fnIdx, nodeId, qOp, buf, tmpSlot, tmpAddrSlot)
+        return
+      }
       mathOp = guard.matchMathIntrinsic(ast, a, c, plan.varNameIds)
       if mathOp != guard.MATH_NONE {
         if mathOp == guard.MATH_IMUL {
@@ -1779,6 +1784,193 @@ impl {
     return SIMD_NONE
   }
 
+  pure fn queryHasSimd(vt: int, sLen: int): bool {
+    if vt == guard.VT_U8_ARR { return sLen >= 32 }
+    if vt == guard.VT_F64_ARR { return sLen >= 4 }
+    return sLen >= 8
+  }
+
+  fn emitArrayQuery(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, qOp: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int) {
+    rhsSl = guard.resolveReduceAccSlot(plan, nodeId)
+    idxSl = guard.resolveReduceIdxSlot(plan, nodeId)
+    arrSl = guard.resolveVarSlot(ast, plan, ast.a[ast.a[ast.a[nodeId]]])
+    sLen = plan.varStaticLen[arrSl]
+    vt = plan.varTypes[arrSl]
+    shift = vt == guard.VT_F64_ARR ? 3 : (vt == guard.VT_U8_ARR ? 0 : 2)
+    cmpOp = guard.queryPredOp(ast, nodeId)
+    rhsNode = guard.queryPredRhs(ast, nodeId)
+
+    emitExpr(ast, tbl, plan, fnIdx, rhsNode, buf, tmpSlot, tmpAddrSlot)
+    buf.push(33); pushUleb(buf, rhsSl)
+    pushF64Const(buf, 0, 0)
+    buf.push(33); pushUleb(buf, idxSl)
+
+    // Outer block (result f64): early exits branch directly here with the final f64 result!
+    buf.push(2); buf.push(VAL_F64)
+
+    if queryHasSimd(vt, sLen) {
+      pA = tmpAddrSlot + 1
+      pB = tmpAddrSlot + 2
+      kI32 = tmpAddrSlot + 4
+      acc0 = tmpAddrSlot + 6
+      step = vt == guard.VT_U8_ARR ? 32 : (vt == guard.VT_F64_ARR ? 4 : 8)
+      nEnd = sLen - step
+      align = vt == guard.VT_U8_ARR ? 0 : (vt == guard.VT_F64_ARR ? 3 : 2)
+
+      // Exact IEEE-754 soundness guard on rhsSl before entering 32-byte/iter SIMD path
+      if vt == guard.VT_U8_ARR {
+        buf.push(32); pushUleb(buf, rhsSl); emitToI32(buf); buf.push(34); pushUleb(buf, pB)
+        emitBoolToF64(buf); buf.push(32); pushUleb(buf, rhsSl); buf.push(97)
+        buf.push(32); pushUleb(buf, pB); buf.push(65); buf.push(0); buf.push(78); buf.push(113)
+        buf.push(32); pushUleb(buf, pB); buf.push(65); pushSleb(buf, 255); buf.push(76); buf.push(113)
+      } else if vt == guard.VT_I32_ARR {
+        buf.push(32); pushUleb(buf, rhsSl); emitToI32(buf); buf.push(34); pushUleb(buf, pB)
+        emitBoolToF64(buf); buf.push(32); pushUleb(buf, rhsSl); buf.push(97)
+      } else if vt == guard.VT_F32_ARR {
+        buf.push(32); pushUleb(buf, rhsSl); buf.push(182); buf.push(187)
+        buf.push(32); pushUleb(buf, rhsSl); buf.push(97)
+      } else if qOp == guard.QRY_INCLUDES {
+        buf.push(32); pushUleb(buf, rhsSl); buf.push(32); pushUleb(buf, rhsSl); buf.push(97) // non-NaN guard for SameValueZero
+      } else {
+        buf.push(65); buf.push(1)
+      }
+
+      buf.push(4); buf.push(64) // if void (depth +1)
+      buf.push(32); pushUleb(buf, arrSl); buf.push(33); pushUleb(buf, pA)
+      buf.push(65); buf.push(0); buf.push(33); pushUleb(buf, kI32)
+      if vt == guard.VT_U8_ARR {
+        buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(15); buf.push(33); pushUleb(buf, acc0) // i8x16.splat
+      } else if vt == guard.VT_I32_ARR {
+        buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(17); buf.push(33); pushUleb(buf, acc0) // i32x4.splat
+      } else if vt == guard.VT_F32_ARR {
+        buf.push(32); pushUleb(buf, rhsSl); buf.push(182); buf.push(253); buf.push(19); buf.push(33); pushUleb(buf, acc0) // f32x4.splat
+      } else {
+        buf.push(32); pushUleb(buf, rhsSl); buf.push(253); buf.push(20); buf.push(33); pushUleb(buf, acc0) // f64x2.splat
+      }
+
+      cmpW = 71
+      if vt == guard.VT_U8_ARR {
+        cmpW = cmpOp == lexer.TK_EQEQ ? 35 : (cmpOp == lexer.TK_NEQEQ ? 36 : (cmpOp == lexer.TK_LT ? 38 : (cmpOp == lexer.TK_GT ? 40 : (cmpOp == lexer.TK_LE ? 42 : 44))))
+      } else if vt == guard.VT_I32_ARR {
+        cmpW = cmpOp == lexer.TK_EQEQ ? 55 : (cmpOp == lexer.TK_NEQEQ ? 56 : (cmpOp == lexer.TK_LT ? 57 : (cmpOp == lexer.TK_GT ? 59 : (cmpOp == lexer.TK_LE ? 61 : 63))))
+      } else if vt == guard.VT_F32_ARR {
+        cmpW = cmpOp == lexer.TK_EQEQ ? 65 : (cmpOp == lexer.TK_NEQEQ ? 66 : (cmpOp == lexer.TK_LT ? 67 : (cmpOp == lexer.TK_GT ? 68 : (cmpOp == lexer.TK_LE ? 69 : 70))))
+      } else {
+        cmpW = cmpOp == lexer.TK_EQEQ ? 71 : (cmpOp == lexer.TK_NEQEQ ? 72 : (cmpOp == lexer.TK_LT ? 73 : (cmpOp == lexer.TK_GT ? 74 : (cmpOp == lexer.TK_LE ? 75 : 76))))
+      }
+
+      buf.push(3); buf.push(64) // loop void (32 bytes/iter, depth +2)
+      if qOp == guard.QRY_INDEX_OF {
+        halfStep = step / 2
+        for u in 0..2 {
+          offB = u == 0 ? 0 : 16
+          laneOff = u == 0 ? 0 : halfStep
+          buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(align); pushUleb(buf, offB)
+          buf.push(32); pushUleb(buf, acc0)
+          buf.push(253); buf.push(cmpW)
+          if vt == guard.VT_U8_ARR { buf.push(253); buf.push(100) }            // i8x16.bitmask
+          else if vt == guard.VT_F64_ARR { buf.push(253); buf.push(196); buf.push(1) } // i64x2.bitmask
+          else { buf.push(253); buf.push(164); buf.push(1) }                  // i32x4.bitmask
+          buf.push(34); pushUleb(buf, pB)
+          buf.push(4); buf.push(64) // if mask != 0 (depth +3)
+          buf.push(32); pushUleb(buf, kI32)
+          if laneOff > 0 { buf.push(65); pushSleb(buf, laneOff); buf.push(106) }
+          buf.push(32); pushUleb(buf, pB); buf.push(104) // i32.ctz
+          buf.push(106); buf.push(184)                   // i32.add + f64.convert_i32_u
+          buf.push(12); buf.push(3)                      // br $done
+          buf.push(11) // end if
+        }
+      } else {
+        buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(align); buf.push(0)
+        buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(cmpW)
+        buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(align); buf.push(16)
+        buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(cmpW)
+        if qOp == guard.QRY_EVERY {
+          buf.push(253); buf.push(78) // v128.and
+          if vt == guard.VT_U8_ARR { buf.push(253); buf.push(99) }                     // i8x16.all_true
+          else if vt == guard.VT_F64_ARR { buf.push(253); buf.push(195); buf.push(1) } // i64x2.all_true
+          else { buf.push(253); buf.push(163); buf.push(1) }                           // i32x4.all_true
+          buf.push(69) // i32.eqz (any lane failed predicate!)
+          buf.push(4); buf.push(64) // if void (depth +3)
+          pushF64Const(buf, 0, 0)   // false (0.0)
+          buf.push(12); buf.push(3) // br $done
+          buf.push(11) // end if
+        } else {
+          buf.push(253); buf.push(80) // v128.or
+          buf.push(253); buf.push(83) // 0x53 v128.any_true
+          buf.push(4); buf.push(64)   // if void (depth +3)
+          pushF64Const(buf, 0, 1072693248) // true (1.0)
+          buf.push(12); buf.push(3)        // br $done
+          buf.push(11) // end if
+        }
+      }
+      buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pA)
+      buf.push(32); pushUleb(buf, kI32); buf.push(65); pushSleb(buf, step); buf.push(106); buf.push(34); pushUleb(buf, kI32)
+      buf.push(65); pushSleb(buf, nEnd); buf.push(76); buf.push(13); buf.push(0) // kI32 <= nEnd -> br_if 0
+      buf.push(11) // end loop
+      buf.push(32); pushUleb(buf, kI32); buf.push(184); buf.push(33); pushUleb(buf, idxSl)
+      buf.push(11) // end if
+    }
+
+    // Scalar tail loop (handles sLen == 0, odd tails, out-of-range targets, and SameValueZero NaN for includes)
+    buf.push(2); buf.push(64) // block $tailExit (depth +1)
+    buf.push(3); buf.push(64) // loop $tailHead (depth +2)
+    buf.push(32); pushUleb(buf, idxSl)
+    fLenQ = sLen + 0.0
+    pushF64Const(buf, f64.bitsLo(fLenQ), f64.bitsHi(fLenQ))
+    buf.push(102); buf.push(13); buf.push(1) // idx >= sLen -> br $tailExit
+    buf.push(32); pushUleb(buf, arrSl)
+    buf.push(32); pushUleb(buf, idxSl); emitToI32(buf)
+    if shift > 0 { buf.push(65); buf.push(shift); buf.push(116) }
+    buf.push(106)
+    emitTypedLoad(buf, vt)
+    if qOp == guard.QRY_INCLUDES {
+      buf.push(34); pushUleb(buf, tmpSlot)
+      buf.push(32); pushUleb(buf, rhsSl); buf.push(97) // elem == rhs
+      buf.push(32); pushUleb(buf, tmpSlot); buf.push(32); pushUleb(buf, tmpSlot); buf.push(98) // elem != elem
+      buf.push(32); pushUleb(buf, rhsSl); buf.push(32); pushUleb(buf, rhsSl); buf.push(98)     // rhs != rhs
+      buf.push(113); buf.push(114) // || (elem is NaN && rhs is NaN)
+    } else {
+      buf.push(32); pushUleb(buf, rhsSl)
+      if cmpOp == lexer.TK_EQEQ { buf.push(97) }
+      else if cmpOp == lexer.TK_NEQEQ { buf.push(98) }
+      else if cmpOp == lexer.TK_LT { buf.push(99) }
+      else if cmpOp == lexer.TK_GT { buf.push(100) }
+      else if cmpOp == lexer.TK_LE { buf.push(101) }
+      else { buf.push(102) }
+    }
+    if qOp == guard.QRY_EVERY {
+      buf.push(69) // i32.eqz
+      buf.push(4); buf.push(64)
+      pushF64Const(buf, 0, 0)
+      buf.push(12); buf.push(3)
+      buf.push(11)
+    } else if qOp == guard.QRY_INDEX_OF {
+      buf.push(4); buf.push(64)
+      buf.push(32); pushUleb(buf, idxSl)
+      buf.push(12); buf.push(3)
+      buf.push(11)
+    } else {
+      buf.push(4); buf.push(64)
+      pushF64Const(buf, 0, 1072693248)
+      buf.push(12); buf.push(3)
+      buf.push(11)
+    }
+    buf.push(32); pushUleb(buf, idxSl); pushF64Const(buf, 0, 1072693248); buf.push(160); buf.push(33); pushUleb(buf, idxSl)
+    buf.push(12); buf.push(0) // br $tailHead
+    buf.push(11) // end loop
+    buf.push(11) // end $tailExit
+
+    if qOp == guard.QRY_INDEX_OF {
+      pushF64Const(buf, 0, -1074790400) // -1.0
+    } else if qOp == guard.QRY_EVERY {
+      pushF64Const(buf, 0, 1072693248)  // 1.0
+    } else {
+      pushF64Const(buf, 0, 0)           // 0.0
+    }
+    buf.push(11) // end $done (result f64)
+  }
+
   fn planHasReduceSimd(ast: parser.AstPool, plan: guard.AotFnPlan): bool {
     for i in 0..plan.redNodes.len {
       rN = plan.redNodes[i]
@@ -1787,6 +1979,14 @@ impl {
         arrSl = guard.resolveVarSlot(ast, plan, ast.a[ast.a[ast.a[rN]]])
         if (arrSl >= 0 && arrSl < plan.varStaticLen.len && reduceSimdKind(rOp, plan.varTypes[arrSl], plan.varStaticLen[arrSl]) != SIMD_NONE) {
           return true
+        }
+      } else {
+        qOp = guard.matchArrayQuery(ast, rN, plan.varNameIds, plan.varStaticLen)
+        if qOp != guard.QRY_NONE {
+          arrSlQ = guard.resolveVarSlot(ast, plan, ast.a[ast.a[ast.a[rN]]])
+          if (arrSlQ >= 0 && arrSlQ < plan.varStaticLen.len && queryHasSimd(plan.varTypes[arrSlQ], plan.varStaticLen[arrSlQ])) {
+            return true
+          }
         }
       }
     }
