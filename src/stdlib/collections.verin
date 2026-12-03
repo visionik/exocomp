@@ -9,6 +9,7 @@ use ../val
 interface {
   const ENTRY_LIVE: int = 1
   const ENTRY_DELETED: int = 2
+  const NO_ENTRY: int = 4294967295 // 0xffffffff
 
   /// Flat SoA slab holding all Map and Set instances for an Isolate.
   struct CollectionSlab {

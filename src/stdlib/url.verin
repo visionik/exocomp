@@ -21,6 +21,10 @@ interface {
   pure fn decodeQueryPart(s: str): str
   /// Percent-encode a URL query component.
   pure fn encodeQueryPart(s: str): str
+  /// RFC-3986 / ECMA-262 encodeURIComponent.
+  pure fn encodeUriComponent(s: str): str
+  /// RFC-3986 / ECMA-262 decodeURIComponent.
+  pure fn decodeUriComponent(s: str): str
   /// Lookup first value for `key` in a query string (`?a=1&b=2` or `a=1&b=2`); returns `found` flag + value.
   pure fn queryGet(search: str, key: str): str
   /// Check if `key` exists in a query string.
@@ -33,6 +37,14 @@ impl {
     if c >= 65 && c <= 70 { return c - 55 }
     if c >= 97 && c <= 102 { return c - 87 }
     return -1
+  }
+
+  fn encodeUriComponent {
+    return encodeQueryPart(s)
+  }
+
+  fn decodeUriComponent {
+    return decodeQueryPart(s)
   }
 
   fn decodeQueryPart {

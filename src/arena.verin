@@ -1548,7 +1548,7 @@ impl {
         if vLo < self.cols.mapCount {
           e = self.cols.mapHead[vLo]
           while e != collections.NO_ENTRY {
-            if self.cols.entDeleted[e] == 0 {
+            if self.cols.entState[e] == collections.ENTRY_LIVE {
               kh = self.cols.entKeyHi[e]; kl = self.cols.entKeyLo[e]
               vh = self.cols.entValHi[e]; vl = self.cols.entValLo[e]
               if val.isHeapRef(kh) && !val.isRomHandle(kl) { self.gcWorkHi.push(kh); self.gcWorkLo.push(kl) }
@@ -1561,7 +1561,7 @@ impl {
         if vLo < self.cols.setCount {
           e = self.cols.setHead[vLo]
           while e != collections.NO_ENTRY {
-            if self.cols.entDeleted[e] == 0 {
+            if self.cols.entState[e] == collections.ENTRY_LIVE {
               kh = self.cols.entKeyHi[e]; kl = self.cols.entKeyLo[e]
               if val.isHeapRef(kh) && !val.isRomHandle(kl) { self.gcWorkHi.push(kh); self.gcWorkLo.push(kl) }
             }

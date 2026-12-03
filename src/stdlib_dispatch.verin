@@ -511,7 +511,7 @@ impl {
       arr = a.allocArr(a.cols.mapSize[vLo])
       e = a.cols.mapHead[vLo]
       while e != collections.NO_ENTRY {
-        if a.cols.entDeleted[e] == 0 {
+        if a.cols.entState[e] == collections.ENTRY_LIVE {
           pair = a.allocArr(2)
           a.arrPush(pair, a.cols.entKeyHi[e], a.cols.entKeyLo[e])
           a.arrPush(pair, a.cols.entValHi[e], a.cols.entValLo[e])
@@ -525,7 +525,7 @@ impl {
       arr = a.allocArr(a.cols.setSize[vLo])
       e = a.cols.setHead[vLo]
       while e != collections.NO_ENTRY {
-        if a.cols.entDeleted[e] == 0 {
+        if a.cols.entState[e] == collections.ENTRY_LIVE {
           a.arrPush(arr, a.cols.entKeyHi[e], a.cols.entKeyLo[e])
         }
         e = a.cols.entNext[e]
@@ -1198,7 +1198,7 @@ impl {
       out = a.allocArr(a.cols.mapSize[thisLo])
       e = a.cols.mapHead[thisLo]
       while e != collections.NO_ENTRY {
-        if a.cols.entDeleted[e] == 0 {
+        if a.cols.entState[e] == collections.ENTRY_LIVE {
           if nfId == builtins.NF_MAP_KEYS { a.arrPush(out, a.cols.entKeyHi[e], a.cols.entKeyLo[e]) }
           else { a.arrPush(out, a.cols.entValHi[e], a.cols.entValLo[e]) }
         }
@@ -1428,7 +1428,7 @@ impl {
       inp = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : ""
       base = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1]) : ""
       pu = url.parseUrl(inp, base)
-      if !pu.ok { return errRes(ERR_TYPE, pu.errMsg, 1) }
+      if !pu.ok { return errRes(ERR_TYPE, "Invalid URL", 1) }
       spId = a.allocUrlParams()
       populateSpFromQuery(a, spId, pu.search)
       hHref = a.internStr(pu.href)

@@ -2,6 +2,10 @@
 /// Exposes `view evalJs(src, fuel, maxMem): str` returning SPEC Section 13.2 compact JSON envelopes.
 use ./val
 use ./shape
+use ./stdlib/collections
+use ./stdlib/typed_array
+use ./stdlib/regex
+use ./stdlib/url
 use ./arena
 use ./lexer
 use ./parser
@@ -9,6 +13,7 @@ use ./scope
 use ./bytecode
 use ./ir
 use ./builtins
+use ./stdlib_dispatch
 use ./vm
 
 pure fn runGuest(src: str, fuel: int, maxMem: int): str {
