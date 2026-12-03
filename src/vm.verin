@@ -693,14 +693,19 @@ impl {
     frCbKind[0] = CB_NONE
 
     sp = mod.fnNumRegs[0]
-    fuel = fuelLimit > 0 ? fuelLimit : 100000
-    fuelUsed = 0
+    initialFuel = fuelLimit > 0 ? fuelLimit : 100000
+    fuel = initialFuel
+
+    // Cached active frame scalars (reloaded only when fp changes or a frame pops)
+    cachedFp = 0
+    fid = 0
+    base = 0
+    cOff = mod.fnCodeOff[0]
 
     // Pending exception flag & value
     throwing = false
     throwHi = val.HI_PRIM
     throwLo = val.PRIM_UNDEFINED
-    curLine = 1
 
     // =========================================================================
     // Main Tier 0 Dispatch Loop (`match op` -> WASM br_table / LLVM switch i32)
@@ -708,6 +713,13 @@ impl {
     while true {
       // Handle thrown exception unwinding across frames
       if throwing {
+        cachedFp = -1
+        // Compute throw line lazily only when an exception actually occurs
+        errLine = 1
+        if fp >= 0 && frCbKind[fp] == CB_NONE {
+          ePc = frPc[fp] > 0 ? (frPc[fp] - 1) : 0
+          errLine = mod.codeLine[mod.fnCodeOff[frFn[fp]] + ePc]
+        }
         handled = false
         while fp >= 0 {
           if frCbKind[fp] != CB_NONE {
@@ -760,31 +772,34 @@ impl {
         }
         if !handled {
           msg = builtins.valToStr(a, throwHi, throwLo)
-          return builtins.mkFaultedJson("UncaughtException", msg, curLine, fuelUsed)
+          return builtins.mkFaultedJson("UncaughtException", msg, errLine, initialFuel - fuel)
         }
         continue
       }
 
       // Check memory cap / trigger Mark-Sweep GC if OOM occurred
       if a.oom {
-        return builtins.mkFaultedJson("OutOfMemory", "Isolate memory limit exceeded", curLine, fuelUsed)
+        oomLine = (fp >= 0 && frCbKind[fp] == CB_NONE && frPc[fp] > 0) ? mod.codeLine[mod.fnCodeOff[frFn[fp]] + frPc[fp] - 1] : 1
+        return builtins.mkFaultedJson("OutOfMemory", "Isolate memory limit exceeded", oomLine, initialFuel - fuel)
       }
 
-      // Active frame state
-      fid = frFn[fp]
-      base = frBase[fp]
+      // Reload cached frame scalars only on call/return/throw
+      if fp != cachedFp {
+        cachedFp = fp
+        fid = frFn[fp]
+        base = frBase[fp]
+        cOff = mod.fnCodeOff[fid]
+      }
       pc = frPc[fp]
-      cOff = mod.fnCodeOff[fid]
 
       // Fuel check (SPEC Section 6.2)
       fuel -= 1
-      fuelUsed += 1
       if fuel <= 0 {
-        return builtins.mkFaultedJson("OutOfFuel", "Execution fuel budget exhausted", curLine, fuelUsed)
+        fLine = mod.codeLine[cOff + pc]
+        return builtins.mkFaultedJson("OutOfFuel", "Execution fuel budget exhausted", fLine, initialFuel - fuel)
       }
 
       w = mod.code[cOff + pc]
-      curLine = mod.codeLine[cOff + pc]
       frPc[fp] = pc + 1
 
       op = w.and(255)
@@ -812,9 +827,8 @@ impl {
         // 0x03 LOAD_SMI AsBx
         3 => {
           u16 = w.shr.u(16).and(65535)
-          sv = u16 >= 32768 ? (u16 - 65536) : u16
           regsHi[base + ra] = val.HI_SMI
-          regsLo[base + ra] = val.encodeSmiLo(sv)
+          regsLo[base + ra] = u16 >= 32768 ? (u16 - 65536 + val.U32_MOD) : u16
         }
 
         // 0x04 MOV ABC
@@ -885,10 +899,12 @@ impl {
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
           h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
           if h1 == val.HI_SMI && h2 == val.HI_SMI {
-            sum = val.decodeSmiLo(l1) + val.decodeSmiLo(l2)
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            i2 = l2 >= val.ROM_BIT ? (l2 - val.U32_MOD) : l2
+            sum = i1 + i2
             if sum >= -2147483648 && sum <= 2147483647 {
               regsHi[base + ra] = val.HI_SMI
-              regsLo[base + ra] = val.encodeSmiLo(sum)
+              regsLo[base + ra] = sum < 0 ? (sum + val.U32_MOD) : sum
             } else {
               nv = val.mkFloat(sum + 0.0)
               regsHi[base + ra] = nv.hi
@@ -921,10 +937,12 @@ impl {
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
           h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
           if h1 == val.HI_SMI && h2 == val.HI_SMI {
-            diff = val.decodeSmiLo(l1) - val.decodeSmiLo(l2)
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            i2 = l2 >= val.ROM_BIT ? (l2 - val.U32_MOD) : l2
+            diff = i1 - i2
             if diff >= -2147483648 && diff <= 2147483647 {
               regsHi[base + ra] = val.HI_SMI
-              regsLo[base + ra] = val.encodeSmiLo(diff)
+              regsLo[base + ra] = diff < 0 ? (diff + val.U32_MOD) : diff
             } else {
               nv = val.mkFloat(diff + 0.0)
               regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
@@ -935,10 +953,28 @@ impl {
           }
         }
 
-        // 0x0B MUL ABC
+        // 0x0B MUL ABC (Smi fast path for safe non-overflowing ints)
         11 => {
-          nv = builtins.jsMulVals(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
-          regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          if h1 == val.HI_SMI && h2 == val.HI_SMI {
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            i2 = l2 >= val.ROM_BIT ? (l2 - val.U32_MOD) : l2
+            if i1 >= -46340 && i1 <= 46340 && i2 >= -46340 && i2 <= 46340 {
+              prod = i1 * i2
+              if prod == 0 && (i1 < 0 || i2 < 0) {
+                regsHi[base + ra] = val.NEG_ZERO_HI; regsLo[base + ra] = 0
+              } else {
+                regsHi[base + ra] = val.HI_SMI; regsLo[base + ra] = prod < 0 ? (prod + val.U32_MOD) : prod
+              }
+            } else {
+              nv = builtins.jsMulVals(a, h1, l1, h2, l2)
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            }
+          } else {
+            nv = builtins.jsMulVals(a, h1, l1, h2, l2)
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          }
         }
 
         // 0x0C DIV ABC
@@ -947,15 +983,22 @@ impl {
           regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
         }
 
-        // 0x0D MOD ABC
+        // 0x0D MOD ABC (non-negative Smi fast path)
         13 => {
-          nv = builtins.jsModVals(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
-          regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          if h1 == val.HI_SMI && h2 == val.HI_SMI && l1 < val.ROM_BIT && l2 > 0 && l2 < val.ROM_BIT {
+            rem = l1 - int(l1 / l2) * l2
+            regsHi[base + ra] = val.HI_SMI; regsLo[base + ra] = rem
+          } else {
+            nv = builtins.jsModVals(a, h1, l1, h2, l2)
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          }
         }
 
         // 0x0E POW ABC
         14 => {
-          fuel -= 1; fuelUsed += 1
+          fuel -= 1
           nv = builtins.jsPowVals(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
           regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
         }
@@ -999,48 +1042,65 @@ impl {
           }
         }
 
-        // 0x10..0x15 Bitwise ops (&, |, ^, <<, >>, >>>)
+        // 0x10..0x15 Bitwise ops (&, |, ^, <<, >>, >>>) with Smi fast paths
         16 => { // BAND
-          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
-          i2 = val.toInt32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc]))
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
+          i2 = h2 == val.HI_SMI ? val.decodeSmiLo(l2) : val.toInt32(builtins.valToFloat(a, h2, l2))
           regsHi[base + ra] = val.HI_SMI
           regsLo[base + ra] = val.encodeSmiLo(i1.and(i2))
         }
         17 => { // BOR
-          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
-          i2 = val.toInt32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc]))
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
+          i2 = h2 == val.HI_SMI ? val.decodeSmiLo(l2) : val.toInt32(builtins.valToFloat(a, h2, l2))
           regsHi[base + ra] = val.HI_SMI
           regsLo[base + ra] = val.encodeSmiLo(i1.or(i2))
         }
         18 => { // BXOR
-          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
-          i2 = val.toInt32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc]))
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
+          i2 = h2 == val.HI_SMI ? val.decodeSmiLo(l2) : val.toInt32(builtins.valToFloat(a, h2, l2))
           regsHi[base + ra] = val.HI_SMI
           regsLo[base + ra] = val.encodeSmiLo(i1.xor(i2))
         }
         19 => { // SHL
-          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
-          sh = val.toUint32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc])).and(31)
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
+          sh = (h2 == val.HI_SMI ? l2 : val.toUint32(builtins.valToFloat(a, h2, l2))).and(31)
           regsHi[base + ra] = val.HI_SMI
           regsLo[base + ra] = val.encodeSmiLo(i1.shl(sh))
         }
         20 => { // SHR (arithmetic)
-          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
-          sh = val.toUint32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc])).and(31)
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
+          sh = (h2 == val.HI_SMI ? l2 : val.toUint32(builtins.valToFloat(a, h2, l2))).and(31)
           regsHi[base + ra] = val.HI_SMI
           regsLo[base + ra] = val.encodeSmiLo(i1.shr(sh))
         }
         21 => { // USHR (logical unsigned)
-          u1 = val.toUint32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
-          sh = val.toUint32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc])).and(31)
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          u1 = h1 == val.HI_SMI ? l1 : val.toUint32(builtins.valToFloat(a, h1, l1))
+          sh = (h2 == val.HI_SMI ? l2 : val.toUint32(builtins.valToFloat(a, h2, l2))).and(31)
           res = u1.shr.u(sh)
-          nv = val.mkNum(res + 0.0)
-          regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          if res <= 2147483647 {
+            regsHi[base + ra] = val.HI_SMI; regsLo[base + ra] = res
+          } else {
+            nv = val.mkFloat(res + 0.0)
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          }
         }
 
-        // 0x16 NOT ABC
+        // 0x16 NOT ABC (inline bool/Smi fast path)
         22 => {
-          bVal = builtins.valToBool(a, regsHi[base + rb], regsLo[base + rb])
+          th = regsHi[base + rb]; tl = regsLo[base + rb]
+          bVal = th == val.HI_PRIM ? (tl == val.PRIM_TRUE) : (th == val.HI_SMI ? (tl != 0) : builtins.valToBool(a, th, tl))
           regsHi[base + ra] = val.HI_PRIM
           regsLo[base + ra] = bVal ? val.PRIM_FALSE : val.PRIM_TRUE
         }
@@ -1082,7 +1142,7 @@ impl {
 
         // 0x19 EQ_LOOSE ABC (==)
         25 => {
-          fuel -= 1; fuelUsed += 1
+          fuel -= 1
           eq = jsAbstractEq(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
           regsHi[base + ra] = val.HI_PRIM
           regsLo[base + ra] = eq ? val.PRIM_TRUE : val.PRIM_FALSE
@@ -1094,7 +1154,9 @@ impl {
           h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
           lt = false
           if h1 == val.HI_SMI && h2 == val.HI_SMI {
-            lt = val.decodeSmiLo(l1) < val.decodeSmiLo(l2)
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            i2 = l2 >= val.ROM_BIT ? (l2 - val.U32_MOD) : l2
+            lt = i1 < i2
           } else if h1 == val.HI_STR && h2 == val.HI_STR {
             lt = a.strCompare(l1, l2) < 0
           } else {
@@ -1110,7 +1172,9 @@ impl {
           h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
           le = false
           if h1 == val.HI_SMI && h2 == val.HI_SMI {
-            le = val.decodeSmiLo(l1) <= val.decodeSmiLo(l2)
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            i2 = l2 >= val.ROM_BIT ? (l2 - val.U32_MOD) : l2
+            le = i1 <= i2
           } else if h1 == val.HI_STR && h2 == val.HI_STR {
             le = a.strCompare(l1, l2) <= 0
           } else {
@@ -1122,7 +1186,7 @@ impl {
 
         // 0x1C IN_OP ABC (R[b] in R[c])
         28 => {
-          fuel -= 1; fuelUsed += 1
+          fuel -= 1
           oh = regsHi[base + rc]; ol = regsLo[base + rc]
           if oh == val.HI_PROXY {
             if a.proxyRevoked[ol] == 1 {
@@ -1193,7 +1257,7 @@ impl {
 
         // 0x1D INSTANCEOF ABC (R[b] instanceof R[c])
         29 => {
-          fuel -= 1; fuelUsed += 1
+          fuel -= 1
           oh = regsHi[base + rb]; ol = regsLo[base + rb]
           ch = regsHi[base + rc]; cl = regsLo[base + rc]
           res = false
@@ -1243,26 +1307,30 @@ impl {
         30 => {
           u16 = w.shr.u(16).and(65535)
           sbx = u16 >= 32768 ? (u16 - 65536) : u16
-          if sbx < 0 { fuel -= 1; fuelUsed += 1 }
+          if sbx < 0 { fuel -= 1 }
           frPc[fp] = frPc[fp] + sbx
         }
 
-        // 0x1F JMP_IF_FALSE AsBx
+        // 0x1F JMP_IF_FALSE AsBx (inline bool/Smi fast path)
         31 => {
-          if !builtins.valToBool(a, regsHi[base + ra], regsLo[base + ra]) {
+          th = regsHi[base + ra]; tl = regsLo[base + ra]
+          truthy = th == val.HI_PRIM ? (tl == val.PRIM_TRUE) : (th == val.HI_SMI ? (tl != 0) : builtins.valToBool(a, th, tl))
+          if !truthy {
             u16 = w.shr.u(16).and(65535)
             sbx = u16 >= 32768 ? (u16 - 65536) : u16
-            if sbx < 0 { fuel -= 1; fuelUsed += 1 }
+            if sbx < 0 { fuel -= 1 }
             frPc[fp] = frPc[fp] + sbx
           }
         }
 
-        // 0x20 JMP_IF_TRUE AsBx
+        // 0x20 JMP_IF_TRUE AsBx (inline bool/Smi fast path)
         32 => {
-          if builtins.valToBool(a, regsHi[base + ra], regsLo[base + ra]) {
+          th = regsHi[base + ra]; tl = regsLo[base + ra]
+          truthy = th == val.HI_PRIM ? (tl == val.PRIM_TRUE) : (th == val.HI_SMI ? (tl != 0) : builtins.valToBool(a, th, tl))
+          if truthy {
             u16 = w.shr.u(16).and(65535)
             sbx = u16 >= 32768 ? (u16 - 65536) : u16
-            if sbx < 0 { fuel -= 1; fuelUsed += 1 }
+            if sbx < 0 { fuel -= 1 }
             frPc[fp] = frPc[fp] + sbx
           }
         }
@@ -1272,14 +1340,14 @@ impl {
           if val.isNullish(regsHi[base + ra], regsLo[base + ra]) {
             u16 = w.shr.u(16).and(65535)
             sbx = u16 >= 32768 ? (u16 - 65536) : u16
-            if sbx < 0 { fuel -= 1; fuelUsed += 1 }
+            if sbx < 0 { fuel -= 1 }
             frPc[fp] = frPc[fp] + sbx
           }
         }
 
         // 0x22 NEW_OBJECT ABx
         34 => {
-          fuel -= 1; fuelUsed += 1
+          fuel -= 1
           bx = w.shr.u(16).and(65535)
           oh = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), bx)
           if oh == arena.NULL_HANDLE {
@@ -1298,7 +1366,7 @@ impl {
 
         // 0x23 NEW_ARRAY ABC (cap=rb, init rc elems from R[a+1..a+rc])
         35 => {
-          fuel -= 1; fuelUsed += 1
+          fuel -= 1
           ah = a.allocArr(rb)
           if ah == arena.NULL_HANDLE {
             a.oom = false
@@ -1320,7 +1388,7 @@ impl {
 
         // 0x24 NEW_CLOSURE ABx
         36 => {
-          fuel -= 2; fuelUsed += 2
+          fuel -= 2
           targetFn = w.shr.u(16).and(65535)
           uvCnt = mod.fnUpvalCount[targetFn]
           uvOff = mod.fnUpvalOff[targetFn]
@@ -1367,7 +1435,7 @@ impl {
           // Unwrap Proxy if present (debiting trap fuel and checking revocation!)
           proxyHandled = false
           if oh == val.HI_PROXY {
-            fuel -= 2; fuelUsed += 2
+            fuel -= 2
             if a.proxyRevoked[ol] == 1 {
               err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'get' on a proxy that has been revoked")
               throwHi = err.hi; throwLo = err.lo; throwing = true
@@ -1408,16 +1476,18 @@ impl {
               nv = builtins.lookupNamespaceProp(a, ol, kh)
               regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
             } else {
-              // Check property getters on object and prototype chain
+              // Check property getters only if isolate has defined any accessors (unlocks O(1) PIC!)
               accIdx = -1
-              curO = ol
-              steps = 0
-              while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
-                ai = a.findAccessor(curO, kh)
-                if ai >= 0 { accIdx = ai; break }
-                if a.hasOwnProp(curO, kh) { break }
-                curO = a.objProto[curO]
-                steps += 1
+              if a.accCount > 0 {
+                curO = ol
+                steps = 0
+                while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
+                  ai = a.findAccessor(curO, kh)
+                  if ai >= 0 { accIdx = ai; break }
+                  if a.hasOwnProp(curO, kh) { break }
+                  curO = a.objProto[curO]
+                  steps += 1
+                }
               }
               if accIdx >= 0 && a.accGetHi[accIdx] == val.HI_CLOSURE {
                 if fp + 1 >= MAX_CALL_DEPTH {
@@ -1433,12 +1503,39 @@ impl {
               } else if accIdx >= 0 {
                 regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
               } else {
-                pv = a.getPropIC(ol, rc)
-                if val.isUndefined(pv.hi, pv.lo) && !a.hasOwnProp(ol, kh) {
-                  pm = builtins.lookupObjProtoMethod(a, kh)
-                  regsHi[base + ra] = pm.hi; regsLo[base + ra] = pm.lo
-                } else {
-                  regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
+                // Fast inline 4-way PIC hit (zero function call / zero JSVal struct alloc!)
+                icHit = false
+                if !val.isRomHandle(ol) {
+                  sh = a.objShape[ol]
+                  if sh != shape.SHAPE_PROXY {
+                    pBase = rc * 4
+                    if a.ics.picShape[pBase] == sh {
+                      sIdx = a.objSlotsOff[ol] + a.ics.picOffset[pBase]
+                      regsHi[base + ra] = a.slotHi[sIdx]; regsLo[base + ra] = a.slotLo[sIdx]
+                      icHit = true
+                    } else if a.ics.picShape[pBase + 1] == sh {
+                      sIdx = a.objSlotsOff[ol] + a.ics.picOffset[pBase + 1]
+                      regsHi[base + ra] = a.slotHi[sIdx]; regsLo[base + ra] = a.slotLo[sIdx]
+                      icHit = true
+                    } else if a.ics.picShape[pBase + 2] == sh {
+                      sIdx = a.objSlotsOff[ol] + a.ics.picOffset[pBase + 2]
+                      regsHi[base + ra] = a.slotHi[sIdx]; regsLo[base + ra] = a.slotLo[sIdx]
+                      icHit = true
+                    } else if a.ics.picShape[pBase + 3] == sh {
+                      sIdx = a.objSlotsOff[ol] + a.ics.picOffset[pBase + 3]
+                      regsHi[base + ra] = a.slotHi[sIdx]; regsLo[base + ra] = a.slotLo[sIdx]
+                      icHit = true
+                    }
+                  }
+                }
+                if !icHit {
+                  pv = a.getPropIC(ol, rc)
+                  if val.isUndefined(pv.hi, pv.lo) && !a.hasOwnProp(ol, kh) {
+                    pm = builtins.lookupObjProtoMethod(a, kh)
+                    regsHi[base + ra] = pm.hi; regsLo[base + ra] = pm.lo
+                  } else {
+                    regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
+                  }
                 }
               }
             }
@@ -1508,13 +1605,13 @@ impl {
 
         // 0x26 SET_PROP_IC ABC (setPropIC(R[a], icSlot=c, R[b]))
         38 => {
-          fuel -= 1; fuelUsed += 1
+          fuel -= 1
           oh = regsHi[base + ra]; ol = regsLo[base + ra]
           vh = regsHi[base + rb]; vl = regsLo[base + rb]
           kh = a.ics.keyHandle[rc]
           proxyHandled = false
           if oh == val.HI_PROXY {
-            fuel -= 2; fuelUsed += 2
+            fuel -= 2
             if a.proxyRevoked[ol] == 1 {
               err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'set' on a proxy that has been revoked")
               throwHi = err.hi; throwLo = err.lo; throwing = true
@@ -1577,16 +1674,18 @@ impl {
             err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot mutate frozen built-in namespace")
             throwHi = err.hi; throwLo = err.lo; throwing = true
           } else {
-            // Check property setters on object and prototype chain
+            // Check property setters only if isolate has defined any accessors (unlocks O(1) PIC!)
             accIdx = -1
-            curO = ol
-            steps = 0
-            while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
-              ai = a.findAccessor(curO, kh)
-              if ai >= 0 { accIdx = ai; break }
-              if a.hasOwnProp(curO, kh) { break }
-              curO = a.objProto[curO]
-              steps += 1
+            if a.accCount > 0 {
+              curO = ol
+              steps = 0
+              while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
+                ai = a.findAccessor(curO, kh)
+                if ai >= 0 { accIdx = ai; break }
+                if a.hasOwnProp(curO, kh) { break }
+                curO = a.objProto[curO]
+                steps += 1
+              }
             }
             if accIdx >= 0 {
               if a.accSetHi[accIdx] == val.HI_CLOSURE {
@@ -1623,7 +1722,7 @@ impl {
           kh = regsHi[base + rc]; kl = regsLo[base + rc]
           proxyHandled = false
           if oh == val.HI_PROXY {
-            fuel -= 2; fuelUsed += 2
+            fuel -= 2
             if a.proxyRevoked[ol] == 1 {
               err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'get' on a proxy that has been revoked")
               throwHi = err.hi; throwLo = err.lo; throwing = true
@@ -1754,13 +1853,13 @@ impl {
 
         // 0x28 SET_ELEM ABC (R[a][R[b]] = R[c])
         40 => {
-          fuel -= 1; fuelUsed += 1
+          fuel -= 1
           oh = regsHi[base + ra]; ol = regsLo[base + ra]
           kh = regsHi[base + rb]; kl = regsLo[base + rb]
           vh = regsHi[base + rc]; vl = regsLo[base + rc]
           proxyHandled = false
           if oh == val.HI_PROXY {
-            fuel -= 2; fuelUsed += 2
+            fuel -= 2
             if a.proxyRevoked[ol] == 1 {
               err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'set' on a proxy that has been revoked")
               throwHi = err.hi; throwLo = err.lo; throwing = true
@@ -1836,11 +1935,11 @@ impl {
 
         // 0x29 DEL_PROP ABC (R[a] = delete R[b][R[c]])
         41 => {
-          fuel -= 1; fuelUsed += 1
+          fuel -= 1
           oh = regsHi[base + rb]; ol = regsLo[base + rb]
           kh = regsHi[base + rc]; kl = regsLo[base + rc]
           if oh == val.HI_PROXY {
-            fuel -= 2; fuelUsed += 2
+            fuel -= 2
             if a.proxyRevoked[ol] == 1 {
               err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'deleteProperty' on a proxy that has been revoked")
               throwHi = err.hi; throwLo = err.lo; throwing = true
@@ -1881,7 +1980,7 @@ impl {
 
         // 0x2A CALL / 0x2B CALL_METHOD / 0x2C CONSTRUCT / 0x2D CALL_SPREAD
         42 | 43 | 44 | 45 => {
-          fuel -= 2; fuelUsed += 2
+          fuel -= 2
           isMethod = op == 43
           isCtor = op == 44
           isSpread = op == 45
@@ -1973,7 +2072,7 @@ impl {
 
           // Handle Proxy `apply` and `construct` traps!
           if fnHi == val.HI_PROXY {
-            fuel -= 2; fuelUsed += 2
+            fuel -= 2
             if a.proxyRevoked[fnLo] == 1 {
               err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot call/construct a revoked proxy")
               throwHi = err.hi; throwLo = err.lo; throwing = true
@@ -2057,11 +2156,6 @@ impl {
               throwHi = err.hi; throwLo = err.lo; throwing = true
               continue
             }
-            // Zero-init new frame registers to undefined
-            for r in 0..needRegs {
-              regsHi[newBase + r] = val.HI_PRIM
-              regsLo[newBase + r] = val.PRIM_UNDEFINED
-            }
             ctorObj = arena.NULL_HANDLE
             if isCtor {
               pr = fnLo < 2048 ? closProtoObj[fnLo] : arena.NULL_HANDLE
@@ -2081,6 +2175,12 @@ impl {
             for i in 0..copyN {
               regsHi[newBase + paramBase + i] = regsHi[argStart + i]
               regsLo[newBase + paramBase + i] = regsLo[argStart + i]
+            }
+            // Zero only registers NOT already written by `this` or arguments!
+            zeroStart = paramBase + copyN
+            for r in zeroStart..needRegs {
+              regsHi[newBase + r] = val.HI_PRIM
+              regsLo[newBase + r] = val.PRIM_UNDEFINED
             }
             if mod.fnHasRest[calleeFn] == 1 {
               rArr = a.allocArr(argc > nParams ? (argc - nParams) : 0)
@@ -2456,9 +2556,8 @@ impl {
               sr = execPhase1Builtin(a, nfId, thisHi, thisLo, regsHi, regsLo, argStart, argc, fuel)
             }
             fuel -= sr.stepsUsed
-            fuelUsed += sr.stepsUsed
             if sr.errKind == stdlib_dispatch.ERR_FUEL {
-              return builtins.mkFaultedJson("FuelExhausted", sr.errMsg, curLine, fuelUsed)
+              return builtins.mkFaultedJson("FuelExhausted", sr.errMsg, mod.codeLine[cOff + pc], initialFuel - fuel)
             } else if sr.errKind != stdlib_dispatch.ERR_NONE {
               romE = sr.errKind == stdlib_dispatch.ERR_RANGE ? arena.ROM_STR_RANGE_ERROR : (sr.errKind == stdlib_dispatch.ERR_SYNTAX ? arena.ROM_STR_SYNTAX_ERROR : arena.ROM_STR_TYPE_ERROR)
               err = mkErrorObj(a, romE, sr.errMsg)
@@ -2497,10 +2596,11 @@ impl {
             }
           }
           if fp == 0 {
-            return builtins.mkCompletedJson(a, retHi, retLo, fuelUsed, a.memPeak)
+            return builtins.mkCompletedJson(a, retHi, retLo, initialFuel - fuel, a.memPeak)
           }
           destReg = frRetReg[fp]
           fp -= 1
+          cachedFp = -1
 
           // Check if returning into a callback / Proxy / Setter / Sort trampoline driver frame!
           if frCbKind[fp] != CB_NONE {
@@ -2875,7 +2975,7 @@ impl {
 
         // 0x36 NEW_PROXY ABC
         54 => {
-          fuel -= 2; fuelUsed += 2
+          fuel -= 2
           tH = regsHi[base + rb]; tL = regsLo[base + rb]
           hH = regsHi[base + rc]; hL = regsLo[base + rc]
           if (!val.isObj(tH) && !val.isFn(tH)) || !val.isObj(hH) {
@@ -2889,11 +2989,11 @@ impl {
         }
 
         _ => {
-          return builtins.mkFaultedJson("VerifyError", "Unsupported opcode", curLine, fuelUsed)
+          return builtins.mkFaultedJson("VerifyError", "Unsupported opcode", mod.codeLine[cOff + pc], initialFuel - fuel)
         }
       }
     }
 
-    return builtins.mkCompletedJson(a, val.HI_PRIM, val.PRIM_UNDEFINED, fuelUsed, a.memPeak)
+    return builtins.mkCompletedJson(a, val.HI_PRIM, val.PRIM_UNDEFINED, initialFuel - fuel, a.memPeak)
   }
 }

@@ -149,6 +149,13 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
         return { status: "completed", value: true, tools: [] };
       }
     },
+    inspectJs(code: string): any {
+      const raw = String(machine.view("inspectJs", code));
+      const env = JSON.parse(raw);
+      const hint = axHintForEnvelope(env);
+      if (hint) env.hint = hint;
+      return env;
+    },
     close() {
       (machine as any)?.destroy?.();
     },
@@ -159,14 +166,17 @@ function printHelp() {
   console.log(`Exocomp v${VERSION} — Safer, native-TypeScript JS runtime for AI Agent Code Mode (caps: none)
 
 Usage:
-  exocomp eval '<code>' [options]   Evaluate TypeScript or JavaScript directly
-  exocomp run <file.ts> [options]   Execute a .ts or .js file directly
-  exocomp check <file.ts> [--json]  Static syntax, security, verifier & tool manifest check
-  exocomp --stdio [options]         Persistent CORE-style NDJSON Code Mode protocol
+  exocomp eval '<code>' [options]          Evaluate TypeScript or JavaScript directly
+  exocomp run <file.ts> [options]          Execute a .ts or .js file directly
+  exocomp check <file.ts> [--json]         Static syntax, security, verifier & tool manifest check
+  exocomp inspect <file.ts|-e 'code'>      Inspect verified bytecode, Type Sidecar & tool manifest
+  exocomp bench <file.ts|-e 'code'>        Run warmup + N-iter microbenchmark (min/p50/p95/mean)
+  exocomp --stdio [options]                Persistent CORE-style NDJSON Code Mode protocol
 
 Options:
   --fuel <n>          Deterministic fuel budget (default: 100000)
   --max-mem <bytes>   Hard isolate memory cap in bytes (default: 4194304)
+  --iters <n>         Benchmark iterations for 'bench' command (default: 20)
   --engine fast|safe  Select Fast i64 WASM (default) or Safe WASM engine
   --json              Emit SPEC Section 13.2 compact JSON envelope
   --help, -h          Show this help message
@@ -253,6 +263,12 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
           envelope: env,
         }) + "\n",
       );
+    } else if (op === "inspect") {
+      const code = String(req.code ?? "");
+      const info = eng.inspectJs(code);
+      process.stdout.write(
+        JSON.stringify({ id, ok: info.status === "completed", inspect: info }) + "\n",
+      );
     } else if (op === "stats") {
       process.stdout.write(
         JSON.stringify({
@@ -273,7 +289,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
           id,
           ok: false,
           error: `Unknown op '${op}'`,
-          hint: "Supported ops: ping, eval, check, stats, quit",
+          hint: "Supported ops: ping, eval, check, inspect, stats, quit",
         }) + "\n",
       );
     }
@@ -351,6 +367,96 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       console.log(formatHuman(env, 0));
     }
     process.exit(env.status === "completed" ? 0 : 1);
+  } else if (cmd === "inspect") {
+    const inlineIdx = args.indexOf("-e");
+    const code =
+      inlineIdx >= 0 && inlineIdx + 1 < args.length
+        ? args[inlineIdx + 1]
+        : args[1]
+          ? readFileSync(resolve(args[1]), "utf8")
+          : null;
+    if (code == null) {
+      console.error("Error: missing file or -e '<code>'. Usage: exocomp inspect <file.ts|-e 'code'>");
+      process.exit(2);
+    }
+    const eng = await loadExocompEngine(mode);
+    const info = eng.inspectJs(code);
+    eng.close();
+    if (jsonOut) {
+      console.log(JSON.stringify(info));
+    } else if (info.status === "completed") {
+      const toolsStr = info.tools && info.tools.length > 0 ? info.tools.join(", ") : "none";
+      console.log(
+        `EXOCOMP INSPECT · verified · fns=${info.fnCount} · insts=${info.codeCount} · consts=${info.constCount} · pics=${info.icCount} · tsTypes=${info.typeAnnotations} · tools=[${toolsStr}]`,
+      );
+      for (const fn of info.functions ?? []) {
+        const flags = [fn.isAsync && "async", fn.isGen && "gen", fn.isArrow && "arrow", fn.hasCaptured && "captures"]
+          .filter(Boolean)
+          .join(",");
+        console.log(
+          `  fn#${fn.id} (params=${fn.params}, regs=${fn.regs}, upvals=${fn.upvals}, len=${fn.codeLen}${flags ? `, ${flags}` : ""})`,
+        );
+        for (const op of fn.ops ?? []) {
+          console.log(`    ${op}`);
+        }
+      }
+    } else {
+      console.log(formatHuman(info, 0));
+    }
+    process.exit(info.status === "completed" ? 0 : 1);
+  } else if (cmd === "bench") {
+    const inlineIdx = args.indexOf("-e");
+    const code =
+      inlineIdx >= 0 && inlineIdx + 1 < args.length
+        ? args[inlineIdx + 1]
+        : args[1]
+          ? readFileSync(resolve(args[1]), "utf8")
+          : null;
+    if (code == null) {
+      console.error("Error: missing file or -e '<code>'. Usage: exocomp bench <file.ts|-e 'code'> [--iters N]");
+      process.exit(2);
+    }
+    const iters = parseFlagNum(args, "--iters", 20);
+    const eng = await loadExocompEngine(mode);
+    const warm = eng.evalJs(code, fuel, maxMem);
+    if (warm.status !== "completed") {
+      eng.close();
+      console.log(jsonOut ? JSON.stringify(warm) : formatHuman(warm, 0));
+      process.exit(1);
+    }
+    const samples: number[] = [];
+    for (let i = 0; i < iters; i++) {
+      const t0 = performance.now();
+      eng.evalJs(code, fuel, maxMem);
+      samples.push(performance.now() - t0);
+    }
+    eng.close();
+    const sorted = [...samples].sort((a, b) => a - b);
+    const meanMs = samples.reduce((s, x) => s + x, 0) / samples.length;
+    const minMs = sorted[0];
+    const p50Ms = sorted[Math.floor(sorted.length * 0.5)];
+    const p95Ms = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+    const report = {
+      status: "completed",
+      engine: mode,
+      iters,
+      minMs: Number(minMs.toFixed(3)),
+      p50Ms: Number(p50Ms.toFixed(3)),
+      p95Ms: Number(p95Ms.toFixed(3)),
+      meanMs: Number(meanMs.toFixed(3)),
+      opsPerSec: Number((1000 / Math.max(meanMs, 0.0001)).toFixed(1)),
+      fuelUsed: warm.fuelUsed ?? 0,
+      memBytes: warm.memBytes ?? 0,
+      value: warm.value,
+    };
+    if (jsonOut) {
+      console.log(JSON.stringify(report));
+    } else {
+      console.log(
+        `BENCH (${mode}, n=${iters}) · min=${report.minMs}ms · p50=${report.p50Ms}ms · p95=${report.p95Ms}ms · mean=${report.meanMs}ms · ${report.opsPerSec} ops/s · ${report.fuelUsed} fuel · ${report.memBytes}B`,
+      );
+    }
+    process.exit(0);
   } else {
     console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);
     process.exit(2);

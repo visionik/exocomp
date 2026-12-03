@@ -111,6 +111,13 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(r2.ok, true);
     assert.deepEqual(r2.tools, ["db.query"]);
 
+    const r3 = await rpc({ id: "i1", op: "inspect", code: "function add(a: number, b: number): number { return a + b; } return add(2, 3);" });
+    assert.equal(r3.ok, true);
+    assert.equal(r3.inspect.verified, true);
+    assert.ok(r3.inspect.fnCount >= 2);
+    assert.ok(r3.inspect.typeAnnotations >= 3);
+    assert.ok(Array.isArray(r3.inspect.functions[0].ops) && r3.inspect.functions[0].ops.length > 0);
+
     const st = await rpc({ id: "s1", op: "stats" });
     assert.equal(st.ok, true);
     assert.equal(st.evals, 1);
@@ -120,8 +127,24 @@ return u.name.toUpperCase() + ":" + u.score;`,
     proc.stdin.end();
     dxAxScore += 10;
 
+    // 8. `exocomp inspect` & `exocomp bench` CLI subcommands
+    const inspOut = execFileSync(process.execPath, [CLI, "inspect", tsFile, "--json"], { encoding: "utf8" });
+    const inspEnv = JSON.parse(inspOut);
+    assert.equal(inspEnv.status, "completed");
+    assert.equal(inspEnv.verified, true);
+    assert.ok(inspEnv.typeAnnotations >= 1);
+    assert.ok(inspEnv.icCount >= 1);
+
+    const benchOut = execFileSync(process.execPath, [CLI, "bench", "-e", "let s = 0; for (let i = 0; i < 100; i++) s += i; return s;", "--iters", "5", "--json"], { encoding: "utf8" });
+    const benchEnv = JSON.parse(benchOut);
+    assert.equal(benchEnv.status, "completed");
+    assert.equal(benchEnv.value, 4950);
+    assert.equal(benchEnv.iters, 5);
+    assert.ok(benchEnv.p95Ms >= benchEnv.minMs);
+    assert.ok(benchEnv.opsPerSec > 0);
+
     assert.equal(dxAxScore, 100);
-    console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms`);
+    console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

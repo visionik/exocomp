@@ -5,10 +5,10 @@
 
 | Stage | Count | Default |
 |---|---:|---|
-| **Accretive** (proven, live) | 2 | `true` |
+| **Accretive** (proven, live) | 5 | `true` |
 | **Banked** (folded into core) | 0 | core |
 | **Open Bets** (testing) | 0 | `false` |
-| **Dilutive** (rejected tombstones) | 0 | `false` |
+| **Dilutive** (rejected tombstones) | 1 | `false` |
 
 ## Unit Economics Scorecard
 
@@ -24,12 +24,15 @@
 | Objective | `compileMs` | lower | Verin + LLVM native build compile latency |
 | Objective | `dxAxScore` | higher | Automated DX/AX/CLI capability & ergonomics scorecard (0..100) |
 
-## Accretive (Live Defaults) (2)
+## Accretive (Live Defaults) (5)
 
 | Bet | Metric | Evidence |
 |---|---|---|
 | `vmHotpathOutlineAndSelfClos` | benchMs, p95EvalUs, compileMs | paired n=15 (warmup=1, alpha=0.05): benchMs 183.2->94.6ms (-48.3%, 95% CI [-95.7,-81.4]ms, p<0.0001; Fast WASM -49.8%, Native -44.8%), p95EvalUs -70.2%, proxyTraps 104.5->12.4ms (8.4x), compileMs 65.4->54.8s (-16.2%), parity 100%. |
 | `exocompCliAndStdio` | dxAxScore, parityPassRate | test/cli.test.ts 7/7 checks PASS: dxAxScore 0->100/100 (eval, run, check+static tool manifest, AX hints, content-addressed cache, --stdio NDJSON), parity 100%. |
+| `vmSmiFastOpsAndLazyLine` | benchMs, p95EvalUs | paired n=15 (warmup=1, alpha=0.05) vs Cycle 1: benchMs 94.6->74.2ms (-21.5%, 95% CI [-27.5,-13.3]ms, p=0.000024; Fast WASM -22.1%, Native -20.4%), p95EvalUs -43.3%, arithLoop -39%, fibRec -22%, compileMs -0.4%, parity 100%. |
+| `polymorphicIc4Slot` | benchMs, polyShapes | paired n=15 (warmup=1, alpha=0.05) vs Cycle 2A: benchMs 74.2->69.3ms (-6.7%, 95% CI [-6.9,-3.0]ms, p=0.000071; Fast WASM -5.5%, Native -9.2%), polyShapes -21.7%, compileMs -6.0%, parity 100%. |
+| `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
 
 ## Banked (Permanent Core) (0)
 
@@ -39,6 +42,8 @@ _None._
 
 _None._
 
-## Dilutive (Rejected Tombstones) (0)
+## Dilutive (Rejected Tombstones) (1)
 
-_None._
+| Bet | Metric | Evidence |
+|---|---|---|
+| `simdLexerAndBufCopy` | benchMs, lexerHeavy | FALSIFIED (paired n=15 vs Cycle 2B): benchMs 69.3->71.2ms (+2.7%, p=0.071; Fast WASM +1.5%, Native +5.2%, lexerHeavy +13%). Typical JS tokens have 1-byte space separators and short comments/strings where per-call SIMD helper + CPU-tier dispatch overhead outweighs 16B vector throughput. Reverted; reserve SIMD for >=64B bulk kernels. |

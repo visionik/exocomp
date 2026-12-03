@@ -930,12 +930,27 @@ impl {
   }
 
   fn Arena.getPropIC {
-    // Fast 1-slot monomorphic IC hit check (SPEC 3.4 & 3.5: SHAPE_PROXY == 0 never hits!)
+    // Fast unrolled 4-slot Polymorphic IC hit check (SPEC 3.4 & 3.5: SHAPE_PROXY == 0 never hits!)
     if !val.isRomHandle(objHandle) {
       sh = self.objShape[objHandle]
-      if sh != shape.SHAPE_PROXY && sh == self.ics.cachedShape[icSlot] {
-        idx = self.objSlotsOff[objHandle] + self.ics.cachedOffset[icSlot]
-        return val.mkTagged(self.slotHi[idx], self.slotLo[idx])
+      if sh != shape.SHAPE_PROXY {
+        pBase = icSlot * 4
+        if self.ics.picShape[pBase] == sh {
+          idx = self.objSlotsOff[objHandle] + self.ics.picOffset[pBase]
+          return val.mkTagged(self.slotHi[idx], self.slotLo[idx])
+        }
+        if self.ics.picShape[pBase + 1] == sh {
+          idx = self.objSlotsOff[objHandle] + self.ics.picOffset[pBase + 1]
+          return val.mkTagged(self.slotHi[idx], self.slotLo[idx])
+        }
+        if self.ics.picShape[pBase + 2] == sh {
+          idx = self.objSlotsOff[objHandle] + self.ics.picOffset[pBase + 2]
+          return val.mkTagged(self.slotHi[idx], self.slotLo[idx])
+        }
+        if self.ics.picShape[pBase + 3] == sh {
+          idx = self.objSlotsOff[objHandle] + self.ics.picOffset[pBase + 3]
+          return val.mkTagged(self.slotHi[idx], self.slotLo[idx])
+        }
       }
       key = self.ics.keyHandle[icSlot]
       off = self.shapes.lookup(sh, key)
@@ -960,26 +975,34 @@ impl {
       return ERR_FROZEN
     }
     sh = self.objShape[objHandle]
-    // Fast 1-slot IC hit (overwrite existing property or cached shape transition)
-    if sh != shape.SHAPE_PROXY && sh == self.ics.cachedShape[icSlot] && self.ics.targetShape[icSlot] != shape.SHAPE_PROXY {
-      toSh = self.ics.targetShape[icSlot]
-      off = self.ics.cachedOffset[icSlot]
-      if toSh == sh {
-        idx = self.objSlotsOff[objHandle] + off
-        self.slotHi[idx] = vHi
-        self.slotLo[idx] = vLo
-        return OK
-      }
-      if flags.and(FLAG_EXTENSIBLE) != 0 {
-        if off >= self.objSlotsCap[objHandle] {
-          if !growObjSlots(self, objHandle, off + 1) { return ERR_OOM }
+    // Fast unrolled 4-slot Polymorphic IC hit (overwrite existing property or cached shape transition)
+    if sh != shape.SHAPE_PROXY {
+      pBase = icSlot * 4
+      hitWay = -1
+      if self.ics.picShape[pBase] == sh && self.ics.picTarget[pBase] != shape.SHAPE_PROXY { hitWay = pBase }
+      else if self.ics.picShape[pBase + 1] == sh && self.ics.picTarget[pBase + 1] != shape.SHAPE_PROXY { hitWay = pBase + 1 }
+      else if self.ics.picShape[pBase + 2] == sh && self.ics.picTarget[pBase + 2] != shape.SHAPE_PROXY { hitWay = pBase + 2 }
+      else if self.ics.picShape[pBase + 3] == sh && self.ics.picTarget[pBase + 3] != shape.SHAPE_PROXY { hitWay = pBase + 3 }
+      if hitWay >= 0 {
+        toSh = self.ics.picTarget[hitWay]
+        off = self.ics.picOffset[hitWay]
+        if toSh == sh {
+          idx = self.objSlotsOff[objHandle] + off
+          self.slotHi[idx] = vHi
+          self.slotLo[idx] = vLo
+          return OK
         }
-        self.objShape[objHandle] = toSh
-        self.objSlotsLen[objHandle] = off + 1
-        idx = self.objSlotsOff[objHandle] + off
-        self.slotHi[idx] = vHi
-        self.slotLo[idx] = vLo
-        return OK
+        if flags.and(FLAG_EXTENSIBLE) != 0 {
+          if off >= self.objSlotsCap[objHandle] {
+            if !growObjSlots(self, objHandle, off + 1) { return ERR_OOM }
+          }
+          self.objShape[objHandle] = toSh
+          self.objSlotsLen[objHandle] = off + 1
+          idx = self.objSlotsOff[objHandle] + off
+          self.slotHi[idx] = vHi
+          self.slotLo[idx] = vLo
+          return OK
+        }
       }
     }
     key = self.ics.keyHandle[icSlot]

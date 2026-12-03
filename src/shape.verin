@@ -38,22 +38,26 @@ interface {
     fn collectKeys(self, shapeId: int, outKeys: u32[]): int
   }
 
-  /// Flat 1-slot monomorphic Inline Cache table for GET_PROP_IC / SET_PROP_IC.
+  /// Number of polymorphic ways per Inline Cache site (Phase 4 PIC).
+  const PIC_WAYS: int = 4
+
+  /// Flat 4-slot Polymorphic Inline Cache (PIC) table for GET_PROP_IC / SET_PROP_IC.
   struct IcTable {
     keyHandle: u32[]
-    cachedShape: u32[]
-    cachedOffset: u32[]
-    targetShape: u32[]
+    picShape: u32[]
+    picOffset: u32[]
+    picTarget: u32[]
+    picNext: u8[]
     count: int
     invariant self.count >= 0
 
-    /// Create an empty Inline Cache table.
+    /// Create an empty 4-way Polymorphic Inline Cache table.
     pure fn new(): IcTable
-    /// Allocate a new IC slot bound to interned property `keyHandle`.
+    /// Allocate a new 4-way PIC slot bound to interned property `keyHandle`.
     fn allocSlot(var self, keyHandle: int): int
-    /// Record a GET_PROP cache hit `(shapeId -> offset)`.
+    /// Record a GET_PROP cache hit `(shapeId -> offset)` into one of the 4 PIC ways.
     fn recordGet(var self, icSlot: int, shapeId: int, offset: int)
-    /// Record a SET_PROP cache hit `(fromShape -> toShape, offset)`.
+    /// Record a SET_PROP cache hit `(fromShape -> toShape, offset)` into one of the 4 PIC ways.
     fn recordSet(var self, icSlot: int, fromShape: int, toShape: int, offset: int)
   }
 }
@@ -151,9 +155,10 @@ impl {
   fn IcTable.new {
     return IcTable {
       keyHandle: u32[](cap: 64),
-      cachedShape: u32[](cap: 64),
-      cachedOffset: u32[](cap: 64),
-      targetShape: u32[](cap: 64),
+      picShape: u32[](cap: 256),
+      picOffset: u32[](cap: 256),
+      picTarget: u32[](cap: 256),
+      picNext: u8[](cap: 64),
       count: 0,
     }
   }
@@ -161,23 +166,54 @@ impl {
   fn IcTable.allocSlot {
     id = self.count
     self.keyHandle.push(keyHandle)
-    self.cachedShape.push(0) // 0 == SHAPE_PROXY => never hits an uninitialized IC!
-    self.cachedOffset.push(0)
-    self.targetShape.push(0)
+    self.picNext.push(0)
+    // 0 == SHAPE_PROXY => never hits an uninitialized PIC way!
+    for w in 0..4 {
+      self.picShape.push(0)
+      self.picOffset.push(0)
+      self.picTarget.push(0)
+    }
     self.count += 1
     return id
   }
 
   fn IcTable.recordGet {
     if (shapeId == SHAPE_PROXY) { return }
-    self.cachedShape[icSlot] = shapeId
-    self.cachedOffset[icSlot] = offset
+    pBase = icSlot * 4
+    // Reuse existing way or first empty way
+    for w in 0..4 {
+      s = self.picShape[pBase + w]
+      if s == shapeId || s == 0 {
+        self.picShape[pBase + w] = shapeId
+        self.picOffset[pBase + w] = offset
+        self.picTarget[pBase + w] = 0
+        return
+      }
+    }
+    // Round-robin eviction across the 4 PIC ways
+    way = self.picNext[icSlot]
+    self.picNext[icSlot] = (way + 1).and(3)
+    self.picShape[pBase + way] = shapeId
+    self.picOffset[pBase + way] = offset
+    self.picTarget[pBase + way] = 0
   }
 
   fn IcTable.recordSet {
     if (fromShape == SHAPE_PROXY || toShape == SHAPE_PROXY) { return }
-    self.cachedShape[icSlot] = fromShape
-    self.targetShape[icSlot] = toShape
-    self.cachedOffset[icSlot] = offset
+    pBase = icSlot * 4
+    for w in 0..4 {
+      s = self.picShape[pBase + w]
+      if s == fromShape || s == 0 {
+        self.picShape[pBase + w] = fromShape
+        self.picTarget[pBase + w] = toShape
+        self.picOffset[pBase + w] = offset
+        return
+      }
+    }
+    way = self.picNext[icSlot]
+    self.picNext[icSlot] = (way + 1).and(3)
+    self.picShape[pBase + way] = fromShape
+    self.picTarget[pBase + way] = toShape
+    self.picOffset[pBase + way] = offset
   }
 }
