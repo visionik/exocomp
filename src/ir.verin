@@ -1894,27 +1894,36 @@ impl {
       if (ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { break }
     }
 
-    // Materialize all string constants and IC slots into `a` in a single flat pass (100% 3-engine safe!)
+    // Materialize all string constants and IC slots into `a` via zero-alloc internSlice!
     for i in 0..ctx.constHi.len {
       if ctx.constHi[i] == val.HI_STR {
         rawId = ctx.constLo[i]
-        s = rawId >= SYN_STR_BIT ? getSynStr(ctx, rawId - SYN_STR_BIT) : ast.getName(rawId)
-        ctx.constLo[i] = a.internStr(s)
+        if rawId >= SYN_STR_BIT {
+          si = rawId - SYN_STR_BIT
+          ctx.constLo[i] = a.internSlice(ctx.synStrBytes, ctx.synStrOff[si], ctx.synStrLen[si])
+        } else {
+          ctx.constLo[i] = a.internSlice(ast.nameBytes, ast.nameOff[rawId], ast.nameLen[rawId])
+        }
       }
     }
     icBase = a.ics.count
     for i in 0..ctx.icNameIds.len {
       rawId = ctx.icNameIds[i]
-      s = rawId >= SYN_STR_BIT ? getSynStr(ctx, rawId - SYN_STR_BIT) : ast.getName(rawId)
-      kh = a.internStr(s)
+      kh = 0
+      if rawId >= SYN_STR_BIT {
+        si = rawId - SYN_STR_BIT
+        kh = a.internSlice(ctx.synStrBytes, ctx.synStrOff[si], ctx.synStrLen[si])
+      } else {
+        kh = a.internSlice(ast.nameBytes, ast.nameOff[rawId], ast.nameLen[rawId])
+      }
       a.allocIcSlot(kh)
     }
     // If icBase > 0, no-op for fresh isolate (icBase == 0)
 
     staticTools = u32[](cap: ctx.toolSynIds.len + 1)
     for i in 0..ctx.toolSynIds.len {
-      s = getSynStr(ctx, ctx.toolSynIds[i] - SYN_STR_BIT)
-      staticTools.push(a.internStr(s))
+      si = ctx.toolSynIds[i] - SYN_STR_BIT
+      staticTools.push(a.internSlice(ctx.synStrBytes, ctx.synStrOff[si], ctx.synStrLen[si]))
     }
 
     return bytecode.BytecodeModule.makeFull(
