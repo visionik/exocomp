@@ -5,10 +5,10 @@
 
 | Stage | Count | Default |
 |---|---:|---|
-| **Accretive** (proven, live) | 5 | `true` |
+| **Accretive** (proven, live) | 7 | `true` |
 | **Banked** (folded into core) | 0 | core |
 | **Open Bets** (testing) | 0 | `false` |
-| **Dilutive** (rejected tombstones) | 1 | `false` |
+| **Dilutive** (rejected tombstones) | 2 | `false` |
 
 ## Unit Economics Scorecard
 
@@ -24,7 +24,7 @@
 | Objective | `compileMs` | lower | Verin + LLVM native build compile latency |
 | Objective | `dxAxScore` | higher | Automated DX/AX/CLI capability & ergonomics scorecard (0..100) |
 
-## Accretive (Live Defaults) (5)
+## Accretive (Live Defaults) (7)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -33,6 +33,8 @@
 | `vmSmiFastOpsAndLazyLine` | benchMs, p95EvalUs | paired n=15 (warmup=1, alpha=0.05) vs Cycle 1: benchMs 94.6->74.2ms (-21.5%, 95% CI [-27.5,-13.3]ms, p=0.000024; Fast WASM -22.1%, Native -20.4%), p95EvalUs -43.3%, arithLoop -39%, fibRec -22%, compileMs -0.4%, parity 100%. |
 | `polymorphicIc4Slot` | benchMs, polyShapes | paired n=15 (warmup=1, alpha=0.05) vs Cycle 2A: benchMs 74.2->69.3ms (-6.7%, 95% CI [-6.9,-3.0]ms, p=0.000071; Fast WASM -5.5%, Native -9.2%), polyShapes -21.7%, compileMs -6.0%, parity 100%. |
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
+| `vmSuperinstructionsAndDirectRegs` | benchMs, p95EvalUs | paired n=15 (warmup=1, alpha=0.05) vs Cycle 2: benchMs 69.3->59.4ms (-14.3%, 95% CI [-11.1,-8.7]ms, p<0.0001; Fast WASM -14.4%, Native -14.0%), p95EvalUs -19.9%, arithLoop 16.5->10.0ms (-39%), compileMs 53.0s, parity 100%. |
+| `phase2TestsAndTsCorpus` | parityPassRate, dxAxScore | test/phase2.test.ts (4-way + ReDoS (a+)+b x35 21.3ms across 3 engines) and test/corpus.test.ts (32/32 standalone .ts files 4-way parity Safe==Fast==Native==V8) PASS 100%; uncovered & fixed 5 spec bugs (encodeURIComponent %20, String.indexOf fromIndex, arbitrary-depth super, for(let) upval close, insertion-order RFC-8259 JSON.parse); benchMs 59.4ms. |
 
 ## Banked (Permanent Core) (0)
 
@@ -42,8 +44,9 @@ _None._
 
 _None._
 
-## Dilutive (Rejected Tombstones) (1)
+## Dilutive (Rejected Tombstones) (2)
 
 | Bet | Metric | Evidence |
 |---|---|---|
 | `simdLexerAndBufCopy` | benchMs, lexerHeavy | FALSIFIED (paired n=15 vs Cycle 2B): benchMs 69.3->71.2ms (+2.7%, p=0.071; Fast WASM +1.5%, Native +5.2%, lexerHeavy +13%). Typical JS tokens have 1-byte space separators and short comments/strings where per-call SIMD helper + CPU-tier dispatch overhead outweighs 16B vector throughput. Reverted; reserve SIMD for >=64B bulk kernels. |
+| `zeroAllocArrAndKeywordLex` | benchMs, lexerHeavy | FALSIFIED (paired n=15 vs Bet 3A): benchMs 60.7->61.8ms (+1.8%, p=0.32; Fast WASM +1.5%, Native +2.4%, lexerHeavy +2.8%, proxyTraps +7.0%). Inlining extra branches into vm.execute bloated I-cache and eager O(N^2) IC dedup added compile overhead. Reverted (retained only >=240 IC overflow safety guard). |

@@ -40,11 +40,45 @@ impl {
   }
 
   fn encodeUriComponent {
-    return encodeQueryPart(s)
+    hex = "0123456789ABCDEF"
+    n = s.len
+    sb = str.builder(cap: n + 8)
+    for i in 0..n {
+      c = s.byte(i)
+      unres = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 33 || c == 126 || c == 42 || c == 39 || c == 40 || c == 41
+      if unres {
+        sb.push.byte(c)
+      } else {
+        sb.push.byte(37)
+        sb.push.byte(hex.byte(c.shr.u(4)))
+        sb.push.byte(hex.byte(c.and(15)))
+      }
+    }
+    return sb.str()
   }
 
   fn decodeUriComponent {
-    return decodeQueryPart(s)
+    n = s.len
+    sb = str.builder(cap: n)
+    i = 0
+    while i < n {
+      c = s.byte(i)
+      if c == 37 && i + 2 < n { // %HH
+        h1 = hexNib(s.byte(i + 1))
+        h2 = hexNib(s.byte(i + 2))
+        if h1 >= 0 && h2 >= 0 {
+          sb.push.byte(h1 * 16 + h2)
+          i += 3
+        } else {
+          sb.push.byte(c)
+          i += 1
+        }
+      } else {
+        sb.push.byte(c)
+        i += 1
+      }
+    }
+    return sb.str()
   }
 
   fn decodeQueryPart {
