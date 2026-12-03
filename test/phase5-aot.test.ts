@@ -3093,3 +3093,106 @@ function min3F64(out: Float64Array, a: Float64Array, b: Float64Array, n: number)
   for (let i = 0; i < an; i++) seqU8[i + 1] = Math.min(seqU8[i], 255);
   for (let i = 0; i <= an; i++) assert.equal(u8A[i], seqU8[i], `min3U8 alias[${i}]`);
 });
+
+test("Phase 5AE: 32-Byte/Iter 3-Array Bitwise (&/|/^ U8 & &/| I32) + Early-Exit Float32/Float64 arraysEqual & indexOf (IEEE-754 exact)", async () => {
+  const BIT3_FEQ_TS = `
+function and3U8(out: Uint8Array, a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = a[i] & b[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+function or3U8(out: Uint8Array, a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = a[i] | b[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+function xor3U8(out: Uint8Array, a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = a[i] ^ b[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+function and3I32(out: Int32Array, a: Int32Array, b: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = a[i] & b[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+function or3I32(out: Int32Array, a: Int32Array, b: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = a[i] | b[i];
+  return n > 0 ? out[n - 1] : 0;
+}
+function eqF32(a: Float32Array, b: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) { if (a[i] !== b[i]) return 0; }
+  return 1;
+}
+function indexOfF32(a: Float32Array, target: number, n: number): number {
+  for (let i: number = 0; i < n; i++) { if (a[i] === target) return i; }
+  return -1;
+}
+function eqF64(a: Float64Array, b: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) { if (a[i] !== b[i]) return 0; }
+  return 1;
+}
+function indexOfF64(a: Float64Array, target: number, n: number): number {
+  for (let i: number = 0; i < n; i++) { if (a[i] === target) return i; }
+  return -1;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", BIT3_FEQ_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", BIT3_FEQ_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 9);
+  for (const fn of safeOut.exported) {
+    assert.equal(fn.simd, true, `${fn.name} should emit WASM 128-bit SIMD`);
+  }
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  mem.grow(6);
+
+  const offA = 0, offB = 65536, offO = 131072;
+  const u8A = new Uint8Array(mem.buffer, offA, 16384), u8B = new Uint8Array(mem.buffer, offB, 16384), u8O = new Uint8Array(mem.buffer, offO, 16384);
+  const i32A = new Int32Array(mem.buffer, offA, 4096), i32B = new Int32Array(mem.buffer, offB, 4096), i32O = new Int32Array(mem.buffer, offO, 4096);
+  const f32A = new Float32Array(mem.buffer, offA, 4096), f32B = new Float32Array(mem.buffer, offB, 4096);
+  const f64A = new Float64Array(mem.buffer, offA, 4096), f64B = new Float64Array(mem.buffer, offB, 4096);
+
+  for (const len of [0, 1, 3, 4, 7, 8, 9, 31, 32, 33, 65]) {
+    // 3-array U8 bitwise
+    for (let i = 0; i < len; i++) { u8A[i] = (i * 29) & 255; u8B[i] = ((i * 53) ^ 0xa5) & 255; }
+    exp.and3U8(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8O[i], u8A[i] & u8B[i]);
+    exp.or3U8(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8O[i], u8A[i] | u8B[i]);
+    exp.xor3U8(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8O[i], u8A[i] ^ u8B[i]);
+
+    // 3-array I32 bitwise
+    for (let i = 0; i < len; i++) { i32A[i] = (i * 2654435761) | 0; i32B[i] = ((i * 1597334677) ^ -1) | 0; }
+    exp.and3I32(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(i32O[i], i32A[i] & i32B[i]);
+    exp.or3I32(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(i32O[i], i32A[i] | i32B[i]);
+
+    // Float32Array eqF32 & indexOfF32 (including -0 === +0, NaN !== NaN, non-f32-exact 0.1 fallback)
+    for (let i = 0; i < len; i++) { f32A[i] = i === 0 ? -0.0 : i * 0.5; f32B[i] = i === 0 ? 0.0 : i * 0.5; }
+    assert.equal(exp.eqF32(offA, offB, len), 1, `eqF32 -0==0[${len}]`);
+    if (len > 0) {
+      f32B[len - 1] = NaN; f32A[len - 1] = NaN;
+      assert.equal(exp.eqF32(offA, offB, len), 0, `eqF32 NaN!=NaN[${len}]`);
+      f32A[len - 1] = 123.5; f32B[len - 1] = 123.5;
+      assert.equal(exp.indexOfF32(offA, 123.5, len), len - 1, `indexOfF32 tail[${len}]`);
+      assert.equal(exp.indexOfF32(offA, 0.0, len), len > 1 ? 0 : -1, `indexOfF32 -0==0[${len}]`);
+      assert.equal(exp.indexOfF32(offA, NaN, len), -1, `indexOfF32 NaN[${len}]`);
+      assert.equal(exp.indexOfF32(offA, 0.1, len), -1, `indexOfF32 non-f32 0.1[${len}]`);
+    }
+
+    // Float64Array eqF64 & indexOfF64 (including -0 === +0, NaN !== NaN, 0.1 exact f64!)
+    for (let i = 0; i < len; i++) { f64A[i] = i === 0 ? -0.0 : i * 0.1; f64B[i] = i === 0 ? 0.0 : i * 0.1; }
+    assert.equal(exp.eqF64(offA, offB, len), 1, `eqF64 -0==0[${len}]`);
+    if (len > 0) {
+      f64A[len - 1] = NaN; f64B[len - 1] = NaN;
+      assert.equal(exp.eqF64(offA, offB, len), 0, `eqF64 NaN!=NaN[${len}]`);
+      f64A[len - 1] = 0.123456789; f64B[len - 1] = 0.123456789;
+      assert.equal(exp.indexOfF64(offA, 0.123456789, len), len - 1, `indexOfF64 tail[${len}]`);
+      assert.equal(exp.indexOfF64(offA, 0.0, len), len > 1 ? 0 : -1, `indexOfF64 -0==0[${len}]`);
+      assert.equal(exp.indexOfF64(offA, NaN, len), -1, `indexOfF64 NaN[${len}]`);
+    }
+  }
+});

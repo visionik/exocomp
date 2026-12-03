@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 15 | `true` |
-| **Banked** (folded into core) | 66 | core |
+| **Banked** (folded into core) | 68 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 12 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `tier0RegexNfaCompilationCache` | benchMs, parityPassRate | Interleaved ABBA (`n=15`) on repeated-RegExp loop (`.test()` + `.match()` + `.replace()` across 3 alternating patterns): `81.272ms -> 37.103ms` (**2.19x speedup**, `-54.3%` latency, value=1920 identical). Core Tier 0 `experiments/bench.ts ab` (`n=15`): `44.265ms -> 40.169ms` (`-9.25%`, zero regression). Phase 2 4-way RegExp + ReDoS NFA (`22.8ms` / `16.8ms` 3-engine total) 100% PASS. |
-| `expandedTsCorpus60RealWorldPrograms` | dxAxScore, parityPassRate | test/corpus.test.ts PASS: 60/60 standalone .ts programs 100% 4-way parity (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`). Corpus #53 & #55 caught & led to implementing array/object destructuring parameters (`([k, t]) => ...`, `({ id }) => ...`) across arrows, functions & methods plus fixing speculative `errBytes` cleanup in src/parser.verin. |
 | `phase5WasmSimdF64DivAndF32Native8WideMulScale` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5Y, 25/25 PASS): 8 kernels in 2,761B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/1e-20, non-f32-exact scalar fallback & partial-alias guard) runs n=4096 medians (n=15) vs V8 JIT: mulF32=0.827us (**9.90x**, 19.8 GB/s), mul3F32=1.128us (**7.73x**, 14.5 GB/s), scaleF32=0.814us (**5.48x**, 20.1 GB/s — 2.06x faster than prior f64x2!), div3F32=3.309us (3.19x), div3F64=3.127us (3.05x, 10.5 GB/s), divF64=3.141us (2.97x, 10.4 GB/s), normF64=3.131us (1.39x vs V8 /1.0); zero edits to Tier 0 VM/arena/IR. |
 | `exocompCliTestFlagsAndMcpStats` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp test --filter math --aot --json` (`total=1, tier1Hits=1`), `exocomp test --fail-fast --json` stopping after first failure (`ran=1, total=3`), and `exocomp --mcp` exposing 11 tools with `exocomp_stats` reporting live eval, Tier 1 & AOT cache hit counts. |
 | `phase5WasmSimdU8RangeMinMaxBitwiseAndI32AbsNeg` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5Z, 26/26 PASS): 10 kernels in 3,329B .wasm (Safe==Fast byte-identical, verified across lengths 0..256 on all bytes 0..255, NaN/-Inf/+Inf, reversed/OOB range fallback & INT32_MIN=-2147483648) runs n=15 medians vs V8 JIT (16KB U8 / 4096 I32): minU8Math=0.455us (**71.35x** vs V8 32.498us, 36.0 GB/s — new all-time record!), orMaskU8=0.636us (**47.84x**, 25.8 GB/s), maxU8=0.425us (**47.10x**, 38.5 GB/s), countRangeU8=1.007us (**46.31x**, 16.3 GB/s), notU8=0.875us (**35.83x**, 18.7 GB/s), andMaskU8=0.653us (**28.82x**, 25.1 GB/s), orBufU8/andBufU8=0.82us (**28x**), absI32=0.582us (**9.87x**, 28.1 GB/s), negOutI32=0.732us (6.39x, 22.4 GB/s); zero edits to Tier 0 VM/arena/IR. |
@@ -43,8 +41,10 @@
 | `expandedTsCorpus70RealWorldPrograms` | dxAxScore, parityPassRate | test/corpus.test.ts PASS: 70/70 standalone real-world `.ts` programs verified 100% 4-way identical across Safe WASM == Fast WASM == LLVM Native == Node.js V8 (zero edits to Tier 0 VM/parser required). |
 | `phase5WasmSimdElementwiseMinMaxAllTypedArrays` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AD, 30/30 PASS): 8 kernels in 3,244B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/INT32_MIN/0..255 + partial-overlap alias fallback) runs n=15 medians vs V8 JIT: min3U8(16KB)=1.045us (**41.27x**, 15.7 GB/s), maxBufU8(16KB)=1.282us (**30.59x**), maxBufI32(4K)=0.710us (**14.22x**, 23.1 GB/s), min3I32(4K)=1.041us (**10.43x**), min3F32(4K)=1.634us (**7.40x**), maxBufF32(4K)=1.633us (**7.15x**), min3F64(4K)=3.286us (**4.97x**), maxBufF64(4K)=3.718us (**4.65x**); zero edits to Tier 0 VM/arena/IR. |
 | `exocompSdkToolTraceAndRetryPolicy` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified `toolTrace` capturing turn/id/name/args/ok/durationMs/attempts/error, `toolRetries: 2` recovering a flaky tool on attempt #3, and `toolTimeoutMs: 25` cleanly surfacing timeout errors to isolate `try/catch` while logging failed trace entries. |
+| `phase5WasmSimdFloatEqIndexOfAndU8I32Bitwise3` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AE, 31/31 PASS): 9 kernels in 3,282B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on -0==+0, NaN!=NaN, non-f32-exact 0.1 fallback & 3-array bitwise) runs n=15 medians vs V8 JIT: xor3U8(16KB)=1.042us (**35.56x**, 15.7 GB/s), and3U8(16KB)=1.057us (**35.21x**), or3U8(16KB)=1.049us (**34.96x**), eqF32(4K)=1.084us (**10.00x**, 15.1 GB/s), and3I32(4K)=1.028us (**6.37x**, 15.9 GB/s), or3I32(4K)=1.097us (**6.12x**), indexOfF32(4K)=1.177us (**4.69x**), eqF64(4K)=4.740us (**3.26x**), indexOfF64(4K)=6.929us (1.53x); zero edits to Tier 0 VM/arena/IR. |
+| `exocompServeOpenApiSchemaAndInspectEndpoint` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` returning valid OpenAPI 3.1.0 schema with `x-exocomp` zero-cap metadata and all 13 HTTP routes, and authenticated `POST /inspect` returning verified bytecode `codeCount` and Type Sidecar `typeAnnotations`. |
 
-## Banked (Permanent Core) (66)
+## Banked (Permanent Core) (68)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -114,6 +114,8 @@
 | `exocompCliInitAndBenchCompareV8` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `exocomp init` starter scaffolder & `exocomp bench --compare-v8` verified in CI. |
 | `phase5AotSwitchStatementAndSmallIntPow` | benchMs, parityPassRate | BANKED (proven across 7 cycles): TS `switch` (adaptive O(1) WASM `br_table`) + exact small-int pow (`fsmDispatch(4000)` 913.7x vs Tier 0 VM). |
 | `exocompSdkRunAgentHooksAndAbortSignal` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `onToolCall`, `onTurn`, `AbortSignal`, and `timeoutMs` on `sandbox.runAgent()` verified in CI. |
+| `tier0RegexNfaCompilationCache` | benchMs, parityPassRate | BANKED (proven across 7 cycles): flat SoA `RegexCache` on `Arena` (`2.19x` speedup on repeated RegExp loop, `-9.25%` core Tier 0 ABBA). |
+| `expandedTsCorpus60RealWorldPrograms` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): 60/60 4-way TS corpus + destructuring parameter support in src/parser.verin. |
 
 ## Open Bets (Opt-in) (0)
 

@@ -2067,6 +2067,47 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
         res.end(prom);
         return;
       }
+      if (req.method === "GET" && urlPath === "/openapi.json") {
+        const postJson = (summary: string, props: Record<string, unknown>, reqFields: string[] = ["code"]) => ({
+          post: {
+            summary,
+            requestBody: {
+              required: true,
+              content: {
+                "application/json": {
+                  schema: { type: "object", properties: props, required: reqFields },
+                },
+              },
+            },
+            responses: { "200": { description: "Exocomp JSON envelope" }, "422": { description: "Rejected or faulted isolate envelope" } },
+          },
+        });
+        sendJson(res, 200, {
+          openapi: "3.1.0",
+          info: {
+            title: "Exocomp Code Mode Sandbox API",
+            version: VERSION,
+            description: "Zero-capability (caps: none), native-TypeScript JS/TS sandbox with 128-bit WASM SIMD & LLVM IR AOT.",
+          },
+          "x-exocomp": { engine: mode, caps: "none", aotTargets: ["wasm", "llvm"], authRequired: Boolean(bearerToken) },
+          paths: {
+            "/health": { get: { summary: "Liveness & runtime telemetry", responses: { "200": { description: "Healthy" } } } },
+            "/metrics": { get: { summary: "Prometheus text metrics exposition", responses: { "200": { description: "Prometheus metrics" } } } },
+            "/openapi.json": { get: { summary: "OpenAPI 3.1 service schema", responses: { "200": { description: "OpenAPI document" } } } },
+            "/eval": postJson("Evaluate strict TypeScript/JS in Tier 0 VM", { code: { type: "string" }, fuel: { type: "integer" }, maxMem: { type: "integer" } }),
+            "/eval-hybrid": postJson("Evaluate with hybrid Tier 1 WASM AOT + Tier 0 fallback", { code: { type: "string" }, fuel: { type: "integer" }, maxMem: { type: "integer" } }),
+            "/batch": postJson("Evaluate an array of scripts", { scripts: { type: "array", items: { type: "string" } }, hybrid: { type: "boolean" } }, ["scripts"]),
+            "/check": postJson("Static syntax, security, verifier & SPEC 5.2 tool manifest audit", { code: { type: "string" } }),
+            "/inspect": postJson("Inspect verified bytecode, Type Sidecar, PICs & tool manifest", { code: { type: "string" } }),
+            "/dts": postJson("Generate ambient tools .d.ts from SPEC 5.2 static manifest", { code: { type: "string" } }),
+            "/explain": postJson("Explain Tier 1 WASM AOT/SIMD eligibility vs Tier 0 fallback", { code: { type: "string" } }),
+            "/aot": postJson("Compile typed numeric/SIMD kernels to standalone .wasm or LLVM .ll", { code: { type: "string" }, target: { type: "string", enum: ["wasm", "llvm"] } }),
+            "/snapshot": postJson("Execute until host tool suspension & emit SHA-256 EXOC snapshot", { code: { type: "string" }, results: { type: "array" } }),
+            "/resume": postJson("Verify SHA-256 & resume a suspended EXOC snapshot", { snapshot: { type: "string" }, results: { type: "array" } }, ["snapshot"]),
+          },
+        });
+        return;
+      }
       if (req.method !== "POST") {
         sendJson(res, 405, { ok: false, error: "Method not allowed" });
         return;
@@ -2120,6 +2161,9 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
         sendJson(res, allOk ? 200 : 422, { ok: allOk, count: results.length, results });
       } else if (urlPath === "/check") {
         const env = eng.checkJs(String(body.code ?? ""));
+        sendJson(res, env.status === "completed" ? 200 : 422, env);
+      } else if (urlPath === "/inspect") {
+        const env = eng.inspectJs(String(body.code ?? ""));
         sendJson(res, env.status === "completed" ? 200 : 422, env);
       } else if (urlPath === "/dts") {
         const chk = eng.checkJs(String(body.code ?? ""));

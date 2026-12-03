@@ -143,6 +143,15 @@ impl {
   const SIMD_F64_MIN_BUF: int = 120
   const SIMD_F64_VEC3_MAX: int = 121
   const SIMD_F64_VEC3_MIN: int = 122
+  const SIMD_U8_VEC3_AND: int = 123
+  const SIMD_U8_VEC3_OR: int = 124
+  const SIMD_U8_VEC3_XOR: int = 125
+  const SIMD_I32_VEC3_AND: int = 126
+  const SIMD_I32_VEC3_OR: int = 127
+  const SIMD_F32_EQ_BUF: int = 128
+  const SIMD_F32_INDEXOF: int = 129
+  const SIMD_F64_EQ_BUF: int = 130
+  const SIMD_F64_INDEXOF: int = 131
 
   struct SimdLoopPlan {
     kind: int
@@ -728,8 +737,17 @@ impl {
             i32Sl = matchArrElem(ast, plan, cR, idxSlot)
             tgtI = cL
           }
-          if i32Sl >= 0 && plan.varTypes[i32Sl] == guard.VT_I32_ARR && isInvariantScalar(ast, tbl, plan, tgtI, idxSlot) {
-            return SimdLoopPlan { kind: SIMD_I32_INDEXOF, arrTy: guard.VT_I32_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: i32Sl, arrBSlot: -1, boundNode: boundNode, valNode: tgtI }
+          if i32Sl >= 0 && isInvariantScalar(ast, tbl, plan, tgtI, idxSlot) {
+            tyIdx = plan.varTypes[i32Sl]
+            if tyIdx == guard.VT_I32_ARR {
+              return SimdLoopPlan { kind: SIMD_I32_INDEXOF, arrTy: tyIdx, idxSlot: idxSlot, accSlot: -1, arrASlot: i32Sl, arrBSlot: -1, boundNode: boundNode, valNode: tgtI }
+            }
+            if tyIdx == guard.VT_F32_ARR {
+              return SimdLoopPlan { kind: SIMD_F32_INDEXOF, arrTy: tyIdx, idxSlot: idxSlot, accSlot: -1, arrASlot: i32Sl, arrBSlot: -1, boundNode: boundNode, valNode: tgtI }
+            }
+            if tyIdx == guard.VT_F64_ARR {
+              return SimdLoopPlan { kind: SIMD_F64_INDEXOF, arrTy: tyIdx, idxSlot: idxSlot, accSlot: -1, arrASlot: i32Sl, arrBSlot: -1, boundNode: boundNode, valNode: tgtI }
+            }
           }
         }
         if copR == lexer.TK_NEQEQ && retE != parser.NO_NODE && (isInvariantScalar(ast, tbl, plan, retE, idxSlot) || ast.kind[retE] == parser.NK_BOOL_LIT) {
@@ -740,8 +758,17 @@ impl {
           }
           i32A = matchArrElem(ast, plan, ast.b[icond], idxSlot)
           i32B = matchArrElem(ast, plan, ast.c[icond], idxSlot)
-          if i32A >= 0 && i32B >= 0 && plan.varTypes[i32A] == guard.VT_I32_ARR && plan.varTypes[i32B] == guard.VT_I32_ARR {
-            return SimdLoopPlan { kind: SIMD_I32_EQ_BUF, arrTy: guard.VT_I32_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: i32A, arrBSlot: i32B, boundNode: boundNode, valNode: retE }
+          if i32A >= 0 && i32B >= 0 && plan.varTypes[i32A] == plan.varTypes[i32B] {
+            tyEq = plan.varTypes[i32A]
+            if tyEq == guard.VT_I32_ARR {
+              return SimdLoopPlan { kind: SIMD_I32_EQ_BUF, arrTy: tyEq, idxSlot: idxSlot, accSlot: -1, arrASlot: i32A, arrBSlot: i32B, boundNode: boundNode, valNode: retE }
+            }
+            if tyEq == guard.VT_F32_ARR {
+              return SimdLoopPlan { kind: SIMD_F32_EQ_BUF, arrTy: tyEq, idxSlot: idxSlot, accSlot: -1, arrASlot: i32A, arrBSlot: i32B, boundNode: boundNode, valNode: retE }
+            }
+            if tyEq == guard.VT_F64_ARR {
+              return SimdLoopPlan { kind: SIMD_F64_EQ_BUF, arrTy: tyEq, idxSlot: idxSlot, accSlot: -1, arrASlot: i32A, arrBSlot: i32B, boundNode: boundNode, valNode: retE }
+            }
           }
         }
         // Pattern 50: Early-exit ASCII check `if (buf[i] >= 128) return 0;` or `if (buf[i] > 127) return 0;`
@@ -1049,6 +1076,13 @@ impl {
               ukB = uOp == lexer.TK_CARET ? SIMD_U8_XOR_BUF : (uOp == lexer.TK_AMP ? SIMD_U8_AND_BUF : SIMD_U8_OR_BUF)
               return SimdLoopPlan { kind: ukB, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: srcBit, boundNode: boundNode, valNode: parser.NO_NODE }
             }
+            // Patterns 123..125: 32B/iter 3-array out-of-place Uint8Array bitwise `out[i] = a[i] &/|/^ b[i]`
+            uL3 = matchU8Elem(ast, plan, ast.b[rhsU], idxSlot)
+            uR3 = matchU8Elem(ast, plan, ast.c[rhsU], idxSlot)
+            if uL3 >= 0 && uR3 >= 0 {
+              uk3 = uOp == lexer.TK_CARET ? SIMD_U8_VEC3_XOR : (uOp == lexer.TK_AMP ? SIMD_U8_VEC3_AND : SIMD_U8_VEC3_OR)
+              return SimdLoopPlan { kind: uk3, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: uR3, arrASlot: u8Sl, arrBSlot: uL3, boundNode: boundNode, valNode: parser.NO_NODE }
+            }
           }
         }
         return none
@@ -1183,6 +1217,7 @@ impl {
                 if iR == ySl {
                   return SimdLoopPlan { kind: kBit, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: iL, boundNode: boundNode, valNode: parser.NO_NODE }
                 }
+                return SimdLoopPlan { kind: bop == lexer.TK_AMP ? SIMD_I32_VEC3_AND : SIMD_I32_VEC3_OR, arrTy: yTy, idxSlot: idxSlot, accSlot: iR, arrASlot: ySl, arrBSlot: iL, boundNode: boundNode, valNode: parser.NO_NODE }
               }
               if bop == lexer.TK_MINUS {
                 if iL == ySl {
@@ -1639,7 +1674,7 @@ impl {
 
     // Dedicated 32-byte/iteration Uint8Array WASM 128-bit SIMD path
     // (sum, xor/and/or/not, fill, countEq, countRange, max/min, copy, xor/and/orBuf, memchr, memcmpEq, isAscii, replaceByte, toLower, toUpper)
-    if (sp.kind >= SIMD_U8_SUM && sp.kind <= SIMD_U8_MEMCMP_EQ) || (sp.kind >= SIMD_U8_IS_ASCII && sp.kind <= SIMD_U8_TO_UPPER) || (sp.kind >= SIMD_U8_AND && sp.kind <= SIMD_U8_MIN) || (sp.kind >= SIMD_U8_MAX_BUF && sp.kind <= SIMD_U8_VEC3_MIN) {
+    if (sp.kind >= SIMD_U8_SUM && sp.kind <= SIMD_U8_MEMCMP_EQ) || (sp.kind >= SIMD_U8_IS_ASCII && sp.kind <= SIMD_U8_TO_UPPER) || (sp.kind >= SIMD_U8_AND && sp.kind <= SIMD_U8_MIN) || (sp.kind >= SIMD_U8_MAX_BUF && sp.kind <= SIMD_U8_VEC3_MIN) || (sp.kind >= SIMD_U8_VEC3_AND && sp.kind <= SIMD_U8_VEC3_XOR) {
       buf.push(32); pushUleb(buf, sp.idxSlot); emitToI32(buf); buf.push(33); pushUleb(buf, kI32)
       emitExpr(ast, tbl, plan, fnIdx, sp.boundNode, buf, tmpSlot, tmpAddrSlot)
       buf.push(34); pushUleb(buf, tmpSlot); emitToI32(buf); buf.push(33); pushUleb(buf, nI32)
@@ -1681,7 +1716,7 @@ impl {
         buf.push(32); pushUleb(buf, pC); buf.push(65); pushSleb(buf, 255); buf.push(76); buf.push(113)
         buf.push(32); pushUleb(buf, pB); buf.push(32); pushUleb(buf, pC); buf.push(76); buf.push(113) // lo <= hi
       }
-      isU8Vec3 = sp.kind == SIMD_U8_VEC3_MAX || sp.kind == SIMD_U8_VEC3_MIN
+      isU8Vec3 = sp.kind == SIMD_U8_VEC3_MAX || sp.kind == SIMD_U8_VEC3_MIN || (sp.kind >= SIMD_U8_VEC3_AND && sp.kind <= SIMD_U8_VEC3_XOR)
       isU8BufOp = sp.kind == SIMD_U8_COPY || sp.kind == SIMD_U8_XOR_BUF || sp.kind == SIMD_U8_AND_BUF || sp.kind == SIMD_U8_OR_BUF || sp.kind == SIMD_U8_MAX_BUF || sp.kind == SIMD_U8_MIN_BUF || isU8Vec3
       if isU8BufOp {
         emitNoOverlap(buf, sp.arrASlot, sp.arrBSlot, nI32, 0)
@@ -1937,11 +1972,11 @@ impl {
             srcRU = isU8Vec3 ? pC : pB
             buf.push(32); pushUleb(buf, srcLU); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB)
             buf.push(32); pushUleb(buf, srcRU); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB)
-            if sp.kind == SIMD_U8_AND_BUF { buf.push(253); buf.push(78) }                              // 0x4E v128.and
-            else if sp.kind == SIMD_U8_OR_BUF { buf.push(253); buf.push(80) }                          // 0x50 v128.or
+            if sp.kind == SIMD_U8_AND_BUF || sp.kind == SIMD_U8_VEC3_AND { buf.push(253); buf.push(78) }      // 0x4E v128.and
+            else if sp.kind == SIMD_U8_OR_BUF || sp.kind == SIMD_U8_VEC3_OR { buf.push(253); buf.push(80) }   // 0x50 v128.or
             else if sp.kind == SIMD_U8_MAX_BUF || sp.kind == SIMD_U8_VEC3_MAX { buf.push(253); buf.push(121) } // 0x79 i8x16.max_u
             else if sp.kind == SIMD_U8_MIN_BUF || sp.kind == SIMD_U8_VEC3_MIN { buf.push(253); buf.push(119) } // 0x77 i8x16.min_u
-            else { buf.push(253); buf.push(81) }                                                       // 0x51 v128.xor
+            else { buf.push(253); buf.push(81) }                                                               // 0x51 v128.xor
           }
           buf.push(253); buf.push(11); buf.push(0); pushUleb(buf, offB) // v128.store align=0
         }
@@ -1996,7 +2031,9 @@ impl {
     isF32CountCmp = sp.kind >= SIMD_F32_COUNT_LT && sp.kind <= SIMD_F32_COUNT_GE
     isI32RangeClamp = sp.kind == SIMD_I32_COUNT_RANGE || sp.kind == SIMD_I32_CLAMP
     isMm4 = sp.kind >= SIMD_I32_MAX_BUF && sp.kind <= SIMD_F32_VEC3_MIN
-    isI32Wide = (sp.kind >= SIMD_I32_FILL && sp.kind <= SIMD_I32_VEC3_MUL) || sp.kind == SIMD_I32_ADD_SCALAR || (sp.kind >= SIMD_I32_AND && sp.kind <= SIMD_I32_MIN8) || isF32Native || isI32Unary || isI32Shift || isI32EqOp || isF32CountCmp || isI32RangeClamp || isMm4
+    isI32Bit3 = sp.kind == SIMD_I32_VEC3_AND || sp.kind == SIMD_I32_VEC3_OR
+    isF32Search = sp.kind == SIMD_F32_EQ_BUF || sp.kind == SIMD_F32_INDEXOF
+    isI32Wide = (sp.kind >= SIMD_I32_FILL && sp.kind <= SIMD_I32_VEC3_MUL) || sp.kind == SIMD_I32_ADD_SCALAR || (sp.kind >= SIMD_I32_AND && sp.kind <= SIMD_I32_MIN8) || isF32Native || isI32Unary || isI32Shift || isI32EqOp || isF32CountCmp || isI32RangeClamp || isMm4 || isI32Bit3 || isF32Search
     if isI32Wide {
       isFill4 = sp.kind == SIMD_I32_FILL || sp.kind == SIMD_F32_FILL
       isScalarOp4 = sp.kind == SIMD_I32_ADD_SCALAR || sp.kind == SIMD_I32_XOR_SCALAR || sp.kind == SIMD_I32_AND_SCALAR || sp.kind == SIMD_I32_OR_SCALAR || sp.kind == SIMD_F32_SCALE
@@ -2005,7 +2042,7 @@ impl {
       isF32OutOfPlace = isF32Unary && sp.arrBSlot >= 0 && sp.arrBSlot != sp.arrASlot
       isRed4 = (sp.kind >= SIMD_I32_SUM8 && sp.kind <= SIMD_I32_MIN8) || isF32Red
       isSplat4 = isFill4 || isScalarOp4
-      isVec3I32 = (sp.kind >= SIMD_I32_VEC3_ADD && sp.kind <= SIMD_I32_VEC3_MUL) || sp.kind == SIMD_F32_VEC3_MUL || sp.kind == SIMD_I32_VEC3_MAX || sp.kind == SIMD_I32_VEC3_MIN || sp.kind == SIMD_F32_VEC3_MAX || sp.kind == SIMD_F32_VEC3_MIN
+      isVec3I32 = (sp.kind >= SIMD_I32_VEC3_ADD && sp.kind <= SIMD_I32_VEC3_MUL) || sp.kind == SIMD_F32_VEC3_MUL || sp.kind == SIMD_I32_VEC3_MAX || sp.kind == SIMD_I32_VEC3_MIN || sp.kind == SIMD_F32_VEC3_MAX || sp.kind == SIMD_F32_VEC3_MIN || isI32Bit3
       buf.push(32); pushUleb(buf, sp.idxSlot); emitToI32(buf); buf.push(33); pushUleb(buf, kI32)
       emitExpr(ast, tbl, plan, fnIdx, sp.boundNode, buf, tmpSlot, tmpAddrSlot)
       buf.push(34); pushUleb(buf, tmpSlot); emitToI32(buf); buf.push(33); pushUleb(buf, nI32)
@@ -2050,8 +2087,8 @@ impl {
         buf.push(32); pushUleb(buf, tmpSlot + 1); buf.push(32); pushUleb(buf, tmpSlot + 1); buf.push(98)
         buf.push(114); buf.push(113)
       }
-      if sp.kind == SIMD_F32_SCALE || isF32CountCmp {
-        // Guard exact f32-representable scale/threshold (or NaN) for 0-ULP bit-exact f32x4 ops!
+      if sp.kind == SIMD_F32_SCALE || isF32CountCmp || sp.kind == SIMD_F32_INDEXOF {
+        // Guard exact f32-representable scale/threshold/target (or NaN) for 0-ULP bit-exact f32x4 ops!
         emitExpr(ast, tbl, plan, fnIdx, sp.valNode, buf, tmpSlot, tmpAddrSlot)
         buf.push(34); pushUleb(buf, tmpSlot); buf.push(182); buf.push(187)
         buf.push(32); pushUleb(buf, tmpSlot); buf.push(97)
@@ -2071,7 +2108,7 @@ impl {
           buf.push(32); pushUleb(buf, pB); buf.push(32); pushUleb(buf, pC); buf.push(76); buf.push(113) // pB <= pC
         }
       }
-      if (!isSplat4 && !isRed4 && !isF32Unary && !isI32Shift && !isI32EqOp && !isF32CountCmp && !isI32RangeClamp) || isF32OutOfPlace {
+      if (!isSplat4 && !isRed4 && !isF32Unary && !isI32Shift && !isI32EqOp && !isF32CountCmp && !isI32RangeClamp && !isF32Search) || isF32OutOfPlace {
         emitNoOverlap(buf, sp.arrASlot, sp.arrBSlot, nI32, 2)
         if isVec3I32 {
           emitNoOverlap(buf, sp.arrASlot, sp.accSlot, nI32, 2)
@@ -2253,16 +2290,21 @@ impl {
         buf.push(32); pushUleb(buf, sp.accSlot)
         buf.push(32); pushUleb(buf, pB); buf.push(184); buf.push(160) // f64.convert_i32_u + f64.add
         buf.push(33); pushUleb(buf, sp.accSlot)
-      } else if sp.kind == SIMD_I32_INDEXOF {
-        // Early-exit 8-elem/iter Int32Array search: i32x4.eq -> i32x4.bitmask -> if != 0 return kI32 + off + ctz(mask)
-        buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(17); buf.push(33); pushUleb(buf, acc0)
-        buf.push(3); buf.push(64) // loop void (8 i32s = 32 bytes/iter)
+      } else if sp.kind == SIMD_I32_INDEXOF || sp.kind == SIMD_F32_INDEXOF {
+        // Early-exit 8-elem/iter Int32Array/Float32Array search: eq -> i32x4.bitmask -> if != 0 return kI32 + off + ctz(mask)
+        if sp.kind == SIMD_F32_INDEXOF {
+          buf.push(32); pushUleb(buf, tmpSlot); buf.push(182); buf.push(253); buf.push(19); buf.push(33); pushUleb(buf, acc0) // f32x4.splat
+        } else {
+          buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(17); buf.push(33); pushUleb(buf, acc0) // i32x4.splat
+        }
+        eqOp4 = sp.kind == SIMD_F32_INDEXOF ? 65 : 55 // 0x41 f32x4.eq / 0x37 i32x4.eq
+        buf.push(3); buf.push(64) // loop void (8 elems = 32 bytes/iter)
         for u in 0..2 {
           offB = u == 0 ? 0 : 16
           laneOff = u == 0 ? 0 : 4
           buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(2); pushUleb(buf, offB)
           buf.push(32); pushUleb(buf, acc0)
-          buf.push(253); buf.push(55)               // 0x37 i32x4.eq
+          buf.push(253); buf.push(eqOp4)            // eq
           buf.push(253); buf.push(164); buf.push(1) // 0xA4 i32x4.bitmask
           buf.push(34); pushUleb(buf, pB)           // tee mask
           buf.push(4); buf.push(64)                 // if mask != 0
@@ -2276,18 +2318,19 @@ impl {
         buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(8); buf.push(106); buf.push(34); pushUleb(buf, kI32)
         buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(13); buf.push(0)
         buf.push(11) // end loop
-      } else if sp.kind == SIMD_I32_EQ_BUF {
-        // Early-exit 8-elem/iter 1-branch Int32Array equality: v128.and(eq0, eq1) -> i32x4.all_true
+      } else if sp.kind == SIMD_I32_EQ_BUF || sp.kind == SIMD_F32_EQ_BUF {
+        // Early-exit 8-elem/iter 1-branch Int32Array/Float32Array equality: v128.and(eq0, eq1) -> i32x4.all_true
+        eqOpB4 = sp.kind == SIMD_F32_EQ_BUF ? 65 : 55 // 0x41 f32x4.eq / 0x37 i32x4.eq
         buf.push(32); pushUleb(buf, sp.arrBSlot)
         buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(2); buf.push(116); buf.push(106)
         buf.push(33); pushUleb(buf, pB)
-        buf.push(3); buf.push(64) // loop void (8 i32s = 32 bytes/iter)
+        buf.push(3); buf.push(64) // loop void (8 elems = 32 bytes/iter)
         buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(2); buf.push(0)
         buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(0); buf.push(2); buf.push(0)
-        buf.push(253); buf.push(55) // i32x4.eq chunk 0
+        buf.push(253); buf.push(eqOpB4) // eq chunk 0
         buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(2); buf.push(16)
         buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(0); buf.push(2); buf.push(16)
-        buf.push(253); buf.push(55) // i32x4.eq chunk 1
+        buf.push(253); buf.push(eqOpB4) // eq chunk 1
         buf.push(253); buf.push(78)               // 0x4E v128.and
         buf.push(253); buf.push(163); buf.push(1) // 0xA3 i32x4.all_true
         buf.push(69)                              // i32.eqz
@@ -2444,8 +2487,8 @@ impl {
             else if sp.kind == SIMD_I32_ADD || sp.kind == SIMD_I32_VEC3_ADD { buf.push(253); buf.push(174); buf.push(1) }  // 0xAE i32x4.add
             else if sp.kind == SIMD_I32_SUB || sp.kind == SIMD_I32_VEC3_SUB { buf.push(253); buf.push(177); buf.push(1) } // 0xB1 i32x4.sub
             else if sp.kind == SIMD_I32_MUL || sp.kind == SIMD_I32_VEC3_MUL { buf.push(253); buf.push(181); buf.push(1) } // 0xB5 i32x4.mul
-            else if sp.kind == SIMD_I32_AND { buf.push(253); buf.push(78) }                                               // 0x4E v128.and
-            else if sp.kind == SIMD_I32_OR { buf.push(253); buf.push(80) }                                                // 0x50 v128.or
+            else if sp.kind == SIMD_I32_AND || sp.kind == SIMD_I32_VEC3_AND { buf.push(253); buf.push(78) } // 0x4E v128.and
+            else if sp.kind == SIMD_I32_OR || sp.kind == SIMD_I32_VEC3_OR { buf.push(253); buf.push(80) }   // 0x50 v128.or
             else { buf.push(253); buf.push(81) }                                                                          // 0x51 v128.xor
           }
           buf.push(253); buf.push(11); buf.push(2); pushUleb(buf, offB) // v128.store align=2
@@ -2519,7 +2562,7 @@ impl {
     buf.push(32); pushUleb(buf, sp.arrASlot)
     buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(shift); buf.push(116)
     buf.push(106); buf.push(33); pushUleb(buf, pA)
-    needsB = sp.kind == SIMD_DOT || sp.kind == SIMD_L2_DIST || sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_ADD || sp.kind == SIMD_VEC_SUB || sp.kind == SIMD_VEC_DIV || sp.kind == SIMD_COPY_F64 || isVec3F || isF64OutOfPlace || isF64MmBuf
+    needsB = sp.kind == SIMD_DOT || sp.kind == SIMD_L2_DIST || sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_ADD || sp.kind == SIMD_VEC_SUB || sp.kind == SIMD_VEC_DIV || sp.kind == SIMD_COPY_F64 || isVec3F || isF64OutOfPlace || isF64MmBuf || sp.kind == SIMD_F64_EQ_BUF
     if needsB {
       buf.push(32); pushUleb(buf, sp.arrBSlot)
       buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(shift); buf.push(116)
@@ -2661,6 +2704,51 @@ impl {
       buf.push(32); pushUleb(buf, sp.accSlot)
       buf.push(32); pushUleb(buf, pB); buf.push(184); buf.push(160) // f64.convert_i32_u + f64.add
       buf.push(33); pushUleb(buf, sp.accSlot)
+    } else if sp.kind == SIMD_F64_INDEXOF {
+      // Early-exit 4-double/iter (32B/iter) Float64Array search: f64x2.eq -> i64x2.bitmask -> if != 0 return kI32 + off + ctz(mask)
+      emitExpr(ast, tbl, plan, fnIdx, sp.valNode, buf, tmpSlot, tmpAddrSlot)
+      buf.push(253); buf.push(20); buf.push(33); pushUleb(buf, acc0) // f64x2.splat(target)
+      buf.push(3); buf.push(64) // loop void (4 doubles = 32 bytes/iter)
+      for u in 0..2 {
+        offB = u == 0 ? 0 : 16
+        laneOff = u == 0 ? 0 : 2
+        buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(3); pushUleb(buf, offB)
+        buf.push(32); pushUleb(buf, acc0)
+        buf.push(253); buf.push(71)               // 0x47 f64x2.eq
+        buf.push(253); buf.push(196); buf.push(1) // 0xC4 i64x2.bitmask
+        buf.push(34); pushUleb(buf, pB)           // tee mask
+        buf.push(4); buf.push(64)                 // if mask != 0
+        buf.push(32); pushUleb(buf, kI32)
+        if laneOff > 0 { buf.push(65); buf.push(laneOff); buf.push(106) }
+        buf.push(32); pushUleb(buf, pB); buf.push(104) // i32.ctz
+        buf.push(106); buf.push(184); buf.push(15)     // i32.add + f64.convert_i32_u + return
+        buf.push(11)                                   // end if
+      }
+      buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pA)
+      buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(4); buf.push(106); buf.push(34); pushUleb(buf, kI32)
+      buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(13); buf.push(0)
+      buf.push(11) // end loop
+    } else if sp.kind == SIMD_F64_EQ_BUF {
+      // Early-exit 4-double/iter (32B/iter) 1-branch Float64Array equality: v128.and(eq0, eq1) -> i64x2.all_true
+      buf.push(3); buf.push(64) // loop void (4 doubles = 32 bytes/iter)
+      buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(3); buf.push(0)
+      buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(0); buf.push(3); buf.push(0)
+      buf.push(253); buf.push(71) // f64x2.eq chunk 0
+      buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(3); buf.push(16)
+      buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(0); buf.push(3); buf.push(16)
+      buf.push(253); buf.push(71) // f64x2.eq chunk 1
+      buf.push(253); buf.push(78)               // 0x4E v128.and
+      buf.push(253); buf.push(195); buf.push(1) // 0xC3 i64x2.all_true
+      buf.push(69)                              // i32.eqz
+      buf.push(4); buf.push(64)                 // if mismatch
+      emitExpr(ast, tbl, plan, fnIdx, sp.valNode, buf, tmpSlot, tmpAddrSlot)
+      buf.push(15)                              // return
+      buf.push(11)                              // end if
+      buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pA)
+      buf.push(32); pushUleb(buf, pB); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pB)
+      buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(4); buf.push(106); buf.push(34); pushUleb(buf, kI32)
+      buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(13); buf.push(0)
+      buf.push(11) // end loop
     } else {
       isMinMax = sp.kind == SIMD_MAX || sp.kind == SIMD_MIN || sp.kind == SIMD_PMAX || sp.kind == SIMD_PMIN
       vecReduceOp = 240 // f64x2.add

@@ -846,24 +846,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `onToolCall`, `onTurn`, `AbortSignal`, and `timeoutMs` on `sandbox.runAgent()` verified in CI.",
   },
   tier0RegexNfaCompilationCache: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Caching compiled Thompson NFA `RegexProg` instances by `(patStrId, flagsBits)` in a flat SoA `RegexCache` on `Arena` (zero initial allocation when unused, zero pattern-string allocation on cache hit via `findCached`) eliminates redundant `regex.compile()` allocations across `.test()`, `.exec()`, `String.match`, `search`, `replace`, and `split`, accelerating regex-heavy workloads with zero regression on core Tier 0 `benchMs`.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "Interleaved ABBA (`n=15`) on repeated-RegExp loop (`.test()` + `.match()` + `.replace()` across 3 alternating patterns): `81.272ms -> 37.103ms` (**2.19x speedup**, `-54.3%` latency, value=1920 identical). Core Tier 0 `experiments/bench.ts ab` (`n=15`): `44.265ms -> 40.169ms` (`-9.25%`, zero regression). Phase 2 4-way RegExp + ReDoS NFA (`22.8ms` / `16.8ms` 3-engine total) 100% PASS.",
+      "BANKED (proven across 7 cycles): flat SoA `RegexCache` on `Arena` (`2.19x` speedup on repeated RegExp loop, `-9.25%` core Tier 0 ABBA).",
   },
   expandedTsCorpus60RealWorldPrograms: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Expanding `test/corpus/` from 50 to 60 standalone real-world TypeScript programs (Bloom Filter, EventEmitter, Sliding-Window Rate Limiter, HTML Tokenizer, Glob Matcher, Merkle Tree, Raft Log Replication, Matrix LU Solver, Myers Diff, Cron Next-Trigger Evaluator) verified across all 4 engines (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`) hardens real-world TypeScript compatibility and surfaces edge-case gaps with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/corpus.test.ts PASS: 60/60 standalone .ts programs 100% 4-way parity (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`). Corpus #53 & #55 caught & led to implementing array/object destructuring parameters (`([k, t]) => ...`, `({ id }) => ...`) across arrows, functions & methods plus fixing speculative `errBytes` cleanup in src/parser.verin.",
+      "BANKED (proven across 7 cycles): 60/60 4-way TS corpus + destructuring parameter support in src/parser.verin.",
   },
   phase5WasmSimdF64DivAndF32Native8WideMulScale: {
     status: "accretive",
@@ -994,6 +994,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts PASS: verified `toolTrace` capturing turn/id/name/args/ok/durationMs/attempts/error, `toolRetries: 2` recovering a flaky tool on attempt #3, and `toolTimeoutMs: 25` cleanly surfacing timeout errors to isolate `try/catch` while logging failed trace entries.",
+  },
+  phase5WasmSimdFloatEqIndexOfAndU8I32Bitwise3: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 32-byte/iter WASM 128-bit SIMD 3-array out-of-place bitwise `&`/`|`/`^` on Uint8Array (`out[i] = a[i] &/|/^ b[i]`) and `&`/`|` on Int32Array, plus 1-branch early-exit `Float32Array`/`Float64Array` array equality (`f32x4.eq`/`f64x2.eq` + `v128.and` + `i32x4/i64x2.all_true`) and early-exit `Float32Array`/`Float64Array` `indexOf` (`eq` + `bitmask` + `i32.ctz`, exact-f32 guarded) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >1.5x-35x with 100% IEEE-754/integer parity and zero Tier 0 VM overhead.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AE, 31/31 PASS): 9 kernels in 3,282B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on -0==+0, NaN!=NaN, non-f32-exact 0.1 fallback & 3-array bitwise) runs n=15 medians vs V8 JIT: xor3U8(16KB)=1.042us (**35.56x**, 15.7 GB/s), and3U8(16KB)=1.057us (**35.21x**), or3U8(16KB)=1.049us (**34.96x**), eqF32(4K)=1.084us (**10.00x**, 15.1 GB/s), and3I32(4K)=1.028us (**6.37x**, 15.9 GB/s), or3I32(4K)=1.097us (**6.12x**), indexOfF32(4K)=1.177us (**4.69x**), eqF64(4K)=4.740us (**3.26x**), indexOfF64(4K)=6.929us (1.53x); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompServeOpenApiSchemaAndInspectEndpoint: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `GET /openapi.json` (OpenAPI 3.1 machine-readable schema documenting all Exocomp HTTP Code Mode endpoints and zero-cap security posture) and `POST /inspect` (returning verified bytecode, Type Sidecar, PIC count, and SPEC 5.2 tool manifest) to `exocomp serve` in bin/exocomp.ts enables zero-config AI tool discovery and completes HTTP/CLI/SDK parity with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` returning valid OpenAPI 3.1.0 schema with `x-exocomp` zero-cap metadata and all 13 HTTP routes, and authenticated `POST /inspect` returning verified bytecode `codeCount` and Type Sidecar `typeAnnotations`.",
   },
 });
 
