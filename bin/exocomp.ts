@@ -653,6 +653,20 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
         required: ["snapshot"],
       },
     },
+    {
+      name: "exocomp_batch",
+      description: "Execute multiple TypeScript/JavaScript scripts sequentially in one MCP roundtrip (with optional hybrid Tier 1 WASM AOT).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          scripts: { type: "array", items: { type: "string" }, description: "Array of TypeScript/JavaScript scripts to execute." },
+          hybrid: { type: "boolean", description: "If true, use Tier 1 WASM AOT + cached Tier 0 fallback." },
+          fuel: { type: "integer" },
+          maxMem: { type: "integer" },
+        },
+        required: ["scripts"],
+      },
+    },
   ];
 
   const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\n");
@@ -726,6 +740,15 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
         const resJson = typeof a.results === "string" ? a.results : JSON.stringify(a.results ?? []);
         payload = eng.resumeJs(String(a.snapshot ?? ""), resJson, fuel, maxMem);
         isError = payload.status !== "completed" && payload.status !== "suspended";
+      } else if (name === "exocomp_batch") {
+        const scripts = Array.isArray(a.scripts) ? a.scripts.map((s: unknown) => String(s)) : [];
+        const hybrid = Boolean(a.hybrid);
+        const results: any[] = [];
+        for (const s of scripts) {
+          results.push(hybrid ? await evalHybrid(s, fuel, maxMem) : eng.evalJs(s, fuel, maxMem));
+        }
+        payload = { status: "completed", results };
+        isError = false;
       } else {
         send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool '${name}'` } });
         continue;

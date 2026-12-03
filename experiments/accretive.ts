@@ -506,24 +506,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): MCP exocomp_eval_hybrid/dts and `exocomp serve` GET /, POST /eval-hybrid, POST /dts.",
   },
   phase5WasmSimdSaxpyI32AndMathIntrinsics: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Extending WASM 128-bit SIMD in src/aot/wasm_aot.verin to auto-vectorize Int32Array sum reductions (v128.load64_zero + f64x2.convert_low_i32x4_s, 0 overflow up to 2^53) and fused Float64Array SAXPY+L2-norm loops (f64x2.splat + v128.store + f64x2.mul/add), plus adding hardware Math.imul/Math.clz32/Math.sign intrinsics to both WASM and LLVM AOT, beats Node v22 V8 TurboFan JIT by >2x on Int32Array sum & SAXPY while expanding AOT coverage for hashing & ML quantization with zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5I, 9/9 PASS): WASM v128 SIMD sumI32(4096)=1.627us (3.33x FASTER than Node v22 V8 JIT 5.413us), saxpy(4096)=2.019us (3.77x FASTER than V8 JIT 7.617us, with verified sound runtime partial-alias fallback), and Math.imul/Math.clz32/Math.sign 100% bit-identical across WASM, LLVM clang -O3, Tier 0 VM & V8 (861B .wasm); also upgraded AOT ToInt32 to exact mod-2^32 i64 trunc+wrap for unsigned 32-bit constants like 0x9E3779B1.",
+      "BANKED (proven across 7 cycles): WASM v128 SIMD sumI32 3.33x vs V8, saxpy 3.77x vs V8 + Math.imul/clz32/sign & exact mod-2^32 ToInt32.",
   },
   expandedTsCorpus40AndBenchInterleavedAb: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Expanding the standalone TypeScript verification corpus from 32 to 40 real-world AI-agent & systems programs (DAG topo sort, LCS diff, cron matcher, Huffman bitstream, INI/TOML config, k-means clustering, token-bucket limiter, JSON schema coercer) verified 4-way (Safe==Fast==Native==V8) and adding interleaved rep-by-rep A/B benchmarking to experiments/bench.ts raises real-world TS reliability and measurement precision with zero runtime regression.",
     metric: "parityPassRate, dxAxScore",
     evidence:
-      "test/corpus.test.ts PASS: 40/40 standalone .ts programs 100% 4-way parity (Safe==Fast==Native==V8); new corpus program 38-k-means-1d-cluster.ts caught & led to shipping ECMA-262 TypedArray.prototype.fill(val,start?,end?) across all 3 engines. Added counterbalanced ABBA interleaved mode (`experiments/bench.ts ab`, verified A/A p=0.61 in 4s).",
+      "BANKED (proven across 7 cycles): 40/40 standalone .ts corpus 100% 4-way parity + TypedArray.prototype.fill + interleaved ABBA benchmark mode.",
   },
   phase5WasmSimdF32SaxpyVecScaleAddAndReleaseO3: {
     status: "accretive",
@@ -664,6 +664,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `sandbox.dts()`, idempotent `sandbox.close()`, and `exocomp doctor` live `phase5WasmSimd` v128 dot(8)=72 verification check.",
+  },
+  phase5WasmSimdI32VectorAndF32FillKernels: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 8-element/iter (32-byte/iter, 2x-unrolled 4-wide i32x4/f32x4) WASM 128-bit SIMD kernels in src/aot/wasm_aot.verin for Int32Array fill (`i32x4.splat`), add (`i32x4.add`), sub (`i32x4.sub`), xor (`v128.xor`), Math.imul (`i32x4.mul`), and native Float32Array fill (`f32.demote_f64` + `f32x4.splat`) beats Node v22 V8 TurboFan JIT by >5x on 4096-element arrays with 100% bit-exact JS wraparound parity and zero Tier 0 VM bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5P, 16/16 PASS): 8-elem/iter (32B/iter) WASM v128 SIMD (1,962B .wasm for all 6 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096, 32-bit signed overflow wraparound, and partial-alias fallback) runs n=4096 medians: addI32=0.690us (9.61x FASTER than V8 JIT 6.631us, 23.8 GB/s), xorI32=0.719us (8.85x vs V8 6.363us, 22.8 GB/s), imulI32=0.808us (7.71x vs V8 6.228us, 20.3 GB/s), fillI32=0.439us (7.43x vs V8 3.260us, 37.3 GB/s), fillF32=0.433us (7.23x vs V8 3.131us, 37.8 GB/s), subI32=0.900us (6.95x vs V8 6.255us, 18.2 GB/s); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompSdkCompileKernelAndMcpBatch: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding ergonomic `sandbox.compileKernel(source)` in src/sdk.ts (auto-marshaling JS Float64Array/Float32Array/Int32Array/Uint8Array with zero-copy fast path for WASM-backed views and in-place writeback) plus `exocomp_batch` in `exocomp --mcp` (9 MCP tools, 100% transport parity across --stdio, --mcp, and serve) significantly reduces embedding boilerplate and completes agent transport parity with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `sandbox.compileKernel()` with plain JS TypedArrays, in-place writeback, self-aliasing (`addI32(x, x, n)`), and zero-copy WASM-backed views, plus `exocomp_batch` on `exocomp --mcp` (9 MCP tools, full parity across --stdio, --mcp, and serve).",
   },
 });
 

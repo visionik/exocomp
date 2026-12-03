@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 15 | `true` |
-| **Banked** (folded into core) | 34 | core |
+| **Banked** (folded into core) | 36 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 11 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5WasmSimdSaxpyI32AndMathIntrinsics` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5I, 9/9 PASS): WASM v128 SIMD sumI32(4096)=1.627us (3.33x FASTER than Node v22 V8 JIT 5.413us), saxpy(4096)=2.019us (3.77x FASTER than V8 JIT 7.617us, with verified sound runtime partial-alias fallback), and Math.imul/Math.clz32/Math.sign 100% bit-identical across WASM, LLVM clang -O3, Tier 0 VM & V8 (861B .wasm); also upgraded AOT ToInt32 to exact mod-2^32 i64 trunc+wrap for unsigned 32-bit constants like 0x9E3779B1. |
-| `expandedTsCorpus40AndBenchInterleavedAb` | parityPassRate, dxAxScore | test/corpus.test.ts PASS: 40/40 standalone .ts programs 100% 4-way parity (Safe==Fast==Native==V8); new corpus program 38-k-means-1d-cluster.ts caught & led to shipping ECMA-262 TypedArray.prototype.fill(val,start?,end?) across all 3 engines. Added counterbalanced ABBA interleaved mode (`experiments/bench.ts ab`, verified A/A p=0.61 in 4s). |
 | `phase5WasmSimdF32SaxpyVecScaleAddAndReleaseO3` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5J, 10/10 PASS): WASM v128 SIMD (1,037B .wasm, bit-exact even on non-dyadic f32 values) runs saxpyF32(4096)=2.600us (4.32x FASTER than V8 JIT 11.239us), vecAddF64(4096)=2.051us (3.50x FASTER than V8 7.173us), vecScaleF32(4096)=1.683us (4.37x FASTER than V8 7.362us). Paired n=15 native audit (.accretive/runs/native-fast-o2.json vs native-release-o3.json): LLVM Native -O3 cuts 8-workload TS suite 14.85->13.01ms (-12.41%, paired p=0.0217, Welch p=0.0039, CI95 [-3.37,-0.31]ms, p95Us -16.5%, parity 100% — 4.18x faster than Phase 1 Native & 1.36x faster than Node v22 cold TS 17.70ms); promoted scripts/build-dist.ts default profile to release (-O3). |
 | `exocompSdkBatchStatsAndCliWatch` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified sandbox.evalBatch({ hybrid: true }), sandbox.stats() telemetry, and live file-edit re-evaluation in `exocomp watch <file.ts> --aot --json` (fixing fs.watch attach-before-first-eval race). |
 | `phase5WasmSimdMaxMinAndFillKernels` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5K, 11/11 PASS): WASM v128 SIMD (878B .wasm, Safe==Fast byte-identical, exact NaN semantics verified for both Math.max and if-branch) runs maxBranchF64(4096)=1.892us (3.22x FASTER than V8 JIT 6.094us), maxI32(4096)=1.654us (3.02x FASTER than V8 4.995us), and fillF64(4096)=1.163us (3.37x FASTER than V8 3.919us); zero edits to Tier 0 VM/arena/IR. |
@@ -43,8 +41,10 @@
 | `exocompServeBatchAndMcpSnapshotResume` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified 8 MCP tools (including exocomp_snapshot & exocomp_resume multi-turn EXOC checkpoint -> value=42) and `exocomp serve` POST /batch with hybrid Tier 1 AOT (200 OK). |
 | `phase5WasmSimdU8MemchrAndMemcmpEq` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5O, 15/15 PASS): 32B/iter early-exit WASM v128 SIMD (612B .wasm, Safe==Fast byte-identical, verified across lane edges 0..16383 & out-of-range targets -1/256) runs 16KB indexOfByte=0.880us (35.31x FASTER than V8 JIT 31.07us, 18.6 GB/s!) and 1-branch bytesEqual=1.121us (34.29x FASTER than V8 38.44us, 14.6 GB/s!); zero edits to Tier 0 VM/arena/IR. |
 | `exocompSdkDtsAndDoctorSimdProbe` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `sandbox.dts()`, idempotent `sandbox.close()`, and `exocomp doctor` live `phase5WasmSimd` v128 dot(8)=72 verification check. |
+| `phase5WasmSimdI32VectorAndF32FillKernels` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5P, 16/16 PASS): 8-elem/iter (32B/iter) WASM v128 SIMD (1,962B .wasm for all 6 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096, 32-bit signed overflow wraparound, and partial-alias fallback) runs n=4096 medians: addI32=0.690us (9.61x FASTER than V8 JIT 6.631us, 23.8 GB/s), xorI32=0.719us (8.85x vs V8 6.363us, 22.8 GB/s), imulI32=0.808us (7.71x vs V8 6.228us, 20.3 GB/s), fillI32=0.439us (7.43x vs V8 3.260us, 37.3 GB/s), fillF32=0.433us (7.23x vs V8 3.131us, 37.8 GB/s), subI32=0.900us (6.95x vs V8 6.255us, 18.2 GB/s); zero edits to Tier 0 VM/arena/IR. |
+| `exocompSdkCompileKernelAndMcpBatch` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `sandbox.compileKernel()` with plain JS TypedArrays, in-place writeback, self-aliasing (`addI32(x, x, n)`), and zero-copy WASM-backed views, plus `exocomp_batch` on `exocomp --mcp` (9 MCP tools, full parity across --stdio, --mcp, and serve). |
 
-## Banked (Permanent Core) (34)
+## Banked (Permanent Core) (36)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -82,6 +82,8 @@
 | `benchInterleavedProfileAndNativeO2Audit` | benchMs, parityPassRate | BANKED (proven across 7 cycles): LLVM Native -O2 19.01->14.85ms (-21.89%, p=0.00001; later -O3 13.01ms) + guarded bench.ts CLI entrypoint. |
 | `phase5WasmSimdVectorKernelsAndHybridCache` | benchMs, parityPassRate | BANKED (proven across 7 cycles): WASM v128 f64x2 SIMD dotF64(4096) 5.4x-8.3x faster than V8 JIT (20,000x+ over Tier 0 VM) + cached evalHybrid() 29.7x faster. |
 | `exocompMcpHybridDtsAndServeDiscovery` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): MCP exocomp_eval_hybrid/dts and `exocomp serve` GET /, POST /eval-hybrid, POST /dts. |
+| `phase5WasmSimdSaxpyI32AndMathIntrinsics` | benchMs, parityPassRate | BANKED (proven across 7 cycles): WASM v128 SIMD sumI32 3.33x vs V8, saxpy 3.77x vs V8 + Math.imul/clz32/sign & exact mod-2^32 ToInt32. |
+| `expandedTsCorpus40AndBenchInterleavedAb` | parityPassRate, dxAxScore | BANKED (proven across 7 cycles): 40/40 standalone .ts corpus 100% 4-way parity + TypedArray.prototype.fill + interleaved ABBA benchmark mode. |
 
 ## Open Bets (Opt-in) (0)
 

@@ -63,6 +63,15 @@ export interface WasmAotInstance {
   resetAlloc(): void;
 }
 
+export type KernelArg = number | Float64Array | Float32Array | Int32Array | Uint8Array;
+
+export interface CompiledKernel extends WasmAotInstance {
+  /** Auto-marshaled JS functions accepting native TypedArrays & numbers (zero-copy for WASM-backed views). */
+  fns: Record<string, (...args: KernelArg[]) => number>;
+  /** Call an exported kernel function by name with native TypedArrays or numbers. */
+  call(name: string, ...args: KernelArg[]): number;
+}
+
 export interface HybridEvalResult extends ExocompEnvelope {
   tier: 0 | 1;
   aotBytes?: number;
@@ -92,6 +101,8 @@ export interface ExocompSandbox {
   inspect(code: string): any;
   aot(code: string, target?: "wasm" | "llvm"): any;
   instantiateWasmAot(code: string): Promise<WasmAotInstance>;
+  /** Compile a TypeScript numeric/SIMD kernel and wrap exports with automatic TypedArray marshaling. */
+  compileKernel(code: string): Promise<CompiledKernel>;
   snapshot(code: string, results?: unknown[], opts?: EvalOptions): any;
   resume(snapshotHex: string, results?: unknown[], opts?: EvalOptions): any;
   runAgent(code: string, handlers: Record<string, ToolHandler>, opts?: AgentRunOptions): Promise<AgentRunResult>;
@@ -252,6 +263,22 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
     },
 
     async instantiateWasmAot(code: string): Promise<WasmAotInstance> {
+      const k = await sandbox.compileKernel(code);
+      return {
+        exports: k.exports,
+        memory: k.memory,
+        wasmBytes: k.wasmBytes,
+        exported: k.exported,
+        skipped: k.skipped,
+        allocFloat64: k.allocFloat64,
+        allocFloat32: k.allocFloat32,
+        allocInt32: k.allocInt32,
+        allocUint8: k.allocUint8,
+        resetAlloc: k.resetAlloc,
+      };
+    },
+
+    async compileKernel(code: string): Promise<CompiledKernel> {
       const out = eng.aotCompileJs(code, "wasm");
       if (out.status !== "completed" || typeof out.wasmHex !== "string") {
         throw new Error(`Exocomp AOT failed [${out.kind ?? "Error"}]: ${out.message ?? "unknown error"}`);
@@ -259,26 +286,97 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
       const bytes = new Uint8Array(Buffer.from(out.wasmHex, "hex"));
       const { instance } = await WebAssembly.instantiate(bytes);
       const rawExp = instance.exports as Record<string, unknown>;
-      const fns: Record<string, (...args: number[]) => number> = {};
+      const fnsRaw: Record<string, (...args: number[]) => number> = {};
       let memory: WebAssembly.Memory | undefined;
       for (const [k, v] of Object.entries(rawExp)) {
         if (v instanceof WebAssembly.Memory) memory = v;
-        else if (typeof v === "function") fns[k] = v as (...args: number[]) => number;
+        else if (typeof v === "function") fnsRaw[k] = v as (...args: number[]) => number;
       }
       let bumpPtr = 0;
-      const reserveBytes = (byteLen: number): number => {
+      const ensureCapacity = (needed: number) => {
         if (!memory) throw new Error("This WASM AOT module does not export linear memory");
+        if (needed > memory.buffer.byteLength) {
+          memory.grow(Math.ceil((needed - memory.buffer.byteLength) / 65536));
+        }
+      };
+      const reserveBytes = (byteLen: number): number => {
         const aligned = (bumpPtr + 15) & ~15;
         const needed = aligned + byteLen;
-        if (needed > memory.buffer.byteLength) {
-          const extraPages = Math.ceil((needed - memory.buffer.byteLength) / 65536);
-          memory.grow(extraPages);
-        }
+        ensureCapacity(needed);
         bumpPtr = needed;
         return aligned;
       };
+
+      const wrapped: Record<string, (...args: KernelArg[]) => number> = {};
+      for (const [name, rawFn] of Object.entries(fnsRaw)) {
+        wrapped[name] = (...args: KernelArg[]): number => {
+          let hasTypedArr = false;
+          for (let i = 0; i < args.length; i++) {
+            if (typeof args[i] !== "number") {
+              hasTypedArr = true;
+              break;
+            }
+          }
+          if (!hasTypedArr) return rawFn(...(args as number[]));
+          if (!memory) throw new Error(`Kernel '${name}' received a TypedArray but WASM module exports no memory`);
+
+          const wasmArgs: number[] = new Array(args.length);
+          let needExternalBytes = 0;
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (typeof a === "number") {
+              wasmArgs[i] = a;
+            } else if (a.buffer === memory.buffer) {
+              wasmArgs[i] = a.byteOffset;
+            } else {
+              needExternalBytes += (a.byteLength + 15) & ~15;
+            }
+          }
+          if (needExternalBytes === 0) return rawFn(...wasmArgs);
+
+          const savedBump = bumpPtr;
+          try {
+            ensureCapacity(((bumpPtr + 15) & ~15) + needExternalBytes);
+            const copied: Array<{ src: ArrayBufferView; ptr: number }> = [];
+            const seen = new Map<ArrayBufferView, number>();
+            for (let i = 0; i < args.length; i++) {
+              const a = args[i];
+              if (typeof a !== "number" && a.buffer !== memory.buffer) {
+                const prev = seen.get(a);
+                if (prev !== undefined) {
+                  wasmArgs[i] = prev;
+                } else {
+                  const ptr = reserveBytes(a.byteLength);
+                  new Uint8Array(memory.buffer, ptr, a.byteLength).set(
+                    new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
+                  );
+                  wasmArgs[i] = ptr;
+                  seen.set(a, ptr);
+                  copied.push({ src: a, ptr });
+                }
+              }
+            }
+            const res = rawFn(...wasmArgs);
+            for (const c of copied) {
+              new Uint8Array(c.src.buffer, c.src.byteOffset, c.src.byteLength).set(
+                new Uint8Array(memory.buffer, c.ptr, c.src.byteLength),
+              );
+            }
+            return res;
+          } finally {
+            bumpPtr = savedBump;
+          }
+        };
+      }
+
       return {
-        exports: fns,
+        exports: fnsRaw,
+        fns: wrapped,
+        call(name: string, ...args: KernelArg[]): number {
+          const fn = wrapped[name];
+          if (!fn) throw new Error(`Unknown exported kernel function '${name}'`);
+          return fn(...args);
+        },
         memory,
         wasmBytes: bytes,
         exported: out.exported ?? [],

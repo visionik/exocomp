@@ -156,11 +156,42 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     assert.equal(ex2.nearest, "docB");
     assert.equal(ex2.distB, 24);
 
-    // 9. SDK `sandbox.dts()` ambient tool declaration generator + idempotent close
+    // 9. SDK `sandbox.dts()` ambient tool declaration generator
     const dtsRes = sb.dts("const a = await tools.search.vector('q'); return a;");
     assert.equal(dtsRes.status, "completed");
     assert.deepEqual(dtsRes.tools, ["search.vector"]);
     assert.match(dtsRes.dts, /readonly vector:/);
+
+    // 10. SDK `sandbox.compileKernel()` auto-marshaling JS TypedArrays + in-place writeback + self-alias + zero-copy
+    const kern = await sb.compileKernel(`
+      function dot(a: Float64Array, b: Float64Array, n: number): number {
+        let s: number = 0;
+        for (let i: number = 0; i < n; i++) s += a[i] * b[i];
+        return s;
+      }
+      function addI32(y: Int32Array, x: Int32Array, n: number): number {
+        for (let i: number = 0; i < n; i++) y[i] += x[i];
+        return y[n - 1];
+      }
+    `);
+    const jsA = new Float64Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const jsB = new Float64Array([8, 7, 6, 5, 4, 3, 2, 1]);
+    assert.equal(kern.fns.dot(jsA, jsB, 8), 120);
+    assert.equal(kern.call("dot", jsA, jsB, 8), 120);
+    // In-place mutation writeback on plain JS Int32Array
+    const jsY = new Int32Array([10, 20, 30, 40, 50, 60, 70, 80]);
+    const jsX = new Int32Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.equal(kern.fns.addI32(jsY, jsX, 8), 88);
+    assert.deepEqual(Array.from(jsY), [11, 22, 33, 44, 55, 66, 77, 88]);
+    // Self-aliasing on plain JS Int32Array: y[i] += y[i] doubles every element
+    assert.equal(kern.fns.addI32(jsX, jsX, 8), 16);
+    assert.deepEqual(Array.from(jsX), [2, 4, 6, 8, 10, 12, 14, 16]);
+    // Zero-copy path when passed WASM-backed views from allocFloat64
+    const zA = kern.allocFloat64([2, 3, 4, 5]);
+    const zB = kern.allocFloat64([10, 10, 10, 10]);
+    assert.equal(kern.fns.dot(zA.view, zB.view, 4), 140);
+
+    // Idempotent close
     sb.close();
   } finally {
     sb.close();
