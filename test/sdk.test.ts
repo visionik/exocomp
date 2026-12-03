@@ -122,6 +122,22 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     assert.ok(st.aotCacheHits >= 1);
     assert.ok(st.aotCacheSize >= 3);
     assert.ok(st.totalFuel > 0);
+
+    // 7. Auto-growing linear-memory TypedArray allocators on WasmAotInstance
+    const vecInst = await sb.instantiateWasmAot(`
+      function l2(a: Float32Array, b: Float32Array, n: number): number {
+        let s: number = 0;
+        for (let i: number = 0; i < n; i++) s += (a[i] - b[i]) * (a[i] - b[i]);
+        return s;
+      }
+    `);
+    const aBuf = vecInst.allocFloat32([1, 2, 3, 4, 5, 6, 7, 8]);
+    const bBuf = vecInst.allocFloat32([2, 4, 6, 8, 10, 12, 14, 16]);
+    assert.equal(vecInst.exports.l2(aBuf.ptr, bBuf.ptr, 8), 204);
+    vecInst.resetAlloc();
+    const cBuf = vecInst.allocFloat64([10, 20]);
+    assert.equal(cBuf.ptr, 0);
+    assert.equal(cBuf.view[1], 20);
   } finally {
     sb.close();
   }

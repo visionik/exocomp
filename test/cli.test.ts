@@ -516,6 +516,29 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(aotBench.bench.parity, true);
     assert.ok(aotBench.bench.speedupVsTier0 > 20, `Expected >20x Tier 1 speedup, got ${aotBench.bench.speedupVsTier0}x`);
 
+    // 20. `--stdio` NDJSON `eval_hybrid` (Tier 1 + cache hit) & `dts` parity with MCP & HTTP serve
+    const stdioLines = execFileSync(process.execPath, [CLI, "--stdio"], {
+      input:
+        JSON.stringify({ id: "h1", op: "eval_hybrid", code: "let s: number = 0; for (let i: number = 1; i <= 50; i++) s += i; return s;" }) +
+        "\n" +
+        JSON.stringify({ id: "h2", op: "eval_hybrid", code: "let s: number = 0; for (let i: number = 1; i <= 50; i++) s += i; return s;" }) +
+        "\n" +
+        JSON.stringify({ id: "d1", op: "dts", code: "return await tools.ai.embed('hi');" }) +
+        "\n" +
+        JSON.stringify({ id: "q", op: "quit" }) +
+        "\n",
+      encoding: "utf8",
+    })
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.equal(stdioLines[0].envelope.tier, 1);
+    assert.equal(stdioLines[0].envelope.value, 1275);
+    assert.equal(stdioLines[0].envelope.aotCacheHit, false);
+    assert.equal(stdioLines[1].envelope.aotCacheHit, true);
+    assert.deepEqual(stdioLines[2].tools, ["ai.embed"]);
+    assert.match(stdioLines[2].dts, /readonly embed:/);
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {

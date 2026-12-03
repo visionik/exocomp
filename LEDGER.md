@@ -6,9 +6,9 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 15 | `true` |
-| **Banked** (folded into core) | 26 | core |
+| **Banked** (folded into core) | 28 | core |
 | **Open Bets** (testing) | 0 | `false` |
-| **Dilutive** (rejected tombstones) | 9 | `false` |
+| **Dilutive** (rejected tombstones) | 11 | `false` |
 
 ## Unit Economics Scorecard
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `regexNfaPrefilterAndZeroSlotTest` | benchMs, p95EvalUs, parityPassRate | Back-to-back A/B n=15 (warmup=3): 2KB log scan + ReDoS x40 4.627->3.926ms (-15.2%, p<0.0001), 3-engine ReDoS (a+)+b x35 28.63->17.58ms (-38.6%), full 8-workload benchMs 52.15->51.33ms (-1.6%; Fast -1.5%, Native -1.8%, p95Us -3.0%, compileMs +0.2%), parity 100%. |
-| `exocompHttpServeSandboxCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=916.9ms, benchP50=0.868ms): verified `exocomp serve --port 0` endpoints GET /health and POST /eval (200 & 422 ForbiddenConstruct), /snapshot, and /resume end-to-end with caps: none. |
 | `phase5AotUint8AndFloat32Kernels` | benchMs, parityPassRate | test/phase5-aot.test.ts 6/6 PASS: pure-Verin WASM 1.0 AOT (435B .wasm, byte-identical Safe==Fast) achieves 1,942x speedup over Tier 0 VM on Float32Array reluDotF32(256) (6.855ms->0.003530ms) with 100% V8/VM/LLVM clang -O3 parity on both Uint8Array xorChecksumU8 and Float32Array reluDotF32; zero edits to Tier 0 VM/arena/IR. |
 | `exocompEmbeddingSdkAndAgentLoop` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified createExocompSandbox() eval, forbidden-construct rejection, direct instantiateWasmAot() with Float64Array linear memory, 2-turn parallel Promise.all runAgent() loop (3 tool calls, 2 EXOC snapshots), and SPEC 5.2 pre-execution UnauthorizedTool denial. |
 | `aotMainScriptEntryAndHybridTier1Eval` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5G, 7/7 PASS), test/sdk.test.ts (5/5 PASS), test/cli.test.ts (17/17 PASS): guard.analyzeMainScript + __exo_main() in WASM & LLVM AOT + sandbox.evalHybrid() + `exocomp eval/run --aot`. Cold end-to-end (compile+instantiate+run, n=15, warmup=3): fibRec(20) 48.644->0.862ms (56.4x speedup), arithLoop(4000) 4.787->3.710ms (1.3x), sound Tier 0 fallback for dynamic scripts & ForbiddenConstruct compile-time rejection preserved. |
@@ -43,8 +41,10 @@
 | `exocompSdkBatchStatsAndCliWatch` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified sandbox.evalBatch({ hybrid: true }), sandbox.stats() telemetry, and live file-edit re-evaluation in `exocomp watch <file.ts> --aot --json` (fixing fs.watch attach-before-first-eval race). |
 | `phase5WasmSimdMaxMinAndFillKernels` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5K, 11/11 PASS): WASM v128 SIMD (878B .wasm, Safe==Fast byte-identical, exact NaN semantics verified for both Math.max and if-branch) runs maxBranchF64(4096)=1.892us (3.22x FASTER than V8 JIT 6.094us), maxI32(4096)=1.654us (3.02x FASTER than V8 4.995us), and fillF64(4096)=1.163us (3.37x FASTER than V8 3.919us); zero edits to Tier 0 VM/arena/IR. |
 | `exocompAotBenchCliAndHelpRefresh` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp aot -e '...' --bench --iters 5 --json` side-by-side Tier 0 vs Tier 1 WASM AOT vs V8 parity & >20x speedup telemetry, SIMD badges in human output, and refreshed `exocomp --help` covering all 17 commands. |
+| `phase5WasmSimdAiEmbeddingL2DistReluAndVecSub` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5L, 12/12 PASS): WASM v128 SIMD (1,111B .wasm, Safe==Fast byte-identical, exact NaN preservation on ReLU verified) runs 1536-d AI embedding l2DistF32(1536)=0.939us (8.26x FASTER than V8 JIT 7.756us — >1M ops/sec!), reluF32(4096)=1.637us (3.32x FASTER than V8 5.441us), vecSubF64(4096)=2.026us (3.50x FASTER than V8 7.088us); zero edits to Tier 0 VM/arena/IR. |
+| `exocompStdioHybridDtsAndSdkWasmMemAlloc` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `--stdio` NDJSON `eval_hybrid` (Tier 1 + aotCacheHit=true) & `dts` ops and 16-byte-aligned auto-growing `allocFloat32`/`allocFloat64`/`resetAlloc` on `WasmAotInstance`. |
 
-## Banked (Permanent Core) (26)
+## Banked (Permanent Core) (28)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -74,12 +74,14 @@
 | `exocompSnapshotAndResumeCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp snapshot` & `exocomp resume` with EXOC SHA-256 tamper rejection. |
 | `phase5AotTypedArrayKernels` | benchMs, parityPassRate | BANKED (proven across 7 cycles): test/phase5-aot.test.ts PASS: Float64Array & Int32Array linear-memory AOT kernels (now 15,000x-23,943x with SIMD, LLVM -O3 verified, sound fallback). |
 | `exocompSchemaAndAgentDtsCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp dts` generates nested TypeScript `declare const tools` declarations from static SPEC 5.2 tool manifest. |
+| `regexNfaPrefilterAndZeroSlotTest` | benchMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): 2KB log scan + ReDoS x40 -15.2%, 3-engine ReDoS (a+)+b x35 -38.6%, full 8-workload benchMs 52.15->51.33ms (-1.6%), parity 100%. |
+| `exocompHttpServeSandboxCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp serve` local HTTP JSON sandbox with caps: none. |
 
 ## Open Bets (Opt-in) (0)
 
 _None._
 
-## Dilutive (Rejected Tombstones) (9)
+## Dilutive (Rejected Tombstones) (11)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -92,3 +94,5 @@ _None._
 | `vmCallClosureFastPathAndColdOutline` | benchMs, compileMs, p95EvalUs, parityPassRate | REVERTED: adding 3 more `var a: arena.Arena` + 15-array outlined call sites inside the main dispatch loop forced Verin to spill/writeback the 100-field Arena struct across call boundaries, regressing paired n=15 benchMs 52.41->63.79ms (+21.7%, p=0.000011; Fast +21.7%, Native +21.7%) and compileMs 56705->70686ms (+24.7%). Lesson: NEVER add new `var Arena` + multi-array outlined call sites inside vm.executeWithTools. |
 | `irDeadSelfSkipUpvalSmiAndCompactArena` | benchMs, p95EvalUs, parityPassRate | REVERTED: initial Arena cap=128 caused an extra internBuckets rehash on mapSetJson (5.90->7.68ms), and even pure IR/Scope back-to-back A/B (n=15, warmup=3) regressed vs Cycle 10 main (50.67->54.90ms, +8.34%, p=0.000097; Fast +6.8%, Native +11.6%, compileMs +5.2%). Reverted cleanly to keep Cycle 10's 50.67ms record intact. |
 | `zeroAllocBuiltinLookupsAndSinglePassJson` | benchMs, p95EvalUs, parityPassRate | REVERTED: while proxyTraps improved -5.7% (8.90->8.39ms) and compileMs dropped -5.0%..-6.2%, passing `sb: any` into per-byte appendJsonEscapedByte and cross-unit Arena.strEqLit value-copies made overall back-to-back A/B n=15 slightly slower/inconclusive (53.59->54.05ms +0.9% p=0.53; refined 53.86->54.78ms +1.7% p=0.32). Reverted cleanly. |
+| `frontendZeroCrossUnitParserAndScopeDispatch` | benchMs, p95EvalUs, parityPassRate | REVERTED (caught in 11s by counterbalanced interleaved ABBA n=20): overall Fast WASM 40.75->41.08ms (+0.82%, p=0.848, flat), lexerHeavy 9.83->10.30ms (+4.79%). Lesson: passing the 20-field ParseCtx into tokTextIs was heavier than passing TokenStream alone; Verin already scalarizes TokenStream.textIs cleanly. |
+| `compilerProportionalSlabsAndWhitespaceRunSkip` | benchMs, p95EvalUs, parityPassRate | REVERTED (caught in 11s by interleaved ABBA n=20): checkJs moved only -2.28% (-0.29ms) while overall evalJs ABBA was 39.26->41.79ms (+6.46%, p=0.295, non-significant). Over-allocating proportional slabs (n/2 tokens) offset realloc savings; reverted cleanly. |

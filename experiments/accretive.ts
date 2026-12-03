@@ -416,24 +416,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp dts` generates nested TypeScript `declare const tools` declarations from static SPEC 5.2 tool manifest.",
   },
   regexNfaPrefilterAndZeroSlotTest: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding a deterministic first-byte OP_CHAR/OP_CLASS prefilter, O(1) `match op` br_table dispatch, dead tmpSlots removal, and a zero-slot `testWithSteps` fast path for non-global RegExp.prototype.test in src/stdlib/regex.verin cuts regexNfa latency >=35% and ReDoS 3-engine latency >=50% with zero impact on other VM paths.",
     metric: "benchMs, p95EvalUs, parityPassRate",
     evidence:
-      "Back-to-back A/B n=15 (warmup=3): 2KB log scan + ReDoS x40 4.627->3.926ms (-15.2%, p<0.0001), 3-engine ReDoS (a+)+b x35 28.63->17.58ms (-38.6%), full 8-workload benchMs 52.15->51.33ms (-1.6%; Fast -1.5%, Native -1.8%, p95Us -3.0%, compileMs +0.2%), parity 100%.",
+      "BANKED (proven across 7 cycles): 2KB log scan + ReDoS x40 -15.2%, 3-engine ReDoS (a+)+b x35 -38.6%, full 8-workload benchMs 52.15->51.33ms (-1.6%), parity 100%.",
   },
   exocompHttpServeSandboxCli: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Shipping `exocomp serve [--port N] [--host 127.0.0.1]` (zero-dependency HTTP JSON Code Mode sandbox exposing GET /health and POST /eval, /check, /aot, /snapshot, /resume with caps: none) makes Exocomp a drop-in local sandbox microservice for AI agents and multi-language hosts.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=916.9ms, benchP50=0.868ms): verified `exocomp serve --port 0` endpoints GET /health and POST /eval (200 & 422 ForbiddenConstruct), /snapshot, and /resume end-to-end with caps: none.",
+      "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp serve` local HTTP JSON sandbox with caps: none.",
   },
   zeroAllocBuiltinLookupsAndSinglePassJson: {
     status: "dilutive",
@@ -564,6 +564,46 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp aot -e '...' --bench --iters 5 --json` side-by-side Tier 0 vs Tier 1 WASM AOT vs V8 parity & >20x speedup telemetry, SIMD badges in human output, and refreshed `exocomp --help` covering all 17 commands.",
+  },
+  frontendZeroCrossUnitParserAndScopeDispatch: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Eliminating hot cross-unit struct-by-value calls in src/parser.verin (TokenStream.textIs -> in-unit tokTextIs + O(1) first-byte match in checkForbiddenIdent & parseType) and src/scope.verin (AstPool.nameEquals/nameIs -> hoisted in-unit byte comparisons + O(1) first-byte match in lookupGlobal) cuts lexerHeavy by >=15% and reduces overall Tier 0 benchMs across Fast WASM & LLVM Native with zero VM bloat.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "REVERTED (caught in 11s by counterbalanced interleaved ABBA n=20): overall Fast WASM 40.75->41.08ms (+0.82%, p=0.848, flat), lexerHeavy 9.83->10.30ms (+4.79%). Lesson: passing the 20-field ParseCtx into tokTextIs was heavier than passing TokenStream alone; Verin already scalarizes TokenStream.textIs cleanly.",
+  },
+  compilerProportionalSlabsAndWhitespaceRunSkip: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Sizing lexer/parser/IR typed slabs proportionally to input size (eliminating ~60 realloc+memcpy cycles on lexerHeavy while halving initial slab size on small scripts), deferring cold IR exception/finally/tool slabs to cap:0, and skipping runs of ASCII spaces in a tight inner loop inside src/lexer.verin cuts lexerHeavy and compileVerifyMs across Fast WASM & LLVM Native with zero VM bloat.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "REVERTED (caught in 11s by interleaved ABBA n=20): checkJs moved only -2.28% (-0.29ms) while overall evalJs ABBA was 39.26->41.79ms (+6.46%, p=0.295, non-significant). Over-allocating proportional slabs (n/2 tokens) offset realloc savings; reverted cleanly.",
+  },
+  phase5WasmSimdAiEmbeddingL2DistReluAndVecSub: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Extending WASM 128-bit SIMD in src/aot/wasm_aot.verin to auto-vectorize AI vector-search squared L2 distance (`s += (a[i] - b[i]) * (a[i] - b[i])`), in-place ReLU activation (`if (y[i] < 0) y[i] = 0` / `y[i] = Math.max(0, y[i])`), and elementwise vector subtract (`y[i] -= x[i]`) across Float64Array & Float32Array beats Node v22 V8 TurboFan JIT by >3x with 100% parity and zero Tier 0 VM bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5L, 12/12 PASS): WASM v128 SIMD (1,111B .wasm, Safe==Fast byte-identical, exact NaN preservation on ReLU verified) runs 1536-d AI embedding l2DistF32(1536)=0.939us (8.26x FASTER than V8 JIT 7.756us — >1M ops/sec!), reluF32(4096)=1.637us (3.32x FASTER than V8 5.441us), vecSubF64(4096)=2.026us (3.50x FASTER than V8 7.088us); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompStdioHybridDtsAndSdkWasmMemAlloc: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `eval_hybrid` (Tier 1 WASM AOT + cached Tier 0 fallback) and `dts` ops to `--stdio` NDJSON protocol (bringing --stdio, --mcp, and serve to 100% parity) plus ergonomic auto-growing TypedArray linear-memory allocators (`allocFloat64`/`allocFloat32`/`allocInt32`/`allocUint8`/`resetAlloc`) on `WasmAotInstance` in src/sdk.ts improves embedding DX/AX with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `--stdio` NDJSON `eval_hybrid` (Tier 1 + aotCacheHit=true) & `dts` ops and 16-byte-aligned auto-growing `allocFloat32`/`allocFloat64`/`resetAlloc` on `WasmAotInstance`.",
   },
 });
 
