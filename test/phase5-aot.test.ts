@@ -3480,3 +3480,118 @@ return dotOuter(x, y, x.length) + xorU8(b, 90, b.length);
     assert.equal(out.exported.length, 0, `${label} MUST NOT export polymorphic helper`);
   }
 });
+
+test("Phase 5AI: 32-Byte/Iter Uint8Array Image/Pixel SIMD — Saturating Add/Sub, Hardware avgr_u, Branchless absDiff & Wrapping Add/Sub", async () => {
+  const U8_IMG_TS = `
+function brightenU8(y: Uint8Array, delta: number, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.min(255, y[i] + delta);
+  return n > 0 ? y[n - 1] : 0;
+}
+function darkenU8(y: Uint8Array, delta: number, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.max(0, y[i] - delta);
+  return n > 0 ? y[n - 1] : 0;
+}
+function addSatBufU8(y: Uint8Array, x: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.min(255, y[i] + x[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function subSatBufU8(y: Uint8Array, x: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] = Math.max(0, y[i] - x[i]);
+  return n > 0 ? y[n - 1] : 0;
+}
+function addSat3U8(out: Uint8Array, a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.min(255, a[i] + b[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+function subSat3U8(out: Uint8Array, a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.max(0, a[i] - b[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+function blendAvgU8(out: Uint8Array, a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = (a[i] + b[i] + 1) >> 1;
+  return n > 0 ? out[n - 1] : 0;
+}
+function absDiffU8(out: Uint8Array, a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.abs(a[i] - b[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+function addWrapU8(y: Uint8Array, x: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] += x[i];
+  return n > 0 ? y[n - 1] : 0;
+}
+function subWrapU8(y: Uint8Array, x: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) y[i] -= x[i];
+  return n > 0 ? y[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", U8_IMG_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", U8_IMG_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 10);
+  for (const fn of safeOut.exported) {
+    assert.equal(fn.simd, true, `${fn.name} should emit WASM 128-bit SIMD`);
+  }
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  mem.grow(6);
+
+  const offA = 0, offB = 65536, offO = 131072;
+  const u8A = new Uint8Array(mem.buffer, offA, 16384);
+  const u8B = new Uint8Array(mem.buffer, offB, 16384);
+  const u8O = new Uint8Array(mem.buffer, offO, 16384);
+  const edges = [0, 1, 2, 127, 128, 253, 254, 255];
+
+  for (const len of [0, 1, 7, 15, 16, 31, 32, 33, 65]) {
+    for (let i = 0; i < len; i++) {
+      u8A[i] = i < edges.length ? edges[i] : (i * 41) & 255;
+      u8B[i] = i < edges.length ? edges[(edges.length - 1 - i) % edges.length] : ((i * 89) ^ 0x55) & 255;
+    }
+    const oA = new Uint8Array(u8A.subarray(0, len));
+    const oB = new Uint8Array(u8B.subarray(0, len));
+
+    exp.addSat3U8(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8O[i], Math.min(255, oA[i] + oB[i]), `addSat3U8[${len}][${i}]`);
+    exp.subSat3U8(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8O[i], Math.max(0, oA[i] - oB[i]), `subSat3U8[${len}][${i}]`);
+    exp.blendAvgU8(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8O[i], (oA[i] + oB[i] + 1) >> 1, `blendAvgU8[${len}][${i}]`);
+    exp.absDiffU8(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8O[i], Math.abs(oA[i] - oB[i]), `absDiffU8[${len}][${i}]`);
+
+    // 2-buf in-place saturating & wrapping ops
+    u8A.set(oA, 0); exp.addSatBufU8(offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], Math.min(255, oA[i] + oB[i]), `addSatBufU8[${len}][${i}]`);
+    u8A.set(oA, 0); exp.subSatBufU8(offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], Math.max(0, oA[i] - oB[i]), `subSatBufU8[${len}][${i}]`);
+    u8A.set(oA, 0); exp.addWrapU8(offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], (oA[i] + oB[i]) & 255, `addWrapU8[${len}][${i}]`);
+    u8A.set(oA, 0); exp.subWrapU8(offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], (oA[i] - oB[i]) & 255, `subWrapU8[${len}][${i}]`);
+
+    // Scalar brighten/darken including out-of-[0,255] scalar fallback (negative, fractional, >255, NaN)!
+    for (const d of [0, 35, 255, -10, 1.5, 300, NaN]) {
+      u8A.set(oA, 0); exp.brightenU8(offA, d, len);
+      const wantBr = new Uint8Array(oA);
+      for (let i = 0; i < len; i++) wantBr[i] = Math.min(255, wantBr[i] + d);
+      for (let i = 0; i < len; i++) assert.equal(u8A[i], wantBr[i], `brightenU8[${len}][d=${d}][${i}]`);
+
+      u8A.set(oA, 0); exp.darkenU8(offA, d, len);
+      const wantDk = new Uint8Array(oA);
+      for (let i = 0; i < len; i++) wantDk[i] = Math.max(0, wantDk[i] - d);
+      for (let i = 0; i < len; i++) assert.equal(u8A[i], wantDk[i], `darkenU8[${len}][d=${d}][${i}]`);
+    }
+  }
+
+  // Partial-overlap aliasing test on absDiffU8 (out = a + 1 -> exact sequential JS!)
+  const an = 48;
+  const seq = new Uint8Array(an + 1);
+  for (let i = 0; i <= an; i++) seq[i] = (i * 17) & 255;
+  u8A.set(seq, 0);
+  for (let i = 0; i < an; i++) u8B[i] = 100;
+  exp.absDiffU8(offA + 1, offA, offB, an);
+  for (let i = 0; i < an; i++) seq[i + 1] = Math.abs(seq[i] - 100);
+  for (let i = 0; i <= an; i++) assert.equal(u8A[i], seq[i], `absDiffU8 alias[${i}]`);
+});
