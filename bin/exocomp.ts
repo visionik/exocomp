@@ -219,6 +219,8 @@ Options:
   --results <json>    JSON array of host tool results for 'snapshot' / 'resume'
   --port <n>          HTTP port for 'serve' (default: 8787; 0 for ephemeral)
   --host <addr>       HTTP bind host for 'serve' (default: 127.0.0.1)
+  --cors              Enable permissive CORS headers & OPTIONS preflight on 'serve'
+  --token <secret>    Require 'Authorization: Bearer <secret>' on POST endpoints in 'serve'
   --out <path>        Write emitted .wasm, .ll, or .exoc binary to disk
   --engine fast|safe  Select Fast i64 WASM (default) or Safe WASM engine
   --aot               Enable hybrid Tier 1 WASM AOT (__exo_main) with sound Tier 0 fallback
@@ -1640,6 +1642,9 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     }
     const hostIdx = args.indexOf("--host");
     const host = hostIdx >= 0 && hostIdx + 1 < args.length ? args[hostIdx + 1]! : "127.0.0.1";
+    const enableCors = args.includes("--cors");
+    const tokIdx = args.indexOf("--token");
+    const bearerToken = tokIdx >= 0 && tokIdx + 1 < args.length ? args[tokIdx + 1]! : undefined;
 
     const eng = await loadExocompEngine(mode);
     const evalHybrid = createHybridEvaluator(eng);
@@ -1675,9 +1680,18 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
         req.on("error", rejectBody);
       });
 
+    const corsHeaders: Record<string, string> = enableCors
+      ? {
+          "access-control-allow-origin": "*",
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "Content-Type, Authorization",
+        }
+      : {};
+
     const sendJson = (res: any, status: number, payload: unknown) => {
       const body = JSON.stringify(payload);
       res.writeHead(status, {
+        ...corsHeaders,
         "content-type": "application/json; charset=utf-8",
         "content-length": Buffer.byteLength(body),
       });
@@ -1688,6 +1702,11 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       requestsTotal += 1;
       const rawUrl = req.url ?? "/";
       const [urlPath, queryStr = ""] = rawUrl.split("?");
+      if (req.method === "OPTIONS" && enableCors) {
+        res.writeHead(204, corsHeaders);
+        res.end();
+        return;
+      }
       if (req.method === "GET" && urlPath === "/") {
         sendJson(res, 200, {
           name: "exocomp",
@@ -1757,6 +1776,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
           "",
         ].join("\n");
         res.writeHead(200, {
+          ...corsHeaders,
           "content-type": "text/plain; version=0.0.4; charset=utf-8",
           "content-length": Buffer.byteLength(prom),
         });
@@ -1766,6 +1786,13 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       if (req.method !== "POST") {
         sendJson(res, 405, { ok: false, error: "Method not allowed" });
         return;
+      }
+      if (bearerToken) {
+        const auth = String(req.headers?.authorization ?? "");
+        if (auth !== `Bearer ${bearerToken}`) {
+          sendJson(res, 401, { ok: false, error: "Unauthorized: missing or invalid Bearer token" });
+          return;
+        }
       }
       let body: any;
       try {

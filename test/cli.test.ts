@@ -675,6 +675,44 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(explainOut.tier0Fallbacks[0].name, "greet");
     assert.ok(explainOut.tier0Fallbacks[0].hint.length > 10);
 
+    // 22. `exocomp serve --cors --token <secret>` CORS preflight + Bearer auth enforcement
+    const authSrv = spawn(process.execPath, [CLI, "serve", "--port", "0", "--cors", "--token", "exo-secret-99"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      const aRl = createInterface({ input: authSrv.stdout });
+      const aIt = aRl[Symbol.asyncIterator]();
+      const firstLine = String((await aIt.next()).value ?? "");
+      const m = firstLine.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+      assert.ok(m, `Expected auth serve listening banner, got: ${firstLine}`);
+      const aUrl = `http://127.0.0.1:${m[1]}`;
+      // OPTIONS preflight succeeds with CORS headers
+      const optRes = await fetch(`${aUrl}/eval`, { method: "OPTIONS" });
+      assert.equal(optRes.status, 204);
+      assert.equal(optRes.headers.get("access-control-allow-origin"), "*");
+      // GET /health remains open for liveness probes
+      const hRes = await fetch(`${aUrl}/health`);
+      assert.equal(hRes.status, 200);
+      // POST without token -> 401
+      const unauth = await fetch(`${aUrl}/eval`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "return 1;" }),
+      });
+      assert.equal(unauth.status, 401);
+      // POST with Bearer token -> 200
+      const authed = await fetch(`${aUrl}/eval`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer exo-secret-99" },
+        body: JSON.stringify({ code: "return 21 * 2;" }),
+      });
+      assert.equal(authed.status, 200);
+      assert.equal(authed.headers.get("access-control-allow-origin"), "*");
+      assert.equal(((await authed.json()) as any).value, 42);
+    } finally {
+      authSrv.kill("SIGTERM");
+    }
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {

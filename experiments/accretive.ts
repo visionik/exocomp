@@ -646,24 +646,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `exocomp serve` POST /batch & MCP `exocomp_snapshot`/`exocomp_resume` verified in test/cli.test.ts.",
   },
   phase5WasmSimdU8MemchrAndMemcmpEq: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 32-byte/iter early-exit WASM 128-bit SIMD Uint8Array byte search (`memchr` / `if (buf[i] === ch) return i;` via `i8x16.eq` + `i8x16.bitmask` + `i32.ctz`, target-range guarded) and buffer equality (`if (a[i] !== b[i]) return 0;` via `i8x16.eq` + `i8x16.all_true`) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >15x on 16KB buffers with 100% parity and zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5O, 15/15 PASS): 32B/iter early-exit WASM v128 SIMD (612B .wasm, Safe==Fast byte-identical, verified across lane edges 0..16383 & out-of-range targets -1/256) runs 16KB indexOfByte=0.880us (35.31x FASTER than V8 JIT 31.07us, 18.6 GB/s!) and 1-branch bytesEqual=1.121us (34.29x FASTER than V8 38.44us, 14.6 GB/s!); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 32B/iter U8 SIMD indexOfByte (memchr) 35.3x (18.6 GB/s) & 1-branch bytesEqual (memcmp) 34.3x (14.6 GB/s) vs V8 JIT.",
   },
   exocompSdkDtsAndDoctorSimdProbe: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `sandbox.dts(code)` (and idempotent `sandbox.close()`) to src/sdk.ts plus a live WASM 128-bit SIMD AOT verification probe in `exocomp doctor` improves embedding SDK completeness and operator diagnostics with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `sandbox.dts()`, idempotent `sandbox.close()`, and `exocomp doctor` live `phase5WasmSimd` v128 dot(8)=72 verification check.",
+      "BANKED (proven across 7 cycles): `sandbox.dts()`, idempotent `sandbox.close()`, and `exocomp doctor` live `phase5WasmSimd` probe verified in CI.",
   },
   phase5WasmSimdI32VectorAndF32FillKernels: {
     status: "accretive",
@@ -784,6 +784,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts PASS: verified `sandbox.explain()` reporting Tier 1 SIMD vs Tier 0 fallback + actionable hints alongside `sandbox.compileKernel()`, plus updated README.md SDK quickstart.",
+  },
+  phase5WasmSimdF32Native8WideAndMathFround: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding hardware `Math.fround` to WASM & LLVM AOT and upgrading Float32Array ReLU, max/min reductions, abs (`y[i] = Math.abs(y[i])`), and negate (`y[i] = -y[i]`) to native 8-float/iter (32B/iter) `f32x4` SIMD (`f32x4.pmax`/`pmin`/`max`/`min`/`abs`/`neg`) plus 4-double/iter `f64x2.abs`/`neg` in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >5x-15x (2x+ faster than prior f64x2 f32 paths) with 100% bit-exact NaN/-0 parity.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5V, 22/22 PASS): `Math.fround` verified across WASM & LLVM `-O3` (`opt -passes=verify` + clang native). Native 8-float/iter (32B/iter) `f32x4` + `f64x2` SIMD (2,047B .wasm, Safe==Fast byte-identical, NaN-at-index-0 & f32-exact initializer guard verified) runs n=4096 medians vs V8 JIT: negF32=0.763us (**8.68x**, 21.5 GB/s), absF32=0.761us (**8.52x**, 21.5 GB/s), reluF32=0.629us (**7.58x**, 26.0 GB/s — 2.6x faster than prior f64x2!), maxF32=0.824us (**6.00x**, 19.9 GB/s), absF64=1.571us (3.08x, 20.9 GB/s), negF64=1.577us (3.06x, 20.8 GB/s), minF32Math=2.695us (2.91x); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompServeCorsAndBearerAuth: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `--cors` (CORS headers + `OPTIONS` 204 preflight) and optional `--token <secret>` (`Authorization: Bearer` enforcement on POST endpoints with 401 rejection, keeping `GET /health` open for liveness probes) to `exocomp serve` makes the local HTTP sandbox directly usable from browser AI playgrounds and authenticated services with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp serve --cors --token <secret>` returning 204 with `access-control-allow-origin: *` on `OPTIONS`, 200 on unauthenticated `GET /health`, 401 on unauthenticated `POST /eval`, and 200 (`value=42`) with valid `Authorization: Bearer`.",
   },
 });
 

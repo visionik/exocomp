@@ -74,6 +74,16 @@ impl {
   const SIMD_U8_REPLACE_BYTE: int = 51
   const SIMD_U8_TO_LOWER: int = 52
   const SIMD_U8_TO_UPPER: int = 53
+  const SIMD_F32_RELU: int = 54
+  const SIMD_F32_RELU_MATH: int = 55
+  const SIMD_F32_ABS: int = 56
+  const SIMD_F32_NEG: int = 57
+  const SIMD_F32_PMAX: int = 58
+  const SIMD_F32_PMIN: int = 59
+  const SIMD_F32_MAX: int = 60
+  const SIMD_F32_MIN: int = 61
+  const SIMD_F64_ABS: int = 62
+  const SIMD_F64_NEG: int = 63
 
   struct SimdLoopPlan {
     kind: int
@@ -352,6 +362,12 @@ impl {
           emitToI32(buf)
           buf.push(103) // 0x67 i32.clz
           buf.push(184) // 0xB8 f64.convert_i32_u
+          return
+        }
+        if mathOp == guard.MATH_FROUND {
+          emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+          buf.push(182) // 0xB6 f32.demote_f64
+          buf.push(187) // 0xBB f64.promote_f32
           return
         }
         if mathOp == guard.MATH_SIGN {
@@ -704,7 +720,7 @@ impl {
         if (cop == lexer.TK_GT || cop == lexer.TK_LT) && iasgn != parser.NO_NODE && ast.kind[iasgn] == parser.NK_ASSIGN && ast.a[iasgn] == lexer.TK_ASSIGN {
           lhsI = ast.b[iasgn]
           rhsI = ast.c[iasgn]
-          // Pattern 13: In-place ReLU `if (y[i] < 0) y[i] = 0` (Float64Array / Float32Array)
+          // Pattern 13/54: In-place ReLU `if (y[i] < 0) y[i] = 0` (Float64Array f64x2 / Float32Array 8-wide f32x4!)
           if lhsI != parser.NO_NODE && ast.kind[lhsI] == parser.NK_MEMBER && isNumLitZero(ast, rhsI) {
             ySl = matchArrElem(ast, plan, lhsI, idxSlot)
             if ySl >= 0 && (plan.varTypes[ySl] == guard.VT_F64_ARR || plan.varTypes[ySl] == guard.VT_F32_ARR) {
@@ -712,7 +728,8 @@ impl {
               cR = ast.c[icond]
               if (cop == lexer.TK_LT && matchArrElem(ast, plan, cL, idxSlot) == ySl && isNumLitZero(ast, cR)) ||
                  (cop == lexer.TK_GT && isNumLitZero(ast, cL) && matchArrElem(ast, plan, cR, idxSlot) == ySl) {
-                return SimdLoopPlan { kind: SIMD_RELU, arrTy: plan.varTypes[ySl], idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
+                rK = plan.varTypes[ySl] == guard.VT_F32_ARR ? SIMD_F32_RELU : SIMD_RELU
+                return SimdLoopPlan { kind: rK, arrTy: plan.varTypes[ySl], idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
               }
             }
           }
@@ -723,15 +740,16 @@ impl {
               // Match `a[i] > best` or `best < a[i]` for PMAX; `a[i] < best` or `best > a[i]` for PMIN
               cL = ast.b[icond]
               cR = ast.c[icond]
+              aTy = plan.varTypes[aSl]
               if (cop == lexer.TK_GT && matchArrElem(ast, plan, cL, idxSlot) == aSl && isIdentSlot(ast, plan, cR, bSl)) ||
                  (cop == lexer.TK_LT && isIdentSlot(ast, plan, cL, bSl) && matchArrElem(ast, plan, cR, idxSlot) == aSl) {
-                mkP = plan.varTypes[aSl] == guard.VT_I32_ARR ? SIMD_I32_MAX8 : SIMD_PMAX
-                return SimdLoopPlan { kind: mkP, arrTy: plan.varTypes[aSl], idxSlot: idxSlot, accSlot: bSl, arrASlot: aSl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
+                mkP = aTy == guard.VT_I32_ARR ? SIMD_I32_MAX8 : (aTy == guard.VT_F32_ARR ? SIMD_F32_PMAX : SIMD_PMAX)
+                return SimdLoopPlan { kind: mkP, arrTy: aTy, idxSlot: idxSlot, accSlot: bSl, arrASlot: aSl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
               }
               if (cop == lexer.TK_LT && matchArrElem(ast, plan, cL, idxSlot) == aSl && isIdentSlot(ast, plan, cR, bSl)) ||
                  (cop == lexer.TK_GT && isIdentSlot(ast, plan, cL, bSl) && matchArrElem(ast, plan, cR, idxSlot) == aSl) {
-                mkM = plan.varTypes[aSl] == guard.VT_I32_ARR ? SIMD_I32_MIN8 : SIMD_PMIN
-                return SimdLoopPlan { kind: mkM, arrTy: plan.varTypes[aSl], idxSlot: idxSlot, accSlot: bSl, arrASlot: aSl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
+                mkM = aTy == guard.VT_I32_ARR ? SIMD_I32_MIN8 : (aTy == guard.VT_F32_ARR ? SIMD_F32_PMIN : SIMD_PMIN)
+                return SimdLoopPlan { kind: mkM, arrTy: aTy, idxSlot: idxSlot, accSlot: bSl, arrASlot: aSl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
               }
             }
           }
@@ -881,9 +899,23 @@ impl {
 
       if (yTy != guard.VT_F64_ARR && yTy != guard.VT_F32_ARR) { return none }
 
-      // Pattern 14/40/41: y[i] = Math.max(0, y[i]) OR Clamp y[i] = Math.min(hi, Math.max(lo, y[i])) / Math.max(lo, Math.min(hi, y[i]))
+      // Pattern 57/63: In-place negate `y[i] = -y[i]` (Float32Array 8-wide f32x4 / Float64Array 4-wide f64x2)
+      if opA == lexer.TK_ASSIGN && ast.c[asgn] != parser.NO_NODE && ast.kind[ast.c[asgn]] == parser.NK_UNARY && ast.a[ast.c[asgn]] == lexer.TK_MINUS {
+        if matchArrElem(ast, plan, ast.b[ast.c[asgn]], idxSlot) == ySl {
+          negK = yTy == guard.VT_F32_ARR ? SIMD_F32_NEG : SIMD_F64_NEG
+          return SimdLoopPlan { kind: negK, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
+        }
+      }
+
+      // Pattern 14/40/41/55/56/62: Math.abs(y[i]), Math.max(0, y[i]), or Clamp Math.min(hi, Math.max(lo, y[i]))
       if opA == lexer.TK_ASSIGN && ast.c[asgn] != parser.NO_NODE && ast.kind[ast.c[asgn]] == parser.NK_CALL {
         rcN = ast.c[asgn]
+        if ast.c[rcN] == 1 && guard.matchMathIntrinsic(ast, ast.a[rcN], 1, plan.varNameIds) == guard.MATH_ABS {
+          if matchArrElem(ast, plan, ast.children[ast.b[rcN]], idxSlot) == ySl {
+            absK = yTy == guard.VT_F32_ARR ? SIMD_F32_ABS : SIMD_F64_ABS
+            return SimdLoopPlan { kind: absK, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
+          }
+        }
         if ast.c[rcN] == 2 {
           outerOp = guard.matchMathIntrinsic(ast, ast.a[rcN], 2, plan.varNameIds)
           rcOff = ast.b[rcN]
@@ -892,7 +924,8 @@ impl {
           if outerOp == guard.MATH_MAX {
             if (isNumLitZero(ast, ra0) && matchArrElem(ast, plan, ra1, idxSlot) == ySl) ||
                (isNumLitZero(ast, ra1) && matchArrElem(ast, plan, ra0, idxSlot) == ySl) {
-              return SimdLoopPlan { kind: SIMD_RELU_MATH, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
+              rmK = yTy == guard.VT_F32_ARR ? SIMD_F32_RELU_MATH : SIMD_RELU_MATH
+              return SimdLoopPlan { kind: rmK, arrTy: yTy, idxSlot: idxSlot, accSlot: -1, arrASlot: ySl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
             }
           }
           if outerOp == guard.MATH_MIN || outerOp == guard.MATH_MAX {
@@ -1050,9 +1083,9 @@ impl {
           else if isIdentSlot(ast, plan, arg1, accSlot) { arrN = arg0 }
           mSl = matchArrElem(ast, plan, arrN, idxSlot)
           if mSl >= 0 {
-            isI32 = plan.varTypes[mSl] == guard.VT_I32_ARR
-            mk = mOp == guard.MATH_MAX ? (isI32 ? SIMD_I32_MAX8 : SIMD_MAX) : (isI32 ? SIMD_I32_MIN8 : SIMD_MIN)
-            return SimdLoopPlan { kind: mk, arrTy: plan.varTypes[mSl], idxSlot: idxSlot, accSlot: accSlot, arrASlot: mSl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
+            mTy = plan.varTypes[mSl]
+            mk = mOp == guard.MATH_MAX ? (mTy == guard.VT_I32_ARR ? SIMD_I32_MAX8 : (mTy == guard.VT_F32_ARR ? SIMD_F32_MAX : SIMD_MAX)) : (mTy == guard.VT_I32_ARR ? SIMD_I32_MIN8 : (mTy == guard.VT_F32_ARR ? SIMD_F32_MIN : SIMD_MIN))
+            return SimdLoopPlan { kind: mk, arrTy: mTy, idxSlot: idxSlot, accSlot: accSlot, arrASlot: mSl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
           }
         }
       }
@@ -1448,12 +1481,15 @@ impl {
     }
 
     // Dedicated 8-element/iteration (32-byte/iter) 4x-wide i32x4 / i64x2 / f32x4 SIMD path
-    // Covers Int32Array fill/copy/add/sub/xor/and/or/Math.imul (2-arr, 3-arr, scalar), Int32Array sum/max/min reductions, + Float32Array fill/copy.
-    isI32Wide = (sp.kind >= SIMD_I32_FILL && sp.kind <= SIMD_I32_VEC3_MUL) || sp.kind == SIMD_I32_ADD_SCALAR || (sp.kind >= SIMD_I32_AND && sp.kind <= SIMD_I32_MIN8)
+    // Covers Int32Array ops/reductions + Float32Array fill/copy/ReLU/abs/neg/max/min!
+    isF32Native = sp.kind >= SIMD_F32_RELU && sp.kind <= SIMD_F32_MIN
+    isI32Wide = (sp.kind >= SIMD_I32_FILL && sp.kind <= SIMD_I32_VEC3_MUL) || sp.kind == SIMD_I32_ADD_SCALAR || (sp.kind >= SIMD_I32_AND && sp.kind <= SIMD_I32_MIN8) || isF32Native
     if isI32Wide {
       isFill4 = sp.kind == SIMD_I32_FILL || sp.kind == SIMD_F32_FILL
       isScalarOp4 = sp.kind == SIMD_I32_ADD_SCALAR || sp.kind == SIMD_I32_XOR_SCALAR || sp.kind == SIMD_I32_AND_SCALAR || sp.kind == SIMD_I32_OR_SCALAR
-      isRed4 = sp.kind >= SIMD_I32_SUM8 && sp.kind <= SIMD_I32_MIN8
+      isF32Red = sp.kind >= SIMD_F32_PMAX && sp.kind <= SIMD_F32_MIN
+      isF32Unary = sp.kind >= SIMD_F32_RELU && sp.kind <= SIMD_F32_NEG
+      isRed4 = (sp.kind >= SIMD_I32_SUM8 && sp.kind <= SIMD_I32_MIN8) || isF32Red
       isSplat4 = isFill4 || isScalarOp4
       isVec3I32 = sp.kind >= SIMD_I32_VEC3_ADD && sp.kind <= SIMD_I32_VEC3_MUL
       buf.push(32); pushUleb(buf, sp.idxSlot); emitToI32(buf); buf.push(33); pushUleb(buf, kI32)
@@ -1471,7 +1507,14 @@ impl {
         // Exact integer-sum guard: n <= 2097152 guarantees |sum| < 2^52 (0 rounding vs JS f64!)
         buf.push(32); pushUleb(buf, nI32); buf.push(65); pushSleb(buf, 2097152); buf.push(76); buf.push(113)
       }
-      if !isSplat4 && !isRed4 {
+      if isF32Red {
+        // Exact f32-representable initializer guard: f64(f32(best)) == best || best != best (handles -Inf, +Inf, 0, NaN, f32s)
+        buf.push(32); pushUleb(buf, sp.accSlot); buf.push(182); buf.push(187) // f64.promote_f32(f32.demote_f64(best))
+        buf.push(32); pushUleb(buf, sp.accSlot); buf.push(97)                 // == best
+        buf.push(32); pushUleb(buf, sp.accSlot); buf.push(32); pushUleb(buf, sp.accSlot); buf.push(98) // || best != best (NaN)
+        buf.push(114); buf.push(113)
+      }
+      if !isSplat4 && !isRed4 && !isF32Unary {
         emitNoOverlap(buf, sp.arrASlot, sp.arrBSlot, nI32, 2)
         if isVec3I32 {
           emitNoOverlap(buf, sp.arrASlot, sp.accSlot, nI32, 2)
@@ -1541,6 +1584,54 @@ impl {
           buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(27); buf.push(lane); emitBoolToF64(buf); buf.push(f64MmOp)
         }
         buf.push(33); pushUleb(buf, sp.accSlot)
+      } else if isF32Red {
+        // Native 8-float/iter (32B/iter) f32x4 max/min/pmax/pmin reduction
+        f32MmOp = sp.kind == SIMD_F32_PMAX ? 235 : (sp.kind == SIMD_F32_PMIN ? 234 : (sp.kind == SIMD_F32_MAX ? 233 : 232))
+        f64MmF = (sp.kind == SIMD_F32_PMAX || sp.kind == SIMD_F32_MAX) ? 165 : 164
+        buf.push(32); pushUleb(buf, sp.accSlot); buf.push(182); buf.push(253); buf.push(19) // f32x4.splat(f32.demote_f64(best))
+        buf.push(34); pushUleb(buf, acc0); buf.push(33); pushUleb(buf, acc1)
+        buf.push(3); buf.push(64) // loop void (8 floats = 32 bytes/iter)
+        for u in 0..2 {
+          offB = u == 0 ? 0 : 16
+          accL = u == 0 ? acc0 : acc1
+          buf.push(32); pushUleb(buf, accL) // FIRST operand (critical for pmax/pmin NaN-skipping!)
+          buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(2); pushUleb(buf, offB)
+          buf.push(253); buf.push(f32MmOp); buf.push(1)
+          buf.push(33); pushUleb(buf, accL)
+        }
+        buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pA)
+        buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(8); buf.push(106); buf.push(34); pushUleb(buf, kI32)
+        buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(13); buf.push(0)
+        buf.push(11) // end loop
+        buf.push(32); pushUleb(buf, acc0); buf.push(32); pushUleb(buf, acc1); buf.push(253); buf.push(f32MmOp); buf.push(1); buf.push(33); pushUleb(buf, acc0)
+        buf.push(32); pushUleb(buf, sp.accSlot)
+        for lane in 0..4 {
+          buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(31); buf.push(lane); buf.push(187); buf.push(f64MmF)
+        }
+        buf.push(33); pushUleb(buf, sp.accSlot)
+      } else if isF32Unary {
+        // Native 8-float/iter (32B/iter) f32x4 ReLU / abs / neg
+        if sp.kind == SIMD_F32_RELU || sp.kind == SIMD_F32_RELU_MATH {
+          emitV128Zero(buf); buf.push(33); pushUleb(buf, acc0)
+        }
+        buf.push(3); buf.push(64) // loop void (8 floats = 32 bytes/iter)
+        for u in 0..2 {
+          offB = u == 0 ? 0 : 16
+          buf.push(32); pushUleb(buf, pA)
+          buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(2); pushUleb(buf, offB)
+          if sp.kind == SIMD_F32_ABS { buf.push(253); buf.push(224); buf.push(1) }      // 0xE0 f32x4.abs
+          else if sp.kind == SIMD_F32_NEG { buf.push(253); buf.push(225); buf.push(1) } // 0xE1 f32x4.neg
+          else if sp.kind == SIMD_F32_RELU {
+            buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(235); buf.push(1) // 0xEB f32x4.pmax(yv, 0)
+          } else {
+            buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(233); buf.push(1) // 0xE9 f32x4.max(yv, 0)
+          }
+          buf.push(253); buf.push(11); buf.push(2); pushUleb(buf, offB) // v128.store align=2
+        }
+        buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(32); buf.push(106); buf.push(33); pushUleb(buf, pA)
+        buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(8); buf.push(106); buf.push(34); pushUleb(buf, kI32)
+        buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76); buf.push(13); buf.push(0)
+        buf.push(11) // end loop
       } else {
         if !isSplat4 {
           buf.push(32); pushUleb(buf, sp.arrBSlot)
@@ -1671,7 +1762,7 @@ impl {
     }
 
     isClamp = sp.kind == SIMD_CLAMP_MIN_MAX || sp.kind == SIMD_CLAMP_MAX_MIN
-    if sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_ADD || sp.kind == SIMD_VEC_SUB || sp.kind == SIMD_VEC_SCALE || sp.kind == SIMD_FILL || sp.kind == SIMD_RELU || sp.kind == SIMD_RELU_MATH || sp.kind == SIMD_COPY_F64 || isVec3F || sp.kind == SIMD_VEC_ADD_SCALAR || isClamp {
+    if sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_ADD || sp.kind == SIMD_VEC_SUB || sp.kind == SIMD_VEC_SCALE || sp.kind == SIMD_FILL || sp.kind == SIMD_RELU || sp.kind == SIMD_RELU_MATH || sp.kind == SIMD_COPY_F64 || isVec3F || sp.kind == SIMD_VEC_ADD_SCALAR || isClamp || sp.kind == SIMD_F64_ABS || sp.kind == SIMD_F64_NEG {
       if sp.kind == SIMD_SAXPY || sp.kind == SIMD_VEC_SCALE {
         // acc0 holds vScale = f64x2.splat(alpha)
         buf.push(32); pushUleb(buf, sp.accSlot)
@@ -1710,6 +1801,10 @@ impl {
           if sp.kind == SIMD_VEC_SCALE {
             buf.push(32); pushUleb(buf, acc0)
             buf.push(253); buf.push(242); buf.push(1) // f64x2.mul
+          } else if sp.kind == SIMD_F64_ABS {
+            buf.push(253); buf.push(236); buf.push(1) // 0xEC f64x2.abs
+          } else if sp.kind == SIMD_F64_NEG {
+            buf.push(253); buf.push(237); buf.push(1) // 0xED f64x2.neg
           } else if sp.kind == SIMD_VEC_ADD_SCALAR {
             buf.push(32); pushUleb(buf, acc0)
             buf.push(253); buf.push(240); buf.push(1) // f64x2.add
