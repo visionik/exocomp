@@ -249,6 +249,47 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     assert.equal(timedOut.kind, "Aborted");
     assert.ok(performance.now() - tAbort0 < 500, "timeoutMs should abort promptly without waiting for 2s tool");
 
+    // 13. SDK `runAgent()` structured `toolTrace`, `toolRetries` recovery & per-tool `toolTimeoutMs`
+    let flakyCount = 0;
+    const retried = await sb.runAgent(
+      "return await tools.api.flaky('k1');",
+      {
+        "api.flaky": async (key: string) => {
+          flakyCount += 1;
+          if (flakyCount < 3) throw new Error(`transient-${flakyCount}`);
+          return `ok:${key}`;
+        },
+      },
+      { toolRetries: 2, retryDelayMs: 5 },
+    );
+    assert.equal(retried.status, "completed");
+    assert.equal(retried.value, "ok:k1");
+    assert.equal(retried.toolTrace.length, 1);
+    assert.equal(retried.toolTrace[0].ok, true);
+    assert.equal(retried.toolTrace[0].attempts, 3);
+    assert.equal(retried.toolTrace[0].name, "api.flaky");
+    assert.ok(retried.toolTrace[0].durationMs >= 0);
+
+    // Per-tool `toolTimeoutMs` surfaces cleanly to isolate try/catch & records error in `toolTrace`
+    const perToolTimeout = await sb.runAgent(
+      `
+        try {
+          await tools.api.hang();
+          return "no-timeout";
+        } catch (e) {
+          return "caught:" + String(e);
+        }
+      `,
+      { "api.hang": () => new Promise((r) => setTimeout(() => r("late"), 500)) },
+      { toolTimeoutMs: 25, toolRetries: 0 },
+    );
+    assert.equal(perToolTimeout.status, "completed");
+    assert.match(String(perToolTimeout.value), /timed out/i);
+    assert.equal(perToolTimeout.toolTrace.length, 1);
+    assert.equal(perToolTimeout.toolTrace[0].ok, false);
+    assert.equal(perToolTimeout.toolTrace[0].attempts, 1);
+    assert.match(String(perToolTimeout.toolTrace[0].error), /timed out/i);
+
     // Idempotent close
     sb.close();
   } finally {

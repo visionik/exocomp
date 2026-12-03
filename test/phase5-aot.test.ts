@@ -2975,3 +2975,121 @@ int main(void) {
   assert.ok(Math.abs(got[3] - wantGelu) < 1e-12, `gelu mismatch: ${got[3]} vs ${wantGelu}`);
   assert.ok(Math.abs(got[4] - wantTrig) < 1e-12, `trigLogPow mismatch: ${got[4]} vs ${wantTrig}`);
 });
+
+test("Phase 5AD: 32-Byte/Iter Elementwise 2-Array & 3-Array Math.max/Math.min across Uint8/Int32/Float32/Float64 (bit-exact + alias-guarded)", async () => {
+  const ELEM_MINMAX_TS = `
+function maxBufU8(a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) a[i] = Math.max(a[i], b[i]);
+  return n > 0 ? a[n - 1] : 0;
+}
+function min3U8(out: Uint8Array, a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.min(a[i], b[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+function maxBufI32(a: Int32Array, b: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) a[i] = Math.max(a[i], b[i]);
+  return n > 0 ? a[n - 1] : 0;
+}
+function min3I32(out: Int32Array, a: Int32Array, b: Int32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.min(a[i], b[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+function maxBufF32(a: Float32Array, b: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) a[i] = Math.max(a[i], b[i]);
+  return n > 0 ? a[n - 1] : 0;
+}
+function min3F32(out: Float32Array, a: Float32Array, b: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.min(a[i], b[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+function maxBufF64(a: Float64Array, b: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) a[i] = Math.max(a[i], b[i]);
+  return n > 0 ? a[n - 1] : 0;
+}
+function min3F64(out: Float64Array, a: Float64Array, b: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) out[i] = Math.min(a[i], b[i]);
+  return n > 0 ? out[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", ELEM_MINMAX_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", ELEM_MINMAX_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 8);
+  for (const fn of safeOut.exported) {
+    assert.equal(fn.simd, true, `${fn.name} should emit WASM 128-bit SIMD`);
+  }
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  mem.grow(6);
+
+  const offA = 0, offB = 65536, offO = 131072;
+  const u8A = new Uint8Array(mem.buffer, offA, 16384);
+  const u8B = new Uint8Array(mem.buffer, offB, 16384);
+  const u8O = new Uint8Array(mem.buffer, offO, 16384);
+  const i32A = new Int32Array(mem.buffer, offA, 4096);
+  const i32B = new Int32Array(mem.buffer, offB, 4096);
+  const i32O = new Int32Array(mem.buffer, offO, 4096);
+  const f32A = new Float32Array(mem.buffer, offA, 4096);
+  const f32B = new Float32Array(mem.buffer, offB, 4096);
+  const f32O = new Float32Array(mem.buffer, offO, 4096);
+  const f64A = new Float64Array(mem.buffer, offA, 4096);
+  const f64B = new Float64Array(mem.buffer, offB, 4096);
+  const f64O = new Float64Array(mem.buffer, offO, 4096);
+
+  const assertExact = (got: number, want: number, msg: string) => {
+    if (Number.isNaN(want)) assert.ok(Number.isNaN(got), `${msg}: expected NaN, got ${got}`);
+    else assert.ok(Object.is(got, want), `${msg}: expected ${want}, got ${got}`);
+  };
+  const fValsA = [-0.0, 0.0, -Infinity, Infinity, NaN, 1.5, -2.25, 3.75, 0.0];
+  const fValsB = [0.0, -0.0, 5.0, -5.0, 1.0, NaN, -1.5, 4.0, -0.0];
+
+  for (const len of [0, 1, 3, 4, 7, 8, 15, 31, 32, 33, 65]) {
+    // Uint8Array
+    for (let i = 0; i < len; i++) { u8A[i] = (i * 37) & 255; u8B[i] = ((i * 73) ^ 0x5a) & 255; }
+    const oU8A = new Uint8Array(u8A.subarray(0, len)), oU8B = new Uint8Array(u8B.subarray(0, len));
+    exp.min3U8(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8O[i], Math.min(oU8A[i], oU8B[i]), `min3U8[${len}][${i}]`);
+    exp.maxBufU8(offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(u8A[i], Math.max(oU8A[i], oU8B[i]), `maxBufU8[${len}][${i}]`);
+
+    // Int32Array
+    for (let i = 0; i < len; i++) {
+      i32A[i] = i === 0 ? -2147483648 : ((i * 19) % 100) - 50;
+      i32B[i] = i === 1 ? 2147483647 : ((i * 29) % 100) - 50;
+    }
+    const oI32A = new Int32Array(i32A.subarray(0, len)), oI32B = new Int32Array(i32B.subarray(0, len));
+    exp.min3I32(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(i32O[i], Math.min(oI32A[i], oI32B[i]), `min3I32[${len}][${i}]`);
+    exp.maxBufI32(offA, offB, len);
+    for (let i = 0; i < len; i++) assert.equal(i32A[i], Math.max(oI32A[i], oI32B[i]), `maxBufI32[${len}][${i}]`);
+
+    // Float32Array (Object.is bit-exact on -0/+0/NaN/±Inf!)
+    for (let i = 0; i < len; i++) { f32A[i] = fValsA[i % fValsA.length]; f32B[i] = fValsB[i % fValsB.length]; }
+    const oF32A = new Float32Array(f32A.subarray(0, len)), oF32B = new Float32Array(f32B.subarray(0, len));
+    exp.min3F32(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assertExact(f32O[i], Math.fround(Math.min(oF32A[i], oF32B[i])), `min3F32[${len}][${i}]`);
+    exp.maxBufF32(offA, offB, len);
+    for (let i = 0; i < len; i++) assertExact(f32A[i], Math.fround(Math.max(oF32A[i], oF32B[i])), `maxBufF32[${len}][${i}]`);
+
+    // Float64Array (Object.is bit-exact on -0/+0/NaN/±Inf!)
+    for (let i = 0; i < len; i++) { f64A[i] = fValsA[i % fValsA.length]; f64B[i] = fValsB[i % fValsB.length]; }
+    const oF64A = new Float64Array(f64A.subarray(0, len)), oF64B = new Float64Array(f64B.subarray(0, len));
+    exp.min3F64(offO, offA, offB, len);
+    for (let i = 0; i < len; i++) assertExact(f64O[i], Math.min(oF64A[i], oF64B[i]), `min3F64[${len}][${i}]`);
+    exp.maxBufF64(offA, offB, len);
+    for (let i = 0; i < len; i++) assertExact(f64A[i], Math.max(oF64A[i], oF64B[i]), `maxBufF64[${len}][${i}]`);
+  }
+
+  // Partial-overlap aliasing test on min3U8 (out shifted by +1 byte -> exact sequential JS!)
+  const an = 48;
+  const seqU8 = new Uint8Array(an + 1);
+  for (let i = 0; i <= an; i++) seqU8[i] = 200 - i;
+  u8A.set(seqU8, 0);
+  u8B.fill(255, 0, an);
+  exp.min3U8(offA + 1, offA, offB, an);
+  for (let i = 0; i < an; i++) seqU8[i + 1] = Math.min(seqU8[i], 255);
+  for (let i = 0; i <= an; i++) assert.equal(u8A[i], seqU8[i], `min3U8 alias[${i}]`);
+});

@@ -826,24 +826,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `exocomp init` starter scaffolder & `exocomp bench --compare-v8` verified in CI.",
   },
   phase5AotSwitchStatementAndSmallIntPow: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Supporting TypeScript `switch (expr) { case ...: ... default: ... }` (including fall-through, `default`-first, loop-nested `break`/`continue`, and adaptive O(1) WASM `br_table` for >=8 dense integer cases) plus 0-ULP-exact small-integer exponentiation (`x ** 0|1|2|-1`, `Math.pow(x, 0|1|2|-1)`) across src/aot/guard.verin, src/aot/wasm_aot.verin, and src/aot/llvm_aot.verin eliminates Tier 0 VM fallbacks on state machines, parsers, and polynomial math, delivering >500x speedups over Tier 0 VM with 0-ULP parity.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5X, 24/24 PASS): verified switch fall-through, default-first fall-through, loop break/continue, NaN/-0/fractional/OOB guards, O(1) WASM `br_table` (0x0e 0x08 for >=8 dense int cases), 0-ULP-exact pow(0/1/2/-1) with sound Tier 0 fallback for x**3, Safe==Fast byte-identical `.wasm`, and LLVM `opt -passes=verify` + `clang -O3` native execution parity. Benchmark (n=15) on `fsmDispatch(4000)`: Tier 0 VM 18.058ms -> Tier 1 WASM AOT 19.764us (**913.7x** speedup over Tier 0 VM, 447B .wasm); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): TS `switch` (adaptive O(1) WASM `br_table`) + exact small-int pow (`fsmDispatch(4000)` 913.7x vs Tier 0 VM).",
   },
   exocompSdkRunAgentHooksAndAbortSignal: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding structured lifecycle hooks (`onToolCall`, `onTurn`) and cooperative cancellation (`signal?: AbortSignal`, `timeoutMs?: number` returning `status: 'aborted'`) to `sandbox.runAgent()` in src/sdk.ts makes Exocomp directly production-ready for streaming AI agent observability and timeout enforcement with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts PASS: verified `onToolCall` & `onTurn` firing accurately across multi-turn parallel tool batches, pre-aborted `AbortSignal` returning `status: 'aborted'` (0 turns), and `timeoutMs: 40` promptly aborting a 2s stalled tool handler cleanly.",
+      "BANKED (proven across 7 cycles): `onToolCall`, `onTurn`, `AbortSignal`, and `timeoutMs` on `sandbox.runAgent()` verified in CI.",
   },
   tier0RegexNfaCompilationCache: {
     status: "accretive",
@@ -964,6 +964,36 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/corpus.test.ts PASS: 70/70 standalone real-world `.ts` programs verified 100% 4-way identical across Safe WASM == Fast WASM == LLVM Native == Node.js V8 (zero edits to Tier 0 VM/parser required).",
+  },
+  tier0RegisterResidentPcAndCallFastPath: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Keeping the Tier 0 VM program counter (`pc`) in a scalar local register (eliminating per-instruction `frPc[fp]` array load+store and per-jump `frPc[fp]` read-modify-write) and adding a fast-path `OP_CALL` (opcode 42) closure dispatch before rare bound/namespace/Proxy/Reflect checks in src/vm.verin reduces Tier 0 `benchMs` across both Fast WASM and LLVM Native with 100% 4-way parity.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "TOMBSTONED & REVERTED: Counterbalanced ABBA (`experiments/bench.ts ab`, `n=15`) showed `42.048ms -> 44.514ms` (`+2.466ms` / `+5.87%`, `p=0.1035`, `CI95=[-0.57, +5.50]`). Duplicating the 40-line `OP_CALL` fast path inside the giant `runVm` dispatch function increased register pressure / WASM spill overhead; reverted `src/vm.verin` cleanly.",
+  },
+  phase5WasmSimdElementwiseMinMaxAllTypedArrays: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 32-byte/iter WASM 128-bit SIMD elementwise 2-array (`y[i] = Math.max/min(y[i], x[i])`) and 3-array out-of-place (`out[i] = Math.max/min(a[i], b[i])`, alias-guarded) across all 4 TypedArrays — Float32Array (`f32x4.max`/`min`, 8 floats/iter), Float64Array (`f64x2.max`/`min`, 4 doubles/iter), Int32Array (`i32x4.max_s`/`min_s`, 8 elems/iter), and Uint8Array (`i8x16.max_u`/`min_u`, 32 bytes/iter) — in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >4x-41x with 100% Object.is IEEE-754/integer parity and zero Tier 0 VM overhead.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AD, 30/30 PASS): 8 kernels in 3,244B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/INT32_MIN/0..255 + partial-overlap alias fallback) runs n=15 medians vs V8 JIT: min3U8(16KB)=1.045us (**41.27x**, 15.7 GB/s), maxBufU8(16KB)=1.282us (**30.59x**), maxBufI32(4K)=0.710us (**14.22x**, 23.1 GB/s), min3I32(4K)=1.041us (**10.43x**), min3F32(4K)=1.634us (**7.40x**), maxBufF32(4K)=1.633us (**7.15x**), min3F64(4K)=3.286us (**4.97x**), maxBufF64(4K)=3.718us (**4.65x**); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompSdkToolTraceAndRetryPolicy: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding structured `toolTrace` telemetry (`turn`, `callId`, `tool`, `durationMs`, `attempts`, `ok`, `error`) plus optional `toolRetries` and `toolTimeoutMs` resilience policies to `sandbox.runAgent()` in src/sdk.ts improves AI Agent observability and reliability in production hosts with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts PASS: verified `toolTrace` capturing turn/id/name/args/ok/durationMs/attempts/error, `toolRetries: 2` recovering a flaky tool on attempt #3, and `toolTimeoutMs: 25` cleanly surfacing timeout errors to isolate `try/catch` while logging failed trace entries.",
   },
 });
 

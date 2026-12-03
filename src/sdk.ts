@@ -33,6 +33,12 @@ export interface AgentRunOptions extends EvalOptions {
   signal?: AbortSignal;
   /** Optional wall-clock timeout in milliseconds for the multi-turn agent run. */
   timeoutMs?: number;
+  /** Optional per-tool-call timeout in milliseconds (rejects that tool call cleanly if exceeded). */
+  toolTimeoutMs?: number;
+  /** Optional number of retries on failed/timed-out host tool calls (default: 0). */
+  toolRetries?: number;
+  /** Optional delay in milliseconds between tool call retries (default: 0). */
+  retryDelayMs?: number;
   /** Optional lifecycle hook invoked for every host tool call dispatched by the agent. */
   onToolCall?: (event: { id: number; name: string; args: unknown[]; turn: number }) => void;
   /** Optional lifecycle hook invoked after each suspend/resume turn completes. */
@@ -40,6 +46,17 @@ export interface AgentRunOptions extends EvalOptions {
 }
 
 export type ToolHandler = (...args: any[]) => unknown | Promise<unknown>;
+
+export interface ToolTraceEntry {
+  turn: number;
+  id: number;
+  name: string;
+  args: unknown[];
+  ok: boolean;
+  durationMs: number;
+  attempts: number;
+  error?: string;
+}
 
 export interface AgentRunResult {
   status: "completed" | "faulted" | "rejected" | "suspended" | "aborted";
@@ -51,6 +68,7 @@ export interface AgentRunResult {
   toolCalls: number;
   totalFuel: number;
   snapshots: string[];
+  toolTrace: ToolTraceEntry[];
   deniedTools?: string[];
 }
 
@@ -456,6 +474,7 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
           toolCalls: 0,
           totalFuel: 0,
           snapshots: [],
+          toolTrace: [],
         };
       }
       if (enforceStaticManifest && Array.isArray(checkEnv.tools)) {
@@ -470,6 +489,7 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
             toolCalls: 0,
             totalFuel: 0,
             snapshots: [],
+            toolTrace: [],
             deniedTools: denied,
           };
         }
@@ -479,6 +499,25 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
       let toolCalls = 0;
       let totalFuel = 0;
       const snapshots: string[] = [];
+      const toolTrace: ToolTraceEntry[] = [];
+      const maxRetries = Math.max(0, Math.floor(opts?.toolRetries ?? 0));
+      const retryDelayMs = Math.max(0, Math.floor(opts?.retryDelayMs ?? 0));
+      const toolTimeoutMs = opts?.toolTimeoutMs != null && opts.toolTimeoutMs > 0 ? opts.toolTimeoutMs : 0;
+
+      const invokeWithTimeout = async (fn: ToolHandler, cArgs: unknown[]): Promise<unknown> => {
+        if (toolTimeoutMs <= 0) return await fn(...cArgs);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            Promise.resolve().then(() => fn(...cArgs)),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`Tool call timed out after ${toolTimeoutMs}ms`)), toolTimeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
 
       const signals: AbortSignal[] = [];
       if (opts?.signal) signals.push(opts.signal);
@@ -492,6 +531,7 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
         toolCalls,
         totalFuel,
         snapshots,
+        toolTrace,
       });
 
       if (activeSignal?.aborted) return makeAborted();
@@ -510,6 +550,7 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
             toolCalls,
             totalFuel,
             snapshots,
+            toolTrace,
           };
         }
         const turnT0 = performance.now();
@@ -520,21 +561,59 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
         const calls: Array<{ id: number; name: string; args: unknown[] }> = Array.isArray(env.calls) ? env.calls : [];
         toolCalls += calls.length;
 
-        // SPEC Section 5.3.2: execute all batched calls concurrently (with optional AbortSignal race)!
+        // SPEC Section 5.3.2: execute all batched calls concurrently (with retry, per-tool timeout & AbortSignal race)!
         const batchPromise = Promise.all(
           calls.map(async (c) => {
             const cArgs = Array.isArray(c.args) ? c.args : [];
+            const callT0 = performance.now();
             opts?.onToolCall?.({ id: c.id, name: c.name, args: cArgs, turn: turns });
             const fn = handlers[c.name];
             if (!fn) {
-              return { id: c.id, ok: false, error: `Unauthorized tool '${c.name}'` };
+              const error = `Unauthorized tool '${c.name}'`;
+              toolTrace.push({
+                turn: turns,
+                id: c.id,
+                name: c.name,
+                args: cArgs,
+                ok: false,
+                durationMs: Number((performance.now() - callT0).toFixed(3)),
+                attempts: 0,
+                error,
+              });
+              return { id: c.id, ok: false, error };
             }
-            try {
-              const value = await fn(...cArgs);
-              return { id: c.id, ok: true, value };
-            } catch (err: any) {
-              return { id: c.id, ok: false, error: String(err?.message ?? err) };
+            let lastErr = "";
+            for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+              try {
+                const value = await invokeWithTimeout(fn, cArgs);
+                toolTrace.push({
+                  turn: turns,
+                  id: c.id,
+                  name: c.name,
+                  args: cArgs,
+                  ok: true,
+                  durationMs: Number((performance.now() - callT0).toFixed(3)),
+                  attempts: attempt,
+                });
+                return { id: c.id, ok: true, value };
+              } catch (err: any) {
+                lastErr = String(err?.message ?? err);
+                if (attempt <= maxRetries && retryDelayMs > 0 && !activeSignal?.aborted) {
+                  await new Promise((r) => setTimeout(r, retryDelayMs));
+                }
+              }
             }
+            toolTrace.push({
+              turn: turns,
+              id: c.id,
+              name: c.name,
+              args: cArgs,
+              ok: false,
+              durationMs: Number((performance.now() - callT0).toFixed(3)),
+              attempts: maxRetries + 1,
+              error: lastErr,
+            });
+            return { id: c.id, ok: false, error: lastErr };
           }),
         );
 
@@ -577,6 +656,7 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
         toolCalls,
         totalFuel,
         snapshots,
+        toolTrace,
       };
     },
 
