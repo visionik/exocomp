@@ -152,6 +152,16 @@ impl {
   const SIMD_F32_INDEXOF: int = 129
   const SIMD_F64_EQ_BUF: int = 130
   const SIMD_F64_INDEXOF: int = 131
+  const SIMD_U8_ADD_SAT_SCALAR: int = 132
+  const SIMD_U8_SUB_SAT_SCALAR: int = 133
+  const SIMD_U8_ADD_SAT_BUF: int = 134
+  const SIMD_U8_SUB_SAT_BUF: int = 135
+  const SIMD_U8_VEC3_ADD_SAT: int = 136
+  const SIMD_U8_VEC3_SUB_SAT: int = 137
+  const SIMD_U8_VEC3_AVGR: int = 138
+  const SIMD_U8_VEC3_ABSDIFF: int = 139
+  const SIMD_U8_ADD_BUF: int = 140
+  const SIMD_U8_SUB_BUF: int = 141
 
   struct SimdLoopPlan {
     kind: int
@@ -1035,9 +1045,23 @@ impl {
     //   - VEC_ADD:   y[i] += x[i]          (or y[i] = y[i] + x[i])
     //   - VEC_SCALE: y[i] *= alpha         (or y[i] = y[i] * alpha)
     if ast.kind[accLhs] == parser.NK_MEMBER {
-      // Patterns 16/17/19/20/80..84: Uint8Array 32-byte/iter SIMD fill, copy, invert & bitwise XOR/AND/OR (scalar & 2-buf)
+      // Patterns 16/17/19/20/80..84/132..141: Uint8Array 32-byte/iter SIMD fill, copy, invert, bitwise, saturating add/sub, avgr, absdiff, wrap add/sub
       u8Sl = matchU8Elem(ast, plan, accLhs, idxSlot)
       if u8Sl >= 0 {
+        if ast.a[asgn] == lexer.TK_PLUSEQ {
+          xAddU = matchU8Elem(ast, plan, ast.c[asgn], idxSlot)
+          if xAddU >= 0 {
+            return SimdLoopPlan { kind: SIMD_U8_ADD_BUF, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: xAddU, boundNode: boundNode, valNode: parser.NO_NODE }
+          }
+          return none
+        }
+        if ast.a[asgn] == lexer.TK_MINUSEQ {
+          xSubU = matchU8Elem(ast, plan, ast.c[asgn], idxSlot)
+          if xSubU >= 0 {
+            return SimdLoopPlan { kind: SIMD_U8_SUB_BUF, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: xSubU, boundNode: boundNode, valNode: parser.NO_NODE }
+          }
+          return none
+        }
         if ast.a[asgn] == lexer.TK_ASSIGN && ast.c[asgn] != parser.NO_NODE {
           rhsU = ast.c[asgn]
           if isInvariantScalar(ast, tbl, plan, rhsU, idxSlot) {
@@ -1054,13 +1078,26 @@ impl {
           if ast.kind[rhsU] == parser.NK_BINARY && ast.a[rhsU] == lexer.TK_MINUS && isNumLitEq(ast, ast.b[rhsU], 255.0) && matchU8Elem(ast, plan, ast.c[rhsU], idxSlot) == u8Sl {
             return SimdLoopPlan { kind: SIMD_U8_NOT, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: -1, boundNode: boundNode, valNode: parser.NO_NODE }
           }
-          // Patterns 107..110: 32B/iter Uint8Array elementwise `Math.max(a[i], b[i])` / `Math.min(a[i], b[i])` (2-buf & 3-buf)
+          // Pattern 139: 32B/iter branchless L1 pixel diff `out[i] = Math.abs(a[i] - b[i])`
+          if ast.kind[rhsU] == parser.NK_CALL && ast.c[rhsU] == 1 && guard.matchMathIntrinsic(ast, ast.a[rhsU], 1, plan.varNameIds) == guard.MATH_ABS {
+            absArg = ast.children[ast.b[rhsU]]
+            if absArg != parser.NO_NODE && ast.kind[absArg] == parser.NK_BINARY && ast.a[absArg] == lexer.TK_MINUS {
+              adL = matchU8Elem(ast, plan, ast.b[absArg], idxSlot)
+              adR = matchU8Elem(ast, plan, ast.c[absArg], idxSlot)
+              if adL >= 0 && adR >= 0 {
+                return SimdLoopPlan { kind: SIMD_U8_VEC3_ABSDIFF, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: adR, arrASlot: u8Sl, arrBSlot: adL, boundNode: boundNode, valNode: parser.NO_NODE }
+              }
+            }
+          }
+          // Patterns 107..110, 132..137: 32B/iter Uint8Array elementwise `Math.max/min` & saturating `Math.min(255, a + b)` / `Math.max(0, a - b)`
           if ast.kind[rhsU] == parser.NK_CALL && ast.c[rhsU] == 2 {
             uMmOp = guard.matchMathIntrinsic(ast, ast.a[rhsU], 2, plan.varNameIds)
             if uMmOp == guard.MATH_MAX || uMmOp == guard.MATH_MIN {
               uOffM = ast.b[rhsU]
-              um0 = matchU8Elem(ast, plan, ast.children[uOffM], idxSlot)
-              um1 = matchU8Elem(ast, plan, ast.children[uOffM + 1], idxSlot)
+              ua0 = ast.children[uOffM]
+              ua1 = ast.children[uOffM + 1]
+              um0 = matchU8Elem(ast, plan, ua0, idxSlot)
+              um1 = matchU8Elem(ast, plan, ua1, idxSlot)
               if um0 >= 0 && um1 >= 0 {
                 if um0 == u8Sl {
                   return SimdLoopPlan { kind: uMmOp == guard.MATH_MAX ? SIMD_U8_MAX_BUF : SIMD_U8_MIN_BUF, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: um1, boundNode: boundNode, valNode: parser.NO_NODE }
@@ -1070,6 +1107,71 @@ impl {
                 }
                 return SimdLoopPlan { kind: uMmOp == guard.MATH_MAX ? SIMD_U8_VEC3_MAX : SIMD_U8_VEC3_MIN, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: um1, arrASlot: u8Sl, arrBSlot: um0, boundNode: boundNode, valNode: parser.NO_NODE }
               }
+              // Saturating add `Math.min(255, a + b)` -> i8x16.add_sat_u
+              if uMmOp == guard.MATH_MIN {
+                satE = parser.NO_NODE
+                if isNumLitEq(ast, ua0, 255.0) { satE = ua1 }
+                else if isNumLitEq(ast, ua1, 255.0) { satE = ua0 }
+                if satE != parser.NO_NODE && ast.kind[satE] == parser.NK_BINARY && ast.a[satE] == lexer.TK_PLUS {
+                  sL = matchU8Elem(ast, plan, ast.b[satE], idxSlot)
+                  sR = matchU8Elem(ast, plan, ast.c[satE], idxSlot)
+                  if sL >= 0 && sR >= 0 {
+                    if sL == u8Sl { return SimdLoopPlan { kind: SIMD_U8_ADD_SAT_BUF, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: sR, boundNode: boundNode, valNode: parser.NO_NODE } }
+                    if sR == u8Sl { return SimdLoopPlan { kind: SIMD_U8_ADD_SAT_BUF, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: sL, boundNode: boundNode, valNode: parser.NO_NODE } }
+                    return SimdLoopPlan { kind: SIMD_U8_VEC3_ADD_SAT, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: sR, arrASlot: u8Sl, arrBSlot: sL, boundNode: boundNode, valNode: parser.NO_NODE }
+                  }
+                  if sL == u8Sl && isInvariantScalar(ast, tbl, plan, ast.c[satE], idxSlot) {
+                    return SimdLoopPlan { kind: SIMD_U8_ADD_SAT_SCALAR, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: -1, boundNode: boundNode, valNode: ast.c[satE] }
+                  }
+                  if sR == u8Sl && isInvariantScalar(ast, tbl, plan, ast.b[satE], idxSlot) {
+                    return SimdLoopPlan { kind: SIMD_U8_ADD_SAT_SCALAR, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: -1, boundNode: boundNode, valNode: ast.b[satE] }
+                  }
+                }
+              }
+              // Saturating sub `Math.max(0, a - b)` -> i8x16.sub_sat_u
+              if uMmOp == guard.MATH_MAX {
+                satS = parser.NO_NODE
+                if isNumLitZero(ast, ua0) { satS = ua1 }
+                else if isNumLitZero(ast, ua1) { satS = ua0 }
+                if satS != parser.NO_NODE && ast.kind[satS] == parser.NK_BINARY && ast.a[satS] == lexer.TK_MINUS {
+                  sL = matchU8Elem(ast, plan, ast.b[satS], idxSlot)
+                  sR = matchU8Elem(ast, plan, ast.c[satS], idxSlot)
+                  if sL >= 0 && sR >= 0 {
+                    if sL == u8Sl { return SimdLoopPlan { kind: SIMD_U8_SUB_SAT_BUF, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: sR, boundNode: boundNode, valNode: parser.NO_NODE } }
+                    return SimdLoopPlan { kind: SIMD_U8_VEC3_SUB_SAT, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: sR, arrASlot: u8Sl, arrBSlot: sL, boundNode: boundNode, valNode: parser.NO_NODE }
+                  }
+                  if sL == u8Sl && isInvariantScalar(ast, tbl, plan, ast.c[satS], idxSlot) {
+                    return SimdLoopPlan { kind: SIMD_U8_SUB_SAT_SCALAR, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: -1, boundNode: boundNode, valNode: ast.c[satS] }
+                  }
+                }
+              }
+            }
+          }
+          // Pattern 138: 32B/iter rounding pixel average `out[i] = (a[i] + b[i] + 1) >> 1` (or `>>> 1`) -> i8x16.avgr_u
+          if ast.kind[rhsU] == parser.NK_BINARY && (ast.a[rhsU] == lexer.TK_SHR || ast.a[rhsU] == lexer.TK_USHR) && isNumLitEq(ast, ast.c[rhsU], 1.0) {
+            avgSum = ast.b[rhsU]
+            if avgSum != parser.NO_NODE && ast.kind[avgSum] == parser.NK_BINARY && ast.a[avgSum] == lexer.TK_PLUS {
+              abSum = parser.NO_NODE
+              if isNumLitEq(ast, ast.c[avgSum], 1.0) { abSum = ast.b[avgSum] }
+              else if isNumLitEq(ast, ast.b[avgSum], 1.0) { abSum = ast.c[avgSum] }
+              if abSum != parser.NO_NODE && ast.kind[abSum] == parser.NK_BINARY && ast.a[abSum] == lexer.TK_PLUS {
+                avL = matchU8Elem(ast, plan, ast.b[abSum], idxSlot)
+                avR = matchU8Elem(ast, plan, ast.c[abSum], idxSlot)
+                if avL >= 0 && avR >= 0 {
+                  return SimdLoopPlan { kind: SIMD_U8_VEC3_AVGR, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: avR, arrASlot: u8Sl, arrBSlot: avL, boundNode: boundNode, valNode: parser.NO_NODE }
+                }
+              }
+            }
+          }
+          // Patterns 140/141: Wrapping `y[i] = y[i] + x[i]` / `y[i] = y[i] - x[i]` -> i8x16.add / i8x16.sub
+          if ast.kind[rhsU] == parser.NK_BINARY && (ast.a[rhsU] == lexer.TK_PLUS || ast.a[rhsU] == lexer.TK_MINUS) {
+            wL = matchU8Elem(ast, plan, ast.b[rhsU], idxSlot)
+            wR = matchU8Elem(ast, plan, ast.c[rhsU], idxSlot)
+            if wL == u8Sl && wR >= 0 {
+              return SimdLoopPlan { kind: ast.a[rhsU] == lexer.TK_PLUS ? SIMD_U8_ADD_BUF : SIMD_U8_SUB_BUF, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: wR, boundNode: boundNode, valNode: parser.NO_NODE }
+            }
+            if ast.a[rhsU] == lexer.TK_PLUS && wR == u8Sl && wL >= 0 {
+              return SimdLoopPlan { kind: SIMD_U8_ADD_BUF, arrTy: guard.VT_U8_ARR, idxSlot: idxSlot, accSlot: -1, arrASlot: u8Sl, arrBSlot: wL, boundNode: boundNode, valNode: parser.NO_NODE }
             }
           }
           if ast.kind[rhsU] == parser.NK_BINARY && (ast.a[rhsU] == lexer.TK_CARET || ast.a[rhsU] == lexer.TK_AMP || ast.a[rhsU] == lexer.TK_PIPE) {
@@ -1683,8 +1785,8 @@ impl {
     vTmp = tmpAddrSlot + 8
 
     // Dedicated 32-byte/iteration Uint8Array WASM 128-bit SIMD path
-    // (sum, xor/and/or/not, fill, countEq, countRange, max/min, copy, xor/and/orBuf, memchr, memcmpEq, isAscii, replaceByte, toLower, toUpper)
-    if (sp.kind >= SIMD_U8_SUM && sp.kind <= SIMD_U8_MEMCMP_EQ) || (sp.kind >= SIMD_U8_IS_ASCII && sp.kind <= SIMD_U8_TO_UPPER) || (sp.kind >= SIMD_U8_AND && sp.kind <= SIMD_U8_MIN) || (sp.kind >= SIMD_U8_MAX_BUF && sp.kind <= SIMD_U8_VEC3_MIN) || (sp.kind >= SIMD_U8_VEC3_AND && sp.kind <= SIMD_U8_VEC3_XOR) {
+    // (sum, xor/and/or/not, fill, countEq, countRange, max/min, copy, xor/and/orBuf, memchr, memcmpEq, isAscii, replaceByte, toLower, toUpper, satAdd/Sub, avgr, absDiff, wrapAdd/Sub)
+    if (sp.kind >= SIMD_U8_SUM && sp.kind <= SIMD_U8_MEMCMP_EQ) || (sp.kind >= SIMD_U8_IS_ASCII && sp.kind <= SIMD_U8_TO_UPPER) || (sp.kind >= SIMD_U8_AND && sp.kind <= SIMD_U8_MIN) || (sp.kind >= SIMD_U8_MAX_BUF && sp.kind <= SIMD_U8_VEC3_MIN) || (sp.kind >= SIMD_U8_VEC3_AND && sp.kind <= SIMD_U8_VEC3_XOR) || (sp.kind >= SIMD_U8_ADD_SAT_SCALAR && sp.kind <= SIMD_U8_SUB_BUF) {
       buf.push(32); pushUleb(buf, sp.idxSlot); emitToI32(buf); buf.push(33); pushUleb(buf, kI32)
       emitExpr(ast, tbl, plan, fnIdx, sp.boundNode, buf, tmpSlot, tmpAddrSlot)
       buf.push(34); pushUleb(buf, tmpSlot); emitToI32(buf); buf.push(33); pushUleb(buf, nI32)
@@ -1700,8 +1802,8 @@ impl {
         // Overflow-free guard: nI32 <= 4194304 (4MB -> max i32 lane < 2^28)
         buf.push(32); pushUleb(buf, nI32); buf.push(65); pushSleb(buf, 4194304); buf.push(76); buf.push(113)
       }
-      if sp.kind == SIMD_U8_COUNT_EQ || sp.kind == SIMD_U8_MEMCHR || sp.kind == SIMD_U8_REPLACE_BYTE {
-        // Soundness guard: target must be an integer in [0, 255] so i8x16.eq matches JS `buf[i] === target` exactly!
+      if sp.kind == SIMD_U8_COUNT_EQ || sp.kind == SIMD_U8_MEMCHR || sp.kind == SIMD_U8_REPLACE_BYTE || sp.kind == SIMD_U8_ADD_SAT_SCALAR || sp.kind == SIMD_U8_SUB_SAT_SCALAR {
+        // Soundness guard: target/delta must be an integer in [0, 255] so i8x16 ops match JS semantics exactly!
         emitExpr(ast, tbl, plan, fnIdx, sp.valNode, buf, tmpSlot + 1, tmpAddrSlot)
         buf.push(34); pushUleb(buf, tmpSlot + 1) // tee f64 target
         emitToI32(buf)
@@ -1726,8 +1828,8 @@ impl {
         buf.push(32); pushUleb(buf, pC); buf.push(65); pushSleb(buf, 255); buf.push(76); buf.push(113)
         buf.push(32); pushUleb(buf, pB); buf.push(32); pushUleb(buf, pC); buf.push(76); buf.push(113) // lo <= hi
       }
-      isU8Vec3 = sp.kind == SIMD_U8_VEC3_MAX || sp.kind == SIMD_U8_VEC3_MIN || (sp.kind >= SIMD_U8_VEC3_AND && sp.kind <= SIMD_U8_VEC3_XOR)
-      isU8BufOp = sp.kind == SIMD_U8_COPY || sp.kind == SIMD_U8_XOR_BUF || sp.kind == SIMD_U8_AND_BUF || sp.kind == SIMD_U8_OR_BUF || sp.kind == SIMD_U8_MAX_BUF || sp.kind == SIMD_U8_MIN_BUF || isU8Vec3
+      isU8Vec3 = sp.kind == SIMD_U8_VEC3_MAX || sp.kind == SIMD_U8_VEC3_MIN || (sp.kind >= SIMD_U8_VEC3_AND && sp.kind <= SIMD_U8_VEC3_XOR) || (sp.kind >= SIMD_U8_VEC3_ADD_SAT && sp.kind <= SIMD_U8_VEC3_ABSDIFF)
+      isU8BufOp = sp.kind == SIMD_U8_COPY || sp.kind == SIMD_U8_XOR_BUF || sp.kind == SIMD_U8_AND_BUF || sp.kind == SIMD_U8_OR_BUF || sp.kind == SIMD_U8_MAX_BUF || sp.kind == SIMD_U8_MIN_BUF || sp.kind == SIMD_U8_ADD_SAT_BUF || sp.kind == SIMD_U8_SUB_SAT_BUF || sp.kind == SIMD_U8_ADD_BUF || sp.kind == SIMD_U8_SUB_BUF || isU8Vec3
       if isU8BufOp {
         emitNoOverlap(buf, sp.arrASlot, sp.arrBSlot, nI32, 0)
         if isU8Vec3 {
@@ -1977,16 +2079,27 @@ impl {
           buf.push(32); pushUleb(buf, pA)
           if sp.kind == SIMD_U8_COPY {
             buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB)
+          } else if sp.kind == SIMD_U8_VEC3_ABSDIFF {
+            buf.push(32); pushUleb(buf, pB); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB); buf.push(33); pushUleb(buf, acc0)
+            buf.push(32); pushUleb(buf, pC); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB); buf.push(33); pushUleb(buf, acc1)
+            buf.push(32); pushUleb(buf, acc0); buf.push(32); pushUleb(buf, acc1); buf.push(253); buf.push(115) // i8x16.sub_sat_u(a, b)
+            buf.push(32); pushUleb(buf, acc1); buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(115) // i8x16.sub_sat_u(b, a)
+            buf.push(253); buf.push(80)                                                                       // v128.or -> |a - b|
           } else {
             srcLU = isU8Vec3 ? pB : pA
             srcRU = isU8Vec3 ? pC : pB
             buf.push(32); pushUleb(buf, srcLU); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB)
             buf.push(32); pushUleb(buf, srcRU); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB)
-            if sp.kind == SIMD_U8_AND_BUF || sp.kind == SIMD_U8_VEC3_AND { buf.push(253); buf.push(78) }      // 0x4E v128.and
-            else if sp.kind == SIMD_U8_OR_BUF || sp.kind == SIMD_U8_VEC3_OR { buf.push(253); buf.push(80) }   // 0x50 v128.or
-            else if sp.kind == SIMD_U8_MAX_BUF || sp.kind == SIMD_U8_VEC3_MAX { buf.push(253); buf.push(121) } // 0x79 i8x16.max_u
-            else if sp.kind == SIMD_U8_MIN_BUF || sp.kind == SIMD_U8_VEC3_MIN { buf.push(253); buf.push(119) } // 0x77 i8x16.min_u
-            else { buf.push(253); buf.push(81) }                                                               // 0x51 v128.xor
+            if sp.kind == SIMD_U8_AND_BUF || sp.kind == SIMD_U8_VEC3_AND { buf.push(253); buf.push(78) }             // 0x4E v128.and
+            else if sp.kind == SIMD_U8_OR_BUF || sp.kind == SIMD_U8_VEC3_OR { buf.push(253); buf.push(80) }          // 0x50 v128.or
+            else if sp.kind == SIMD_U8_MAX_BUF || sp.kind == SIMD_U8_VEC3_MAX { buf.push(253); buf.push(121) }       // 0x79 i8x16.max_u
+            else if sp.kind == SIMD_U8_MIN_BUF || sp.kind == SIMD_U8_VEC3_MIN { buf.push(253); buf.push(119) }       // 0x77 i8x16.min_u
+            else if sp.kind == SIMD_U8_ADD_SAT_BUF || sp.kind == SIMD_U8_VEC3_ADD_SAT { buf.push(253); buf.push(112) } // 0x70 i8x16.add_sat_u
+            else if sp.kind == SIMD_U8_SUB_SAT_BUF || sp.kind == SIMD_U8_VEC3_SUB_SAT { buf.push(253); buf.push(115) } // 0x73 i8x16.sub_sat_u
+            else if sp.kind == SIMD_U8_VEC3_AVGR { buf.push(253); buf.push(123) }                                    // 0x7B i8x16.avgr_u
+            else if sp.kind == SIMD_U8_ADD_BUF { buf.push(253); buf.push(110) }                                      // 0x6E i8x16.add
+            else if sp.kind == SIMD_U8_SUB_BUF { buf.push(253); buf.push(113) }                                      // 0x71 i8x16.sub
+            else { buf.push(253); buf.push(81) }                                                                     // 0x51 v128.xor
           }
           buf.push(253); buf.push(11); buf.push(0); pushUleb(buf, offB) // v128.store align=0
         }
@@ -2013,9 +2126,11 @@ impl {
           } else {
             buf.push(32); pushUleb(buf, pA); buf.push(253); buf.push(0); buf.push(0); pushUleb(buf, offB)
             buf.push(32); pushUleb(buf, acc0)
-            if sp.kind == SIMD_U8_AND { buf.push(253); buf.push(78) }      // 0x4E v128.and
-            else if sp.kind == SIMD_U8_OR { buf.push(253); buf.push(80) }  // 0x50 v128.or
-            else { buf.push(253); buf.push(81) }                           // 0x51 v128.xor
+            if sp.kind == SIMD_U8_AND { buf.push(253); buf.push(78) }                  // 0x4E v128.and
+            else if sp.kind == SIMD_U8_OR { buf.push(253); buf.push(80) }              // 0x50 v128.or
+            else if sp.kind == SIMD_U8_ADD_SAT_SCALAR { buf.push(253); buf.push(112) } // 0x70 i8x16.add_sat_u
+            else if sp.kind == SIMD_U8_SUB_SAT_SCALAR { buf.push(253); buf.push(115) } // 0x73 i8x16.sub_sat_u
+            else { buf.push(253); buf.push(81) }                                       // 0x51 v128.xor
           }
           buf.push(253); buf.push(11); buf.push(0); pushUleb(buf, offB) // v128.store align=0
         }

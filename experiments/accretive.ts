@@ -926,24 +926,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `exocomp completion bash|zsh|fish` & `--version --json` verified in CI.",
   },
   phase5WasmSimdFloatThresholdCountAndI32RangeClamp: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 32-byte/iter WASM 128-bit SIMD threshold counting for Float32Array (8 floats/iter via `f32x4.gt`/`ge`/`lt`/`le` + `i32x4.bitmask` + `i32.popcnt`, exact-f32 guard) and Float64Array (4 doubles/iter via `f64x2.gt`/`ge`/`lt`/`le` + `i64x2.bitmask` + `i32.popcnt`), plus 8-elem/iter Int32Array range count (`i32x4.ge_s`/`le_s` + `v128.and` + `bitmask` + `popcnt`) and Int32Array vector clamp (`i32x4.max_s`/`min_s`) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >3x-18x with 100% IEEE-754/i32 parity and zero Tier 0 VM overhead.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5AB, 28/28 PASS): 9 kernels in 1,993B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on NaN/-0/±Inf/0.1 non-f32 fallback/INT32_MIN/INT32_MAX & reversed-bounds fallback) runs n=15 medians vs V8 JIT (n=4096): clampI32=0.666us (**17.94x**, 24.6 GB/s), countRangeI32=1.312us (**9.30x**, 12.5 GB/s), countLeF32=1.070us (**6.13x**, 15.3 GB/s), countGtF32=1.089us (**5.91x**, 15.0 GB/s), countLeF64=2.179us (3.09x, 15.0 GB/s), countGtF64=2.217us (2.96x, 14.8 GB/s); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 9 F32/F64 threshold count & I32 range/clamp SIMD kernels (`clampI32` 17.94x, `countRangeI32` 9.30x, `countLeF32` 6.13x vs V8) verified in Phase 5AB.",
   },
   exocompMcpResourcesCapabilitiesAndStats: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding MCP `resources/list` and `resources/read` support to `exocomp --mcp` in bin/exocomp.ts exposing live `exocomp://capabilities` (zero-cap security profile, AOT/SIMD targets, tool manifest) and `exocomp://stats` (live Tier 0/Tier 1 evals, AOT cache hits, fuel) lets MCP AI clients inspect sandbox posture and telemetry natively with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp --mcp` advertising `capabilities.resources`, `resources/list` returning `['exocomp://capabilities', 'exocomp://stats']`, and `resources/read` serving live zero-cap security posture, 11-tool manifest, and real-time session eval/tier telemetry.",
+      "BANKED (proven across 7 cycles): MCP `resources/list` & `resources/read` (`exocomp://capabilities`, `exocomp://stats`) verified in CI.",
   },
   phase5LlvmAotTranscendentalMathIntrinsics: {
     status: "accretive",
@@ -1074,6 +1074,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/sdk.test.ts (2/2 PASS): verified `createExocompPool({ size: 2 })` bounded concurrency (`maxInFlight === 2` across 5 concurrent async `runAgent` calls), input-order-preserving `evalAll({ hybrid: true })` (Tier 1 WASM AOT & local TypedArray SIMD), aggregated `stats()` (`totalTasks=9`, `peakConcurrency=2`, `tier1Evals>=2`), and clean `close()` rejection.",
+  },
+  phase5WasmSimdU8SatAddSubAvgrAbsDiff: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 10 32-byte/iter WASM 128-bit SIMD `Uint8Array` image/pixel arithmetic kernels in src/aot/wasm_aot.verin — saturating scalar/2-buf/3-buf add (`Math.min(255, a + b)` via `i8x16.add_sat_u`) and sub (`Math.max(0, a - b)` via `i8x16.sub_sat_u`), hardware rounding pixel average (`(a[i] + b[i] + 1) >> 1` via `i8x16.avgr_u`), branchless L1 pixel diff (`Math.abs(a[i] - b[i])` via `sub_sat_u` + `v128.or`), and wrapping `y[i] += x[i]` / `y[i] -= x[i]` (`i8x16.add`/`sub`) — beats Node v22 V8 TurboFan JIT by >20x-50x with 100% byte-exact parity across all 256×256 byte pairs and zero Tier 0 VM overhead.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AI, 35/35 PASS): 10 kernels in 3,136B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on boundary bytes 0/1/127/128/254/255, out-of-range deltas -10/1.5/300/NaN scalar fallback & partial-overlap aliasing) runs n=15 medians vs Node v22 V8 JIT (16KB buffers): darkenU8=0.562us (**47.87x**, 29.1 GB/s), addSat3U8=1.071us (**47.01x**, 15.3 GB/s), subSat3U8=1.092us (**46.40x**, 15.0 GB/s), brightenU8=0.559us (**43.67x**, 29.3 GB/s), subWrapU8=0.758us (**32.63x**, 21.6 GB/s), addWrapU8=0.784us (**31.77x**, 20.9 GB/s), absDiffU8=1.161us (**27.88x**, 14.1 GB/s), blendAvgU8=1.076us (**25.71x**, 15.2 GB/s); zero edits to Tier 0 VM/arena/IR.",
+  },
+  expandedTsCorpus80RealWorldPrograms: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Expanding `test/corpus/` from 70 to 80 standalone real-world TypeScript programs (Union-Find Kruskal MST, Iterative Segment Tree RMQ, Double-Hash Bloom Filter, KMP String Search, Wagner-Fischer Levenshtein Edit Distance, 5-Field POSIX Cron Parser, HTTP Param/Wildcard URL Router, Inline Markdown-to-HTML Parser, Gaussian Elimination LU Linear Solver, Event-Sourced Bank Ledger) verified 100% 4-way (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`) strengthens real-world TypeScript coverage with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/corpus.test.ts PASS: 80/80 standalone real-world `.ts` programs verified 100% 4-way identical across Safe WASM == Fast WASM == LLVM Native == Node.js V8 (zero edits to Tier 0 VM/parser required).",
   },
 });
 
