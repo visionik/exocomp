@@ -806,24 +806,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `exocomp serve --cors --token <secret>` CORS preflight & Bearer auth verified in CI.",
   },
   phase5WasmSimdHardwareSqrtRoundingAndF32Clamp: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding hardware 128-bit WASM SIMD elementwise `Math.sqrt`, `Math.floor`, `Math.ceil`, and `Math.trunc` for both `Float32Array` (8 floats/iter via `f32x4.sqrt`/`floor`/`ceil`/`trunc`) and `Float64Array` (4 doubles/iter via `f64x2.sqrt`/`floor`/`ceil`/`trunc`) — both in-place (`y[i] = Math.op(y[i])`) and out-of-place (`out[i] = Math.op(a[i])`, alias-guarded) — plus upgrading `Float32Array` vector clamp (`Math.min(hi, Math.max(lo, y[i]))`) to native 8-float/iter `f32x4` with f32-exact `lo`/`hi` guard in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >4x-12x with 0-ULP IEEE-754 parity and zero Tier 0 VM overhead.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5W, 23/23 PASS): 12 kernels in 3,508B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/-4, partial-alias fallback & non-f32-exact clamp bounds) runs n=4096 medians (n=15) vs V8 JIT: ceilF32=0.709us (**10.80x**, 23.1 GB/s), floorF32=0.741us (**10.45x**, 22.1 GB/s), sqrtOutF32=1.247us (**9.93x**, 13.1 GB/s), truncF32=0.734us (**9.84x**, 22.3 GB/s), negOutF32=0.962us (**9.11x**, 17.0 GB/s), truncF64=1.386us (3.71x, 23.6 GB/s), floorF64=1.390us (3.69x, 23.6 GB/s), ceilF64=1.532us (3.67x, 21.4 GB/s), clampF32=3.476us (3.43x, 1.42x faster than prior f64x2), absOutF64=1.930us (2.63x), sqrtF64=3.480us (2.06x); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): hardware SIMD sqrt/floor/ceil/trunc (`ceilF32` 10.80x, `floorF32` 10.45x, `sqrtOutF32` 9.93x vs V8 JIT) + 8-wide `f32x4` clamp.",
   },
   exocompCliInitAndBenchCompareV8: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `exocomp init [dir]` (zero-dependency TypeScript Code Mode + SIMD starter scaffold: `agent.ts`, `kernel.ts`, `tools.d.ts`, `README.md`) and `exocomp bench <file.ts> --compare-v8 [--json]` (side-by-side Exocomp Tier 0 + Tier 1 AOT vs Node.js V8 speedup comparison) improves first-run developer onboarding and benchmarking DX with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp init` creating 4 working starter files (safe non-overwrite on repeat, `run` & `explain` confirming all 3 starter kernels compile to Tier 1 SIMD) and `exocomp bench --compare-v8 --json` reporting Tier 0, Tier 1 AOT (>10x speedup), and Node.js V8 with 100% parity.",
+      "BANKED (proven across 7 cycles): `exocomp init` starter scaffolder & `exocomp bench --compare-v8` verified in CI.",
   },
   phase5AotSwitchStatementAndSmallIntPow: {
     status: "accretive",
@@ -944,6 +944,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp --mcp` advertising `capabilities.resources`, `resources/list` returning `['exocomp://capabilities', 'exocomp://stats']`, and `resources/read` serving live zero-cap security posture, 11-tool manifest, and real-time session eval/tier telemetry.",
+  },
+  phase5LlvmAotTranscendentalMathIntrinsics: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding target-aware transcendental math intrinsic support (`Math.exp`, `Math.log`, `Math.log2`, `Math.log10`, `Math.sin`, `Math.cos`, `Math.tan`, `Math.tanh`, `Math.atan2`, and general `Math.pow(x, y)` / `x ** y`) plus global `Infinity`/`NaN` constants to src/aot/guard.verin (`buildModTableForTarget(ast, allowTranscendental)`), src/aot/wasm_aot.verin, and src/aot/llvm_aot.verin (`@llvm.exp/log/log2/log10/sin/cos/pow.f64`, `@tan`, `@tanh`, `@atan2`) unlocks native LLVM `-O3` AOT compilation of AI/ML softmax, sigmoid, GELU, cross-entropy, and DSP trig loops while keeping standalone zero-import WASM AOT 100% sound on Tier 0 fallback.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AC, 29/29 PASS): Safe==Fast identical `.ll`, `opt -passes=verify` & `clang -O3 -lm` native execution matches Node v22 V8 (<1e-12) across softmaxEntropy, sigmoidVec, gelu, and trigLogPow while zero-import WASM cleanly skips all 4 functions. Benchmark (n=15): softmaxEntropy(512) Tier 0 VM 713.05ms -> LLVM `-O3` 11.781us (**60,525x** vs Tier 0 VM); N=4096 vs Node v22 V8 TurboFan JIT: sigmoidVec=37.736us (**2.20x** vs V8 83.034us), softmaxEntropy=100.269us (**1.88x** vs V8 188.440us), geluVec=132.755us (**1.18x** vs V8 156.996us); zero edits to Tier 0 VM/arena/IR.",
+  },
+  expandedTsCorpus70RealWorldPrograms: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Expanding `test/corpus/` from 60 to 70 standalone real-world TypeScript programs (Base64url RFC 4648, Prefix Trie Autocomplete, Binary Min-Heap Dijkstra, Kahn Topological Sort, RFC 4180 CSV Parser, Huffman Coding, RFC 6902 JSON Patch, Vector Cosine k-NN Search, Mini SQL Hash Join + GROUP BY, LZ77 Sliding-Window Codec) verified 4-way (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`) hardens real-world TypeScript fidelity with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/corpus.test.ts PASS: 70/70 standalone real-world `.ts` programs verified 100% 4-way identical across Safe WASM == Fast WASM == LLVM Native == Node.js V8 (zero edits to Tier 0 VM/parser required).",
   },
 });
 

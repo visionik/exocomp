@@ -2328,9 +2328,10 @@ return fsmDispatch(200);
   assert.equal(vmEnv.value, v8Fsm(200));
 
   // 2. LLVM IR verification (opt -passes=verify) + clang -O3 native execution parity!
+  // Note: LLVM target also compiles `powUnsupportedFallback` (x ** 3) via `@llvm.pow.f64` (5 exported), while zero-import WASM skips it (4 exported).
   const llOut = JSON.parse(String(fastM.view("aotCompileJs", SWITCH_POW_TS, "llvm")));
   assert.equal(llOut.status, "completed");
-  assert.equal(llOut.exported.length, 4);
+  assert.equal(llOut.exported.length, 5);
   const llPath = join(tmpDir, "c31_switch.ll");
   const drvPath = join(tmpDir, "c31_switch.c");
   const binPath = join(tmpDir, "c31_switch.bin");
@@ -2871,4 +2872,106 @@ function clampI32Alt(y: Int32Array, lo: number, hi: number, n: number): number {
       }
     }
   }
+});
+
+test("Phase 5AC: LLVM IR Transcendental Math Intrinsics (exp, log/log2/log10, sin/cos/tan/tanh, atan2, general pow) — Softmax, Sigmoid, GELU + Sound WASM Fallback", async () => {
+  const TRANSCENDENTAL_TS = `
+function softmaxEntropy(logits: Float64Array, out: Float64Array, n: number): number {
+  let mx: number = -Infinity;
+  for (let i: number = 0; i < n; i++) {
+    if (logits[i] > mx) mx = logits[i];
+  }
+  let sumExp: number = 0.0;
+  for (let i: number = 0; i < n; i++) {
+    const e: number = Math.exp(logits[i] - mx);
+    out[i] = e;
+    sumExp += e;
+  }
+  let ent: number = 0.0;
+  for (let i: number = 0; i < n; i++) {
+    const p: number = out[i] / sumExp;
+    out[i] = p;
+    if (p > 0.0) ent -= p * Math.log(p);
+  }
+  return ent;
+}
+function sigmoidVec(x: Float64Array, out: Float64Array, n: number): number {
+  let s: number = 0.0;
+  for (let i: number = 0; i < n; i++) {
+    const v: number = 1.0 / (1.0 + Math.exp(-x[i]));
+    out[i] = v;
+    s += v;
+  }
+  return s;
+}
+function gelu(x: number): number {
+  const k: number = Math.sqrt(2.0 / Math.PI);
+  return 0.5 * x * (1.0 + Math.tanh(k * (x + 0.044715 * (x ** 3))));
+}
+function trigLogPow(x: number, y: number): number {
+  return Math.sin(x) + Math.cos(y) + Math.tan(x * 0.25) + Math.log2(y + 2.0) + Math.log10(y + 10.0) + Math.atan2(x, y) + Math.pow(x + 2.0, y);
+}
+`;
+
+  // 1. Standalone zero-import WASM AOT must cleanly skip transcendental functions (sound Tier 0 fallback)
+  const wasmOut = JSON.parse(String(fastM.view("aotCompileJs", TRANSCENDENTAL_TS, "wasm")));
+  assert.equal(wasmOut.status, "completed");
+  assert.equal(wasmOut.exported.length, 0);
+  assert.equal(wasmOut.skipped.length, 4);
+
+  // 2. LLVM IR AOT compiles all 4 functions, passes `opt -passes=verify`, and matches V8 on `clang -O3`!
+  const safeLl = JSON.parse(String(safeM.view("aotCompileJs", TRANSCENDENTAL_TS, "llvm")));
+  const fastLl = JSON.parse(String(fastM.view("aotCompileJs", TRANSCENDENTAL_TS, "llvm")));
+  assert.equal(safeLl.status, "completed");
+  assert.equal(safeLl.llvmIr, fastLl.llvmIr);
+  assert.equal(safeLl.exported.length, 4);
+  assert.equal(safeLl.skipped.length, 0);
+
+  const llPath = join(tmpDir, "c37_trans.ll");
+  const drvPath = join(tmpDir, "c37_trans.c");
+  const binPath = join(tmpDir, "c37_trans.bin");
+  writeFileSync(llPath, safeLl.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(
+    drvPath,
+    `#include <stdio.h>
+extern double exo_aot_softmaxEntropy(double*, double*, double);
+extern double exo_aot_sigmoidVec(double*, double*, double);
+extern double exo_aot_gelu(double);
+extern double exo_aot_trigLogPow(double, double);
+int main(void) {
+  double x[8] = {-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.5};
+  double out[8] = {0};
+  double ent = exo_aot_softmaxEntropy(x, out, 8.0);
+  double pSum = 0.0;
+  for (int i = 0; i < 8; i++) pSum += out[i];
+  double sig = exo_aot_sigmoidVec(x, out, 8.0);
+  printf("%.15g %.15g %.15g %.15g %.15g\\n", ent, pSum, sig, exo_aot_gelu(1.25), exo_aot_trigLogPow(0.75, 1.5));
+  return 0;
+}
+`,
+    "utf8",
+  );
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  const got = execFileSync(binPath, { encoding: "utf8" }).trim().split(" ").map(Number);
+
+  // Node.js V8 oracle
+  const vx = new Float64Array([-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.5]);
+  const vout = new Float64Array(8);
+  let mx = -Infinity;
+  for (let i = 0; i < 8; i++) if (vx[i] > mx) mx = vx[i];
+  let sumE = 0;
+  for (let i = 0; i < 8; i++) { vout[i] = Math.exp(vx[i] - mx); sumE += vout[i]; }
+  let wantEnt = 0;
+  for (let i = 0; i < 8; i++) { const p = vout[i] / sumE; vout[i] = p; if (p > 0) wantEnt -= p * Math.log(p); }
+  let wantSig = 0;
+  for (let i = 0; i < 8; i++) wantSig += 1.0 / (1.0 + Math.exp(-vx[i]));
+  const wantGelu = 0.5 * 1.25 * (1.0 + Math.tanh(Math.sqrt(2.0 / Math.PI) * (1.25 + 0.044715 * (1.25 ** 3))));
+  const wantTrig = Math.sin(0.75) + Math.cos(1.5) + Math.tan(0.75 * 0.25) + Math.log2(3.5) + Math.log10(11.5) + Math.atan2(0.75, 1.5) + Math.pow(2.75, 1.5);
+
+  assert.ok(Math.abs(got[0] - wantEnt) < 1e-12, `softmaxEntropy mismatch: ${got[0]} vs ${wantEnt}`);
+  assert.ok(Math.abs(got[1] - 1.0) < 1e-12, `softmax probs sum != 1: ${got[1]}`);
+  assert.ok(Math.abs(got[2] - wantSig) < 1e-12, `sigmoidVec mismatch: ${got[2]} vs ${wantSig}`);
+  assert.ok(Math.abs(got[3] - wantGelu) < 1e-12, `gelu mismatch: ${got[3]} vs ${wantGelu}`);
+  assert.ok(Math.abs(got[4] - wantTrig) < 1e-12, `trigLogPow mismatch: ${got[4]} vs ${wantTrig}`);
 });
