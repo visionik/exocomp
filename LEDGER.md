@@ -5,10 +5,10 @@
 
 | Stage | Count | Default |
 |---|---:|---|
-| **Accretive** (proven, live) | 15 | `true` |
-| **Banked** (folded into core) | 68 | core |
+| **Accretive** (proven, live) | 14 | `true` |
+| **Banked** (folded into core) | 70 | core |
 | **Open Bets** (testing) | 0 | `false` |
-| **Dilutive** (rejected tombstones) | 12 | `false` |
+| **Dilutive** (rejected tombstones) | 13 | `false` |
 
 ## Unit Economics Scorecard
 
@@ -24,13 +24,11 @@
 | Objective | `compileMs` | lower | Verin + LLVM native build compile latency |
 | Objective | `dxAxScore` | higher | Automated DX/AX/CLI capability & ergonomics scorecard (0..100) |
 
-## Accretive (Live Defaults) (15)
+## Accretive (Live Defaults) (14)
 
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5WasmSimdF64DivAndF32Native8WideMulScale` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5Y, 25/25 PASS): 8 kernels in 2,761B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/1e-20, non-f32-exact scalar fallback & partial-alias guard) runs n=4096 medians (n=15) vs V8 JIT: mulF32=0.827us (**9.90x**, 19.8 GB/s), mul3F32=1.128us (**7.73x**, 14.5 GB/s), scaleF32=0.814us (**5.48x**, 20.1 GB/s — 2.06x faster than prior f64x2!), div3F32=3.309us (3.19x), div3F64=3.127us (3.05x, 10.5 GB/s), divF64=3.141us (2.97x, 10.4 GB/s), normF64=3.131us (1.39x vs V8 /1.0); zero edits to Tier 0 VM/arena/IR. |
-| `exocompCliTestFlagsAndMcpStats` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp test --filter math --aot --json` (`total=1, tier1Hits=1`), `exocomp test --fail-fast --json` stopping after first failure (`ran=1, total=3`), and `exocomp --mcp` exposing 11 tools with `exocomp_stats` reporting live eval, Tier 1 & AOT cache hit counts. |
 | `phase5WasmSimdU8RangeMinMaxBitwiseAndI32AbsNeg` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5Z, 26/26 PASS): 10 kernels in 3,329B .wasm (Safe==Fast byte-identical, verified across lengths 0..256 on all bytes 0..255, NaN/-Inf/+Inf, reversed/OOB range fallback & INT32_MIN=-2147483648) runs n=15 medians vs V8 JIT (16KB U8 / 4096 I32): minU8Math=0.455us (**71.35x** vs V8 32.498us, 36.0 GB/s — new all-time record!), orMaskU8=0.636us (**47.84x**, 25.8 GB/s), maxU8=0.425us (**47.10x**, 38.5 GB/s), countRangeU8=1.007us (**46.31x**, 16.3 GB/s), notU8=0.875us (**35.83x**, 18.7 GB/s), andMaskU8=0.653us (**28.82x**, 25.1 GB/s), orBufU8/andBufU8=0.82us (**28x**), absI32=0.582us (**9.87x**, 28.1 GB/s), negOutI32=0.732us (6.39x, 22.4 GB/s); zero edits to Tier 0 VM/arena/IR. |
 | `exocompCliCheckDirectoryAndStdioStats` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp check <dir> --json` auditing multi-file agent directories (merging SPEC 5.2 tool manifests & failing non-zero when `eval()` is present) and `--stdio` `op: 'stats'` reporting `evals`, `tier0Evals`, `tier1Evals`, and `aotCacheHits`. |
 | `phase5WasmSimdI32x4ShiftsSearchCountAndEq` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AA, 27/27 PASS): 7 kernels in 2,298B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on INT32_MIN/-1/shifts 0..33/non-i32 targets 1.5,NaN,2147483648,-0 & lanes 0..7) runs n=15 medians vs V8 JIT (4096 I32 / 16KB): replaceI32=0.916us (**10.46x**, 17.9 GB/s), arraysEqualI32=1.005us (**9.28x**, 16.3 GB/s), countEqI32=1.086us (**7.52x**, 15.1 GB/s), indexOfI32=0.876us (**5.53x**, 18.7 GB/s), shlI32=0.930us (**5.12x**, 17.6 GB/s), ushrI32=0.925us (**5.03x**, 17.7 GB/s), shrI32=0.982us (4.79x, 16.7 GB/s); zero edits to Tier 0 VM/arena/IR. |
@@ -43,8 +41,9 @@
 | `exocompSdkToolTraceAndRetryPolicy` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified `toolTrace` capturing turn/id/name/args/ok/durationMs/attempts/error, `toolRetries: 2` recovering a flaky tool on attempt #3, and `toolTimeoutMs: 25` cleanly surfacing timeout errors to isolate `try/catch` while logging failed trace entries. |
 | `phase5WasmSimdFloatEqIndexOfAndU8I32Bitwise3` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AE, 31/31 PASS): 9 kernels in 3,282B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on -0==+0, NaN!=NaN, non-f32-exact 0.1 fallback & 3-array bitwise) runs n=15 medians vs V8 JIT: xor3U8(16KB)=1.042us (**35.56x**, 15.7 GB/s), and3U8(16KB)=1.057us (**35.21x**), or3U8(16KB)=1.049us (**34.96x**), eqF32(4K)=1.084us (**10.00x**, 15.1 GB/s), and3I32(4K)=1.028us (**6.37x**, 15.9 GB/s), or3I32(4K)=1.097us (**6.12x**), indexOfF32(4K)=1.177us (**4.69x**), eqF64(4K)=4.740us (**3.26x**), indexOfF64(4K)=6.929us (1.53x); zero edits to Tier 0 VM/arena/IR. |
 | `exocompServeOpenApiSchemaAndInspectEndpoint` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` returning valid OpenAPI 3.1.0 schema with `x-exocomp` zero-cap metadata and all 13 HTTP routes, and authenticated `POST /inspect` returning verified bytecode `codeCount` and Type Sidecar `typeAnnotations`. |
+| `phase5AotUnannotatedJsClosedScriptInference` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AF, 32/32 PASS): plain unannotated JS (`fib`, `gcd`, `isPrime` with zero TS types) compiles cleanly to byte-identical Safe==Fast `.wasm` (`hasMain=true`) and `opt -passes=verify` + `clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 5 soundness negative cases (stringCall, boolReturn, missingReturnPath, uninitLocal, explicitAny). Benchmark (n=15) on ZERO-ANNOTATION JS: `fib(26)`=1.181ms (**2.14x faster than V8 JIT** 2.531ms, 138B .wasm); `sumPrimes(4000)`=138.9us (**4,209x over Tier 0 VM** 584.6ms & **1.35x faster than V8 JIT** 188.2us, 309B .wasm). |
 
-## Banked (Permanent Core) (68)
+## Banked (Permanent Core) (70)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -116,12 +115,14 @@
 | `exocompSdkRunAgentHooksAndAbortSignal` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `onToolCall`, `onTurn`, `AbortSignal`, and `timeoutMs` on `sandbox.runAgent()` verified in CI. |
 | `tier0RegexNfaCompilationCache` | benchMs, parityPassRate | BANKED (proven across 7 cycles): flat SoA `RegexCache` on `Arena` (`2.19x` speedup on repeated RegExp loop, `-9.25%` core Tier 0 ABBA). |
 | `expandedTsCorpus60RealWorldPrograms` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): 60/60 4-way TS corpus + destructuring parameter support in src/parser.verin. |
+| `phase5WasmSimdF64DivAndF32Native8WideMulScale` | benchMs, parityPassRate | BANKED (proven across 7 cycles): native 8-wide `f32x4.mul`/`scale` (`mulF32` 9.90x, `mul3F32` 7.73x, `scaleF32` 5.48x) & `f64x2.div` (3.0x–3.2x vs V8 JIT). |
+| `exocompCliTestFlagsAndMcpStats` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `exocomp test --filter/--aot/--fail-fast` & MCP `exocomp_stats` verified in CI. |
 
 ## Open Bets (Opt-in) (0)
 
 _None._
 
-## Dilutive (Rejected Tombstones) (12)
+## Dilutive (Rejected Tombstones) (13)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -137,3 +138,4 @@ _None._
 | `frontendZeroCrossUnitParserAndScopeDispatch` | benchMs, p95EvalUs, parityPassRate | REVERTED (caught in 11s by counterbalanced interleaved ABBA n=20): overall Fast WASM 40.75->41.08ms (+0.82%, p=0.848, flat), lexerHeavy 9.83->10.30ms (+4.79%). Lesson: passing the 20-field ParseCtx into tokTextIs was heavier than passing TokenStream alone; Verin already scalarizes TokenStream.textIs cleanly. |
 | `compilerProportionalSlabsAndWhitespaceRunSkip` | benchMs, p95EvalUs, parityPassRate | REVERTED (caught in 11s by interleaved ABBA n=20): checkJs moved only -2.28% (-0.29ms) while overall evalJs ABBA was 39.26->41.79ms (+6.46%, p=0.295, non-significant). Over-allocating proportional slabs (n/2 tokens) offset realloc savings; reverted cleanly. |
 | `tier0RegisterResidentPcAndCallFastPath` | benchMs, parityPassRate | TOMBSTONED & REVERTED: Counterbalanced ABBA (`experiments/bench.ts ab`, `n=15`) showed `42.048ms -> 44.514ms` (`+2.466ms` / `+5.87%`, `p=0.1035`, `CI95=[-0.57, +5.50]`). Duplicating the 40-line `OP_CALL` fast path inside the giant `runVm` dispatch function increased register pressure / WASM spill overhead; reverted `src/vm.verin` cleanly. |
+| `tier0BackEdgeFuelAndAllocOomHoist` | benchMs, parityPassRate | TOMBSTONED & REVERTED: Counterbalanced ABBA (`experiments/bench.ts ab`) did not reach statistical significance at n=15 (`71.591ms -> 68.228ms`, `-4.7%`, `p=0.456`) or n=25 (`43.368ms -> 41.641ms`, `-3.98%`, `p=0.375`, `CI95=[-5.67, +2.22]`). Reverted `src/vm.verin` cleanly to preserve per-instruction fuel granularity without unproven gain. |

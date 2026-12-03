@@ -65,6 +65,7 @@ interface {
     constHi: i32[]
     constCount: int
     allowTranscendental: bool
+    fnInferred: u8[]
   }
 
   /// AOT compilation plan for a single top-level TypeScript function.
@@ -524,6 +525,64 @@ impl {
     return false
   }
 
+  pure fn hasTypeAnnotation(ast: parser.AstPool, nodeId: int): bool {
+    for i in 0..ast.typeCount {
+      if ast.typeOwner[i] == nodeId { return true }
+    }
+    return false
+  }
+
+  pure fn stmtAlwaysReturns(ast: parser.AstPool, nodeId: int, depth: int): bool {
+    if nodeId == parser.NO_NODE || depth > 32 { return false }
+    k = ast.kind[nodeId]
+    if k == parser.NK_RETURN { return ast.a[nodeId] != parser.NO_NODE }
+    if k == parser.NK_BLOCK {
+      off = ast.a[nodeId]; ln = ast.b[nodeId]
+      for i in 0..ln {
+        if stmtAlwaysReturns(ast, ast.children[off + i], depth + 1) { return true }
+      }
+      return false
+    }
+    if k == parser.NK_IF {
+      return ast.c[nodeId] != parser.NO_NODE && stmtAlwaysReturns(ast, ast.b[nodeId], depth + 1) && stmtAlwaysReturns(ast, ast.c[nodeId], depth + 1)
+    }
+    return false
+  }
+
+  pure fn hasNoUninitVar(ast: parser.AstPool, nodeId: int, depth: int): bool {
+    if nodeId == parser.NO_NODE || depth > 32 { return true }
+    k = ast.kind[nodeId]
+    if k == parser.NK_VAR_DECL { return ast.c[nodeId] != parser.NO_NODE }
+    if k == parser.NK_BLOCK {
+      off = ast.a[nodeId]; ln = ast.b[nodeId]
+      for i in 0..ln {
+        if !hasNoUninitVar(ast, ast.children[off + i], depth + 1) { return false }
+      }
+      return true
+    }
+    if k == parser.NK_IF {
+      return hasNoUninitVar(ast, ast.b[nodeId], depth + 1) && hasNoUninitVar(ast, ast.c[nodeId], depth + 1)
+    }
+    if k == parser.NK_WHILE { return hasNoUninitVar(ast, ast.b[nodeId], depth + 1) }
+    if (k == parser.NK_DO_WHILE) { return hasNoUninitVar(ast, ast.a[nodeId], depth + 1) }
+    if k == parser.NK_FOR {
+      if ast.a[nodeId] != parser.NO_NODE && ast.kind[ast.a[nodeId]] == parser.NK_VAR_DECL && ast.c[ast.a[nodeId]] == parser.NO_NODE { return false }
+      return hasNoUninitVar(ast, ast.d[nodeId], depth + 1)
+    }
+    if (k == parser.NK_SWITCH) {
+      cOff = ast.b[nodeId]; cLen = ast.c[nodeId]
+      for i in 0..cLen {
+        cs = ast.children[cOff + i]
+        sOff = ast.b[cs]; sLen = ast.c[cs]
+        for j in 0..sLen {
+          if !hasNoUninitVar(ast, ast.children[sOff + j], depth + 1) { return false }
+        }
+      }
+      return true
+    }
+    return true
+  }
+
   pure fn checkSignature(ast: parser.AstPool, fnNodeId: int): bool {
     if ast.kind[fnNodeId] != parser.NK_FUNC_DECL { return false }
     fl = ast.flags[fnNodeId]
@@ -536,6 +595,23 @@ impl {
       pNode = ast.children[pOff + i]
       if ast.b[pNode] != parser.NO_NODE || ast.c[pNode] == 1 { return false }
       if lookupParamAotType(ast, pNode) < 0 { return false }
+    }
+    return true
+  }
+
+  pure fn checkInferredSignature(ast: parser.AstPool, fnNodeId: int): bool {
+    if ast.kind[fnNodeId] != parser.NK_FUNC_DECL { return false }
+    fl = ast.flags[fnNodeId]
+    if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 { return false }
+    if ast.a[fnNodeId] == parser.NO_NODE { return false }
+    // Return type must be `: number` or completely unannotated (rejects explicit `: any`, `: string`, `: boolean`)
+    if hasTypeAnnotation(ast, fnNodeId) && lookupNodeType(ast, fnNodeId) != parser.TY_NUMBER { return false }
+    pOff = ast.b[fnNodeId]
+    pLen = ast.c[fnNodeId]
+    for i in 0..pLen {
+      pNode = ast.children[pOff + i]
+      if ast.b[pNode] != parser.NO_NODE || ast.c[pNode] == 1 { return false }
+      if hasTypeAnnotation(ast, pNode) && lookupParamAotType(ast, pNode) < 0 { return false }
     }
     return true
   }
@@ -553,6 +629,7 @@ impl {
     fnParamOff = u32[](cap: 16)
     fnParamTypes = u8[](cap: 32)
     fnEligible = u8[](cap: 16)
+    fnInferred = u8[](cap: 16)
     fnExportIdx = i32[](cap: 16)
     constNameIds = u32[](cap: 16)
     constLo = i32[](cap: 16)
@@ -561,6 +638,18 @@ impl {
     constCnt = 0
     seenExecStmt = false
     emptyVars = u32[](cap: 0)
+
+    // Detect closed top-level script ending in `return <expr>` (enables sound zero-annotation JS numeric inference!)
+    lastExec = parser.NO_NODE
+    for i in 0..rootLen {
+      st0 = ast.children[rootOff + i]
+      sk0 = ast.kind[st0]
+      if (sk0 != parser.NK_EMPTY && sk0 != parser.NK_FUNC_DECL) {
+        lastExec = st0
+      }
+    }
+    hasTopReturn = lastExec != parser.NO_NODE && ast.kind[lastExec] == parser.NK_RETURN
+    anyInferred = false
 
     for i in 0..rootLen {
       stmt = ast.children[rootOff + i]
@@ -625,7 +714,11 @@ impl {
         pt = lookupParamAotType(ast, ast.children[pOff + p])
         fnParamTypes.push(pt >= 0 ? pt : VT_F64)
       }
-      fnEligible.push(checkSignature(ast, stmt) ? 1 : 0)
+      isExpl = checkSignature(ast, stmt)
+      isInf = !isExpl && hasTopReturn && checkInferredSignature(ast, stmt)
+      if isInf { anyInferred = true }
+      fnEligible.push((isExpl || isInf) ? 1 : 0)
+      fnInferred.push(isInf ? 1 : 0)
       fnExportIdx.push(-1)
       cnt += 1
     }
@@ -644,6 +737,7 @@ impl {
       constHi: constHi,
       constCount: constCnt,
       allowTranscendental: allowTranscendental,
+      fnInferred: fnInferred,
     }
 
     // Monotone fixed-point pruning
@@ -664,9 +758,57 @@ impl {
           vars.push(ast.a[ast.children[pOff + p]])
           vTypes.push(tbl.fnParamTypes[tpOff + p])
         }
-        if !checkStmt(ast, tbl, ast.d[fnN], vars, vTypes, 0, 0, 0) {
+        okBody = checkStmt(ast, tbl, ast.d[fnN], vars, vTypes, 0, 0, 0)
+        if okBody && tbl.fnInferred[i] == 1 {
+          okBody = stmtAlwaysReturns(ast, ast.d[fnN], 0) && checkMainReturnsNumeric(ast, ast.d[fnN], 0) && hasNoUninitVar(ast, ast.d[fnN], 0)
+        }
+        if !okBody {
           tbl.fnEligible[i] = 0
+          tbl.fnInferred[i] = 0
           changed = true
+        }
+      }
+    }
+
+    // Soundness closure: inferred unannotated helpers are ONLY valid if the entire closed script passes analyzeMainScript!
+    if anyInferred {
+      stillInf = false
+      for i in 0..cnt {
+        if tbl.fnEligible[i] == 1 && tbl.fnInferred[i] == 1 { stillInf = true }
+      }
+      if stillInf {
+        mainChk = analyzeMainScript(ast, tbl)
+        if !mainChk.eligible {
+          for i in 0..cnt {
+            if tbl.fnInferred[i] == 1 {
+              tbl.fnEligible[i] = 0
+              tbl.fnInferred[i] = 0
+            }
+          }
+          // Re-prune any explicit functions that depended on a dropped inferred helper
+          ch2 = true
+          r2 = 0
+          while ch2 && r2 < 16 {
+            ch2 = false
+            r2 += 1
+            for i in 0..cnt {
+              if tbl.fnEligible[i] == 0 { continue }
+              fnN = tbl.fnNodeIds[i]
+              pOff = ast.b[fnN]
+              pLen = ast.c[fnN]
+              tpOff = tbl.fnParamOff[i]
+              vars = u32[](cap: pLen + 8)
+              vTypes = u8[](cap: pLen + 8)
+              for p in 0..pLen {
+                vars.push(ast.a[ast.children[pOff + p]])
+                vTypes.push(tbl.fnParamTypes[tpOff + p])
+              }
+              if !checkStmt(ast, tbl, ast.d[fnN], vars, vTypes, 0, 0, 0) {
+                tbl.fnEligible[i] = 0
+                ch2 = true
+              }
+            }
+          }
         }
       }
     }
@@ -696,8 +838,15 @@ impl {
       return AotFnPlan { eligible: false, reason: "anonymous function", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
     }
     fnName = ast.getName(nameId)
+    isInfRow = false
+    for i in 0..tbl.count {
+      if tbl.fnNodeIds[i] == fnNodeId && tbl.fnEligible[i] == 1 && tbl.fnInferred[i] == 1 {
+        isInfRow = true
+        break
+      }
+    }
     retTy = lookupNodeType(ast, fnNodeId)
-    if retTy != parser.TY_NUMBER {
+    if retTy != parser.TY_NUMBER && !(isInfRow && !hasTypeAnnotation(ast, fnNodeId)) {
       return AotFnPlan { eligible: false, reason: "return type is not annotated 'number'", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
     }
 
@@ -713,6 +862,7 @@ impl {
         return AotFnPlan { eligible: false, reason: "default/rest parameters require Tier 0", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
       }
       pt = lookupParamAotType(ast, pNode)
+      if pt < 0 && isInfRow && !hasTypeAnnotation(ast, pNode) { pt = VT_F64 }
       if pt < 0 {
         return AotFnPlan { eligible: false, reason: "parameter missing 'number'|'Float64Array'|'Int32Array' Type Sidecar annotation", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
       }
