@@ -380,6 +380,26 @@ impl {
           buf.push(187) // 0xBB f64.promote_f32
           return
         }
+        if (mathOp == guard.MATH_POW) {
+          pExp = guard.matchExactIntPowExp(ast, ast.children[b + 1])
+          if (pExp == 0) {
+            emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+            buf.push(26) // drop
+            pushF64Const(buf, 0, 1072693248) // 1.0
+          } else if (pExp == 1) {
+            emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+          } else if (pExp == 2) {
+            emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+            buf.push(34); pushUleb(buf, tmpSlot)
+            buf.push(32); pushUleb(buf, tmpSlot)
+            buf.push(162) // f64.mul
+          } else {
+            pushF64Const(buf, 0, 1072693248) // 1.0
+            emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+            buf.push(163) // f64.div
+          }
+          return
+        }
         if mathOp == guard.MATH_SIGN {
           emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
           buf.push(34); pushUleb(buf, tmpSlot) // tee $tmp
@@ -429,6 +449,26 @@ impl {
       return
     }
     if k == parser.NK_BINARY {
+      if (a == lexer.TK_STARSTAR) {
+        pExp = guard.matchExactIntPowExp(ast, c)
+        if (pExp == 0) {
+          emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
+          buf.push(26)
+          pushF64Const(buf, 0, 1072693248)
+        } else if (pExp == 1) {
+          emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
+        } else if (pExp == 2) {
+          emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
+          buf.push(34); pushUleb(buf, tmpSlot)
+          buf.push(32); pushUleb(buf, tmpSlot)
+          buf.push(162)
+        } else {
+          pushF64Const(buf, 0, 1072693248)
+          emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
+          buf.push(163)
+        }
+        return
+      }
       if a == lexer.TK_PERCENT {
         emitExpr(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot)
         buf.push(34); pushUleb(buf, tmpSlot)
@@ -1186,6 +1226,17 @@ impl {
     }
     if k == parser.NK_IF {
       return hasSimdReduction(ast, tbl, plan, ast.b[nodeId]) || hasSimdReduction(ast, tbl, plan, ast.c[nodeId])
+    }
+    if (k == parser.NK_SWITCH) {
+      cOff = ast.b[nodeId]; cLen = ast.c[nodeId]
+      for i in 0..cLen {
+        cs = ast.children[cOff + i]
+        sOff = ast.b[cs]; sLen = ast.c[cs]
+        for j in 0..sLen {
+          if hasSimdReduction(ast, tbl, plan, ast.children[sOff + j]) { return true }
+        }
+      }
+      return false
     }
     if k == parser.NK_WHILE {
       sp = matchSimdLoop(ast, tbl, plan, ast.a[nodeId], ast.b[nodeId], parser.NO_NODE)
@@ -2042,6 +2093,106 @@ impl {
       buf.push(11)
       return
     }
+    if (k == parser.NK_SWITCH) {
+      if (c == 0) {
+        emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
+        buf.push(26) // drop
+        return
+      }
+      // Nested block ladder: block $exit { block $c_{k-1} { ... block $c_0 { dispatch } case0 } ... case_{k-1} }
+      for i in 0..(c + 1) {
+        buf.push(2); buf.push(64)
+      }
+      discSlot = tmpSlot + 2
+      emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
+      buf.push(33); pushUleb(buf, discSlot)
+      defIdx = -1
+      allDenseInt = true
+      nonDefCnt = 0
+      maxCaseInt = -1
+      for i in 0..c {
+        cs = ast.children[b + i]
+        tN = ast.a[cs]
+        if (tN == parser.NO_NODE) {
+          defIdx = i
+        } else {
+          nonDefCnt += 1
+          if (ast.kind[tN] == parser.NK_NUM_LIT) {
+            nIdx = ast.a[tN]
+            fv = f64.fromHalves(ast.numLo[nIdx], ast.numHi[nIdx])
+            if (fv >= 0.0 && fv <= 64.0 && int(fv) + 0.0 == fv) {
+              kInt = int(fv)
+              if kInt > maxCaseInt { maxCaseInt = kInt }
+            } else {
+              allDenseInt = false
+            }
+          } else {
+            allDenseInt = false
+          }
+        }
+      }
+      defTarget = defIdx >= 0 ? defIdx : c
+      if allDenseInt && nonDefCnt >= 8 && maxCaseInt >= 0 && maxCaseInt <= 64 {
+        // O(1) WASM hardware `br_table` jump table dispatch!
+        // Guard: trunc(d) == d && d >= 0.0 && d <= maxCaseInt (handles NaN, -0 -> 0, fractions, OOB!)
+        tblLen = maxCaseInt + 1
+        targets = i32[](cap: tblLen)
+        for v in 0..tblLen { targets.push(-1) }
+        for i in 0..c {
+          cs = ast.children[b + i]
+          tN = ast.a[cs]
+          if (tN != parser.NO_NODE) {
+            nIdx = ast.a[tN]
+            kInt = int(f64.fromHalves(ast.numLo[nIdx], ast.numHi[nIdx]))
+            if targets[kInt] < 0 { targets[kInt] = i }
+          }
+        }
+        buf.push(32); pushUleb(buf, discSlot)
+        buf.push(157) // 0x9D f64.trunc
+        buf.push(32); pushUleb(buf, discSlot); buf.push(97) // f64.eq
+        buf.push(32); pushUleb(buf, discSlot); pushF64Const(buf, 0, 0); buf.push(102) // f64.ge 0.0
+        buf.push(113) // i32.and
+        buf.push(32); pushUleb(buf, discSlot)
+        maxF = maxCaseInt + 0.0
+        pushF64Const(buf, f64.bitsLo(maxF), f64.bitsHi(maxF))
+        buf.push(101) // f64.le maxCaseInt
+        buf.push(113) // i32.and
+        buf.push(4); buf.push(64) // if void (depths inside `if` are +1!)
+        buf.push(32); pushUleb(buf, discSlot)
+        emitToI32(buf)
+        buf.push(14) // 0x0E br_table
+        pushUleb(buf, tblLen)
+        for v in 0..tblLen {
+          tgt = targets[v] >= 0 ? targets[v] : defTarget
+          pushUleb(buf, tgt + 1)
+        }
+        pushUleb(buf, defTarget + 1)
+        buf.push(11) // end if
+        buf.push(12); pushUleb(buf, defTarget)
+      } else {
+        for i in 0..c {
+          cs = ast.children[b + i]
+          if (ast.a[cs] != parser.NO_NODE) {
+            buf.push(32); pushUleb(buf, discSlot)
+            emitExpr(ast, tbl, plan, fnIdx, ast.a[cs], buf, tmpSlot, tmpAddrSlot)
+            buf.push(97) // f64.eq (exact JS === on f64: -0 === +0, NaN !== NaN)
+            buf.push(13); pushUleb(buf, i) // br_if $c_i
+          }
+        }
+        buf.push(12); pushUleb(buf, defTarget) // br $default or $exit
+      }
+      for i in 0..c {
+        buf.push(11) // end $c_i -> execution lands at case i (and falls through into case i+1!)
+        cs = ast.children[b + i]
+        sOff = ast.b[cs]
+        sLen = ast.c[cs]
+        for j in 0..sLen {
+          emitStmt(ast, tbl, plan, fnIdx, ast.children[sOff + j], buf, tmpSlot, tmpAddrSlot, c - 1 - i, cntDepth + (c - i), hasSimd)
+        }
+      }
+      buf.push(11) // end $exit
+      return
+    }
     if k == parser.NK_WHILE {
       if hasSimd {
         sp = matchSimdLoop(ast, tbl, plan, a, b, parser.NO_NODE)
@@ -2171,10 +2322,10 @@ impl {
       expBodies.push(0)
       pushUleb(expBodies, fnIdx)
 
-      // Function body: extra f64 locals (non-param locals + 2 scratch f64 tmps) + optional i32/v128 locals
-      extraF64 = (plan.localCount - plan.paramCount) + 2
+      // Function body: extra f64 locals (non-param locals + 3 scratch f64 tmps) + optional i32/v128 locals
+      extraF64 = (plan.localCount - plan.paramCount) + 3
       tmpSlot = plan.localCount
-      tmpAddrSlot = plan.localCount + 2
+      tmpAddrSlot = plan.localCount + 3
       fnHasSimd = plan.usesMemory && hasSimdReduction(ast, tbl, plan, ast.d[stmt])
       fnBody = u8[](cap: 128)
       if fnHasSimd {
@@ -2232,7 +2383,7 @@ impl {
       expBodies.push(0)
       pushUleb(expBodies, mainIdx)
 
-      extraF64m = mainPlan.localCount + 2
+      extraF64m = mainPlan.localCount + 3
       tmpSlotM = mainPlan.localCount
       fnBodyM = u8[](cap: 128)
       fnBodyM.push(1)
@@ -2242,7 +2393,7 @@ impl {
         stmt = ast.children[rootOff + i]
         sk = ast.kind[stmt]
         if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY) { continue }
-        emitStmt(ast, tbl, mainPlan, mainIdx, stmt, fnBodyM, tmpSlotM, tmpSlotM + 2, 0, 0, false)
+        emitStmt(ast, tbl, mainPlan, mainIdx, stmt, fnBodyM, tmpSlotM, tmpSlotM + 3, 0, 0, false)
       }
       pushF64Const(fnBodyM, 0, 0)
       fnBodyM.push(11)

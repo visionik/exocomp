@@ -205,6 +205,50 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     assert.equal(expRep.tier0Fallbacks[0].name, "fmt");
     assert.ok(expRep.tier0Fallbacks[0].hint.length > 10);
 
+    // 12. SDK `runAgent()` lifecycle hooks (`onToolCall`, `onTurn`) & cooperative `AbortSignal` / `timeoutMs`
+    const toolEvents: Array<{ name: string; turn: number }> = [];
+    const turnEvents: Array<{ turn: number; toolCalls: number; hasSnap: boolean }> = [];
+    const hooked = await sb.runAgent(
+      `
+        const [a, b] = await Promise.all([tools.math.inc(10), tools.math.inc(20)]);
+        const c = await tools.math.inc(a + b);
+        return c;
+      `,
+      { "math.inc": async (x: number) => x + 1 },
+      {
+        onToolCall: (e) => toolEvents.push({ name: e.name, turn: e.turn }),
+        onTurn: (t) => turnEvents.push({ turn: t.turn, toolCalls: t.toolCalls, hasSnap: Boolean(t.snapshot) }),
+      },
+    );
+    assert.equal(hooked.status, "completed");
+    assert.equal(hooked.value, 33);
+    assert.equal(toolEvents.length, 3);
+    assert.deepEqual(
+      turnEvents.map((t) => [t.turn, t.toolCalls, t.hasSnap]),
+      [
+        [1, 2, true],
+        [2, 1, true],
+      ],
+    );
+
+    // Pre-aborted AbortSignal returns status: "aborted" cleanly without running turns
+    const ac = new AbortController();
+    ac.abort("cancelled-by-caller");
+    const preAborted = await sb.runAgent("return await tools.math.inc(1);", { "math.inc": async (x: number) => x + 1 }, { signal: ac.signal });
+    assert.equal(preAborted.status, "aborted");
+    assert.equal(preAborted.turns, 0);
+
+    // Cooperative timeoutMs aborts a stalled host tool handler cleanly
+    const tAbort0 = performance.now();
+    const timedOut = await sb.runAgent(
+      "return await tools.net.slow();",
+      { "net.slow": () => new Promise((r) => setTimeout(() => r(1), 2000)) },
+      { timeoutMs: 40 },
+    );
+    assert.equal(timedOut.status, "aborted");
+    assert.equal(timedOut.kind, "Aborted");
+    assert.ok(performance.now() - tAbort0 < 500, "timeoutMs should abort promptly without waiting for 2s tool");
+
     // Idempotent close
     sb.close();
   } finally {

@@ -8,6 +8,7 @@
  *   const agent = await sb.runAgent(code, { "kv.get": async (k) => 21 });
  *   sb.close();
  */
+import { performance } from "node:perf_hooks";
 import { explainCode, loadExocompEngine, renderToolsDts, type ExocompEnvelope } from "../bin/exocomp.ts";
 
 export type { ExocompEnvelope };
@@ -28,12 +29,20 @@ export interface AgentRunOptions extends EvalOptions {
   maxTurns?: number;
   /** If true (default), verify SPEC 5.2 static tool manifest against `handlers` before executing. */
   enforceStaticManifest?: boolean;
+  /** Optional cooperative AbortSignal to cancel the agent before/between turns or slow tool calls. */
+  signal?: AbortSignal;
+  /** Optional wall-clock timeout in milliseconds for the multi-turn agent run. */
+  timeoutMs?: number;
+  /** Optional lifecycle hook invoked for every host tool call dispatched by the agent. */
+  onToolCall?: (event: { id: number; name: string; args: unknown[]; turn: number }) => void;
+  /** Optional lifecycle hook invoked after each suspend/resume turn completes. */
+  onTurn?: (event: { turn: number; toolCalls: number; snapshot?: string; elapsedMs: number }) => void;
 }
 
 export type ToolHandler = (...args: any[]) => unknown | Promise<unknown>;
 
 export interface AgentRunResult {
-  status: "completed" | "faulted" | "rejected" | "suspended";
+  status: "completed" | "faulted" | "rejected" | "suspended" | "aborted";
   value?: unknown;
   kind?: string;
   message?: string;
@@ -471,10 +480,27 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
       let totalFuel = 0;
       const snapshots: string[] = [];
 
+      const signals: AbortSignal[] = [];
+      if (opts?.signal) signals.push(opts.signal);
+      if (opts?.timeoutMs != null && opts.timeoutMs > 0) signals.push(AbortSignal.timeout(opts.timeoutMs));
+      const activeSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+      const makeAborted = (): AgentRunResult => ({
+        status: "aborted",
+        kind: "Aborted",
+        message: String(activeSignal?.reason ?? "Agent execution aborted"),
+        turns,
+        toolCalls,
+        totalFuel,
+        snapshots,
+      });
+
+      if (activeSignal?.aborted) return makeAborted();
+
       let env = eng.snapshotJs(code, "[]", fuel, maxMem);
       totalFuel += env.fuelUsed ?? 0;
 
       while (env.status === "suspended") {
+        if (activeSignal?.aborted) return makeAborted();
         if (turns >= maxTurns) {
           return {
             status: "faulted",
@@ -486,21 +512,25 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
             snapshots,
           };
         }
+        const turnT0 = performance.now();
         turns += 1;
-        if (typeof env.snapshot === "string") snapshots.push(env.snapshot);
+        const snapHex = typeof env.snapshot === "string" ? env.snapshot : undefined;
+        if (snapHex) snapshots.push(snapHex);
 
         const calls: Array<{ id: number; name: string; args: unknown[] }> = Array.isArray(env.calls) ? env.calls : [];
         toolCalls += calls.length;
 
-        // SPEC Section 5.3.2: execute all batched calls concurrently!
-        const results = await Promise.all(
+        // SPEC Section 5.3.2: execute all batched calls concurrently (with optional AbortSignal race)!
+        const batchPromise = Promise.all(
           calls.map(async (c) => {
+            const cArgs = Array.isArray(c.args) ? c.args : [];
+            opts?.onToolCall?.({ id: c.id, name: c.name, args: cArgs, turn: turns });
             const fn = handlers[c.name];
             if (!fn) {
               return { id: c.id, ok: false, error: `Unauthorized tool '${c.name}'` };
             }
             try {
-              const value = await fn(...(Array.isArray(c.args) ? c.args : []));
+              const value = await fn(...cArgs);
               return { id: c.id, ok: true, value };
             } catch (err: any) {
               return { id: c.id, ok: false, error: String(err?.message ?? err) };
@@ -508,8 +538,33 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
           }),
         );
 
+        let results: Array<{ id: number; ok: boolean; value?: unknown; error?: string }>;
+        if (activeSignal) {
+          let onAbort: (() => void) | undefined;
+          const abortPromise = new Promise<"__aborted__">((resolveAbort) => {
+            if (activeSignal.aborted) {
+              resolveAbort("__aborted__");
+              return;
+            }
+            onAbort = () => resolveAbort("__aborted__");
+            activeSignal.addEventListener("abort", onAbort, { once: true });
+          });
+          const raced = await Promise.race([batchPromise, abortPromise]);
+          if (onAbort) activeSignal.removeEventListener("abort", onAbort);
+          if (raced === "__aborted__" || activeSignal.aborted) return makeAborted();
+          results = raced;
+        } else {
+          results = await batchPromise;
+        }
+
         env = eng.resumeJs(String(env.snapshot), JSON.stringify(results), fuel, maxMem);
         totalFuel += env.fuelUsed ?? 0;
+        opts?.onTurn?.({
+          turn: turns,
+          toolCalls: calls.length,
+          snapshot: snapHex,
+          elapsedMs: Number((performance.now() - turnT0).toFixed(3)),
+        });
       }
 
       return {

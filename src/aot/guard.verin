@@ -27,6 +27,7 @@ interface {
   const MATH_CLZ32: int = 9
   const MATH_SIGN: int = 10
   const MATH_FROUND: int = 11
+  const MATH_POW: int = 12
 
   // Supported exact IEEE-754 Math.* numeric constants
   const MC_NONE: int = 0
@@ -80,6 +81,9 @@ interface {
 
   /// Match a supported `Math.<op>(...)` call (returns MATH_* or MATH_NONE).
   pure fn matchMathIntrinsic(ast: parser.AstPool, calleeNode: int, argCount: int, vars: u32[]): int
+
+  /// Match a 0-ULP-exact small integer exponent literal (0, 1, 2, or -1), returning 99 otherwise.
+  pure fn matchExactIntPowExp(ast: parser.AstPool, nodeId: int): int
 
   /// Match a supported `Math.<CONST>` member expression (returns MC_* or MC_NONE).
   pure fn matchMathConst(ast: parser.AstPool, nodeId: int, vars: u32[]): int
@@ -204,9 +208,32 @@ impl {
       if astNameEqStr(ast, propId, "min") { return MATH_MIN }
       if astNameEqStr(ast, propId, "max") { return MATH_MAX }
       if astNameEqStr(ast, propId, "imul") { return MATH_IMUL }
+      if astNameEqStr(ast, propId, "pow") { return MATH_POW }
       return MATH_NONE
     }
     return MATH_NONE
+  }
+
+  fn matchExactIntPowExp {
+    if (nodeId == parser.NO_NODE) { return 99 }
+    k = ast.kind[nodeId]
+    if (k == parser.NK_NUM_LIT) {
+      idx = ast.a[nodeId]
+      v = f64.fromHalves(ast.numLo[idx], ast.numHi[idx])
+      if (v == 0.0) { return 0 }
+      if (v == 1.0) { return 1 }
+      if (v == 2.0) { return 2 }
+      return 99
+    }
+    if (k == parser.NK_UNARY && ast.a[nodeId] == lexer.TK_MINUS) {
+      sub = ast.b[nodeId]
+      if (sub != parser.NO_NODE && ast.kind[sub] == parser.NK_NUM_LIT) {
+        idx = ast.a[sub]
+        v = f64.fromHalves(ast.numLo[idx], ast.numHi[idx])
+        if (v == 1.0) { return -1 }
+      }
+    }
+    return 99
   }
 
   fn matchMathConst {
@@ -329,6 +356,10 @@ impl {
       return sl >= 0 && vTypes[sl] == VT_F64
     }
     if k == parser.NK_BINARY {
+      if (a == lexer.TK_STARSTAR) {
+        if (matchExactIntPowExp(ast, c) == 99) { return false }
+        return checkExpr(ast, tbl, b, vars, vTypes, depth + 1)
+      }
       if !isSupportedBinOp(a) { return false }
       return checkExpr(ast, tbl, b, vars, vTypes, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
     }
@@ -352,7 +383,9 @@ impl {
       return checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
     }
     if k == parser.NK_CALL {
-      if matchMathIntrinsic(ast, a, c, vars) != MATH_NONE {
+      mOp = matchMathIntrinsic(ast, a, c, vars)
+      if mOp != MATH_NONE {
+        if (mOp == MATH_POW && matchExactIntPowExp(ast, ast.children[b + 1]) == 99) { return false }
         for i in 0..c {
           if !checkExpr(ast, tbl, ast.children[b + i], vars, vTypes, depth + 1) { return false }
         }
@@ -380,7 +413,7 @@ impl {
     return false
   }
 
-  fn checkStmt(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], vTypes: u8[], loopDepth: int, depth: int): bool {
+  fn checkStmt(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], vTypes: u8[], loopDepth: int, switchDepth: int, depth: int): bool {
     if nodeId == parser.NO_NODE { return true }
     if depth > 32 { return false }
     k = ast.kind[nodeId]
@@ -389,12 +422,15 @@ impl {
     c = ast.c[nodeId]
     d = ast.d[nodeId]
     if k == parser.NK_EMPTY { return true }
-    if k == parser.NK_BREAK || k == parser.NK_CONTINUE {
+    if k == parser.NK_BREAK {
+      return loopDepth > 0 || switchDepth > 0
+    }
+    if k == parser.NK_CONTINUE {
       return loopDepth > 0
     }
     if k == parser.NK_BLOCK {
       for i in 0..b {
-        if !checkStmt(ast, tbl, ast.children[a + i], vars, vTypes, loopDepth, depth + 1) { return false }
+        if !checkStmt(ast, tbl, ast.children[a + i], vars, vTypes, loopDepth, switchDepth, depth + 1) { return false }
       }
       return true
     }
@@ -416,27 +452,41 @@ impl {
     }
     if k == parser.NK_IF {
       if !checkExpr(ast, tbl, a, vars, vTypes, depth + 1) { return false }
-      if !checkStmt(ast, tbl, b, vars, vTypes, loopDepth, depth + 1) { return false }
-      if c != parser.NO_NODE && !checkStmt(ast, tbl, c, vars, vTypes, loopDepth, depth + 1) { return false }
+      if !checkStmt(ast, tbl, b, vars, vTypes, loopDepth, switchDepth, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkStmt(ast, tbl, c, vars, vTypes, loopDepth, switchDepth, depth + 1) { return false }
+      return true
+    }
+    if (k == parser.NK_SWITCH) {
+      if !checkExpr(ast, tbl, a, vars, vTypes, depth + 1) { return false }
+      for i in 0..c {
+        cs = ast.children[b + i]
+        if (ast.kind[cs] != parser.NK_SWITCH_CASE) { return false }
+        if (ast.a[cs] != parser.NO_NODE && !checkExpr(ast, tbl, ast.a[cs], vars, vTypes, depth + 1)) { return false }
+        sOff = ast.b[cs]
+        sLen = ast.c[cs]
+        for j in 0..sLen {
+          if !checkStmt(ast, tbl, ast.children[sOff + j], vars, vTypes, loopDepth, switchDepth + 1, depth + 1) { return false }
+        }
+      }
       return true
     }
     if k == parser.NK_WHILE {
-      return checkExpr(ast, tbl, a, vars, vTypes, depth + 1) && checkStmt(ast, tbl, b, vars, vTypes, loopDepth + 1, depth + 1)
+      return checkExpr(ast, tbl, a, vars, vTypes, depth + 1) && checkStmt(ast, tbl, b, vars, vTypes, loopDepth + 1, switchDepth, depth + 1)
     }
     if (k == parser.NK_DO_WHILE) {
-      return checkStmt(ast, tbl, a, vars, vTypes, loopDepth + 1, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, depth + 1)
+      return checkStmt(ast, tbl, a, vars, vTypes, loopDepth + 1, switchDepth, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, depth + 1)
     }
     if k == parser.NK_FOR {
       if a != parser.NO_NODE {
         if ast.kind[a] == parser.NK_VAR_DECL {
-          if !checkStmt(ast, tbl, a, vars, vTypes, loopDepth, depth + 1) { return false }
+          if !checkStmt(ast, tbl, a, vars, vTypes, loopDepth, switchDepth, depth + 1) { return false }
         } else {
           if !checkExpr(ast, tbl, a, vars, vTypes, depth + 1) { return false }
         }
       }
       if b != parser.NO_NODE && !checkExpr(ast, tbl, b, vars, vTypes, depth + 1) { return false }
       if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, vTypes, depth + 1) { return false }
-      return checkStmt(ast, tbl, d, vars, vTypes, loopDepth + 1, depth + 1)
+      return checkStmt(ast, tbl, d, vars, vTypes, loopDepth + 1, switchDepth, depth + 1)
     }
     return false
   }
@@ -576,7 +626,7 @@ impl {
           vars.push(ast.a[ast.children[pOff + p]])
           vTypes.push(tbl.fnParamTypes[tpOff + p])
         }
-        if !checkStmt(ast, tbl, ast.d[fnN], vars, vTypes, 0, 0) {
+        if !checkStmt(ast, tbl, ast.d[fnN], vars, vTypes, 0, 0, 0) {
           tbl.fnEligible[i] = 0
           changed = true
         }
@@ -633,7 +683,7 @@ impl {
       vTypes.push(pt)
     }
 
-    if !checkStmt(ast, tbl, bodyNode, vars, vTypes, 0, 0) {
+    if !checkStmt(ast, tbl, bodyNode, vars, vTypes, 0, 0, 0) {
       return AotFnPlan { eligible: false, reason: "body contains dynamic/heap/Proxy operations (falling back to Tier 0)", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: vars.len, usesMemory: false, varNameIds: empty, varTypes: emptyT }
     }
 
@@ -686,6 +736,17 @@ impl {
     if k == parser.NK_IF {
       return checkMainReturnsNumeric(ast, ast.b[nodeId], depth + 1) && checkMainReturnsNumeric(ast, ast.c[nodeId], depth + 1)
     }
+    if (k == parser.NK_SWITCH) {
+      cOff = ast.b[nodeId]; cLen = ast.c[nodeId]
+      for i in 0..cLen {
+        cs = ast.children[cOff + i]
+        sOff = ast.b[cs]; sLen = ast.c[cs]
+        for j in 0..sLen {
+          if !checkMainReturnsNumeric(ast, ast.children[sOff + j], depth + 1) { return false }
+        }
+      }
+      return true
+    }
     if k == parser.NK_WHILE {
       return checkMainReturnsNumeric(ast, ast.b[nodeId], depth + 1)
     }
@@ -716,7 +777,7 @@ impl {
       if sk == parser.NK_VAR_DECL && ast.c[stmt] == parser.NO_NODE {
         return AotFnPlan { eligible: false, reason: "uninitialized top-level var", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
       }
-      if !checkStmt(ast, tbl, stmt, vars, vTypes, 0, 0) {
+      if !checkStmt(ast, tbl, stmt, vars, vTypes, 0, 0, 0) {
         return AotFnPlan { eligible: false, reason: "top-level body requires Tier 0", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT }
       }
       if !checkMainReturnsNumeric(ast, stmt, 0) {
