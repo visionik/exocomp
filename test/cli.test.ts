@@ -237,7 +237,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const listRes = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     assert.deepEqual(
       listRes.result.tools.map((t: any) => t.name),
-      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume", "exocomp_batch", "exocomp_explain"],
+      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume", "exocomp_batch", "exocomp_explain", "exocomp_stats"],
     );
     const evalCall = await mcpRpc({
       jsonrpc: "2.0",
@@ -337,6 +337,17 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const expMcpP = JSON.parse(expMcp.result.content[0].text);
     assert.equal(expMcp.result.isError, false);
     assert.equal(expMcpP.tier1Functions[0].simd, true);
+    const statsMcp = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "exocomp_stats", arguments: {} },
+    });
+    const statsMcpP = JSON.parse(statsMcp.result.content[0].text);
+    assert.equal(statsMcp.result.isError, false);
+    assert.ok(statsMcpP.totalEvals >= 4);
+    assert.ok(statsMcpP.tier1Evals >= 2);
+    assert.ok(statsMcpP.aotCacheHits >= 1);
     mcpProc.stdin.end();
 
     // 14. `exocomp snapshot` + `exocomp resume` SPEC 12 EXOC binary checkpoint + tamper rejection
@@ -763,6 +774,33 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(benchV8.v8.parity, true);
     assert.ok(benchV8.v8.p50Ms >= 0);
     assert.ok(benchV8.tier1 && benchV8.tier1.speedupVsTier0 > 10, `Expected Tier1 speedup >10x, got ${benchV8.tier1?.speedupVsTier0}`);
+
+    // 24. `exocomp test --filter --aot --fail-fast --json`
+    const testDir24 = join(dir, "suite24");
+    mkdirSync(testDir24, { recursive: true });
+    writeFileSync(join(testDir24, "01_fail.ts"), "eval('1');\n", "utf8");
+    writeFileSync(join(testDir24, "02_math_aot.ts"), "let s: number = 0; for (let i: number = 1; i <= 50; i++) s += i; return s;\n", "utf8");
+    writeFileSync(join(testDir24, "03_other.ts"), "return 'ok';\n", "utf8");
+
+    const filtRes = JSON.parse(
+      execFileSync(process.execPath, [CLI, "test", testDir24, "--filter", "math", "--aot", "--json"], { encoding: "utf8" }),
+    );
+    assert.equal(filtRes.ok, true);
+    assert.equal(filtRes.total, 1);
+    assert.equal(filtRes.tier1Hits, 1);
+    assert.equal(filtRes.results[0].tier, 1);
+
+    let ffOut = "";
+    try {
+      execFileSync(process.execPath, [CLI, "test", testDir24, "--fail-fast", "--json"], { encoding: "utf8" });
+      assert.fail("Expected non-zero exit code on --fail-fast failure");
+    } catch (err: any) {
+      ffOut = String(err.stdout ?? "");
+    }
+    const ffRes = JSON.parse(ffOut);
+    assert.equal(ffRes.ok, false);
+    assert.equal(ffRes.ran, 1);
+    assert.equal(ffRes.total, 3);
 
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
