@@ -1076,24 +1076,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `createExocompPool` bounded concurrency, `evalAll`, `runAgentAll`, `profile`, `stats()`, and `close()` verified in test/sdk.test.ts.",
   },
   phase5WasmSimdU8SatAddSubAvgrAbsDiff: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 10 32-byte/iter WASM 128-bit SIMD `Uint8Array` image/pixel arithmetic kernels in src/aot/wasm_aot.verin — saturating scalar/2-buf/3-buf add (`Math.min(255, a + b)` via `i8x16.add_sat_u`) and sub (`Math.max(0, a - b)` via `i8x16.sub_sat_u`), hardware rounding pixel average (`(a[i] + b[i] + 1) >> 1` via `i8x16.avgr_u`), branchless L1 pixel diff (`Math.abs(a[i] - b[i])` via `sub_sat_u` + `v128.or`), and wrapping `y[i] += x[i]` / `y[i] -= x[i]` (`i8x16.add`/`sub`) — beats Node v22 V8 TurboFan JIT by >20x-50x with 100% byte-exact parity across all 256×256 byte pairs and zero Tier 0 VM overhead.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5AI, 35/35 PASS): 10 kernels in 3,136B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on boundary bytes 0/1/127/128/254/255, out-of-range deltas -10/1.5/300/NaN scalar fallback & partial-overlap aliasing) runs n=15 medians vs Node v22 V8 JIT (16KB buffers): darkenU8=0.562us (**47.87x**, 29.1 GB/s), addSat3U8=1.071us (**47.01x**, 15.3 GB/s), subSat3U8=1.092us (**46.40x**, 15.0 GB/s), brightenU8=0.559us (**43.67x**, 29.3 GB/s), subWrapU8=0.758us (**32.63x**, 21.6 GB/s), addWrapU8=0.784us (**31.77x**, 20.9 GB/s), absDiffU8=1.161us (**27.88x**, 14.1 GB/s), blendAvgU8=1.076us (**25.71x**, 15.2 GB/s); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 10 32B/iter Uint8Array image/pixel SIMD kernels (darkenU8 47.87x, brightenU8 43.67x, addSat3U8 47.01x, blendAvgU8 25.71x vs V8) verified in Phase 5AI.",
   },
   expandedTsCorpus80RealWorldPrograms: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Expanding `test/corpus/` from 70 to 80 standalone real-world TypeScript programs (Union-Find Kruskal MST, Iterative Segment Tree RMQ, Double-Hash Bloom Filter, KMP String Search, Wagner-Fischer Levenshtein Edit Distance, 5-Field POSIX Cron Parser, HTTP Param/Wildcard URL Router, Inline Markdown-to-HTML Parser, Gaussian Elimination LU Linear Solver, Event-Sourced Bank Ledger) verified 100% 4-way (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`) strengthens real-world TypeScript coverage with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/corpus.test.ts PASS: 80/80 standalone real-world `.ts` programs verified 100% 4-way identical across Safe WASM == Fast WASM == LLVM Native == Node.js V8 (zero edits to Tier 0 VM/parser required).",
+      "BANKED (proven across 7 cycles; superseded by 100-program 4-way TS corpus): 80/80 standalone .ts corpus programs verified 4-way.",
   },
   phase5AotLocalDenseNumericArraysInMain: {
     status: "accretive",
@@ -1214,6 +1214,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100, benchP50=1.341ms): verified `--stdio` `{\"id\":\"p1\",\"op\":\"profile\",\"code\":\"...a.indexOf(99)...\"}` returning `ok=true`, `value=42`, `tier1.eligible=true`, `tier1.simd=true`, and `tier0.fuelUsed>0` — completing full 5-surface `profile` parity.",
+  },
+  phase5AotMathRoundHypotAndNumberPredicates: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 0-ULP IEEE-754-exact `Math.round(x)` (Sterbenz-exact ties-to-+Infinity incl. `-0.5 -> -0` and `0.5 - 2^-54 -> 0`), overflow-safe 2-arg `Math.hypot(a, b)`, `Number.isNaN`/`isFinite`/`isInteger`/`isSafeInteger` (plus global `isNaN`/`isFinite`), and `Number.{EPSILON,MAX_SAFE_INTEGER,MIN_SAFE_INTEGER,POSITIVE_INFINITY,NEGATIVE_INFINITY,NaN,MAX_VALUE,MIN_VALUE}` constants across src/aot/guard.verin, wasm_aot.verin, and llvm_aot.verin eliminates Tier 0 fallbacks on numeric rounding/validation/geometry loops and beats Node v22 V8 TurboFan JIT with 100% IEEE-754 soundness.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AP, 42/42 PASS): 0-ULP `Object.is`-exact `Math.round` across 20 IEEE-754 boundary values (`-0.5 -> -0`, `0.49999999999999994 -> 0`, `2^52+1`, `±Inf`, `NaN`), overflow-safe `Math.hypot` (`1e300`, `1e-300`, `(Inf, NaN) -> Inf`), `Number.isNaN`/`isFinite`/`isInteger`/`isSafeInteger` + global `isNaN`/`isFinite`, and all 8 `Number.*` constants compile cleanly to Safe==Fast byte-identical `.wasm` & `opt -passes=verify`/`clang -O3` LLVM native while rejecting direct boolean returns back to Tier 0. Benchmark (n=15, warmup=3, zero annotations): `mathHypot4096` (263B .wasm) = 28.52us (**6.72x faster than Node V8 JIT** 191.79us & **5,997x vs Tier 0 VM** 171.04ms); `mathRound4096` (247B .wasm) = 24.94us (**26,107x vs Tier 0 VM** 651.14ms); `numValidate4096` (227B .wasm) = 25.82us (**1,027x vs Tier 0 VM** 26.52ms).",
+  },
+  expandedTsCorpus100RealWorldPrograms: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Expanding test/corpus/ from 90 to the milestone 100 standalone real-world TypeScript programs (91..100: topological Kahn scheduler, Levenshtein edit distance, Bloom filter bitset, Runge-Kutta RK4 ODE solver, Huffman prefix coding, KMP substring search, Conway Game of Life step, JSON Patch RFC-6902 applier, SQL-like query planner/aggregator, and mini stack bytecode VM) verified 100% 4-way (Safe WASM == Fast WASM == LLVM Native == Node.js V8), plus refreshing README.md with verified Cycle 48–50 milestones strengthens coverage and documentation with zero runtime regression.",
+    metric: "parityPassRate, dxAxScore",
+    evidence:
+      "test/corpus.test.ts PASS: **100/100** standalone .ts programs (including new 91_kahn_topological_sort.ts through 100_bytecode_stack_vm.ts) PASSED 100% 4-way differential parity (Safe WASM == Fast WASM == LLVM Native == Node.js V8), and README.md refreshed with all verified Cycle 48–50 milestones.",
   },
 });
 

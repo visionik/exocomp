@@ -366,7 +366,7 @@ impl {
       }
       mathOp = guard.matchMathIntrinsic(ast, a, c, plan.varNameIds)
       if mathOp != guard.MATH_NONE {
-        if (mathOp != guard.MATH_POW) { usedMath[mathOp] = 1 }
+        if (mathOp != guard.MATH_POW && mathOp <= guard.MATH_ATAN2) { usedMath[mathOp] = 1 }
         a0 = emitExpr(ast, tbl, plan, ast.children[b], sb, st, usedMath)
         res = reg(nextId(st))
         if mathOp == guard.MATH_ABS {
@@ -379,6 +379,68 @@ impl {
           sb.push("  "); sb.push(res); sb.push(" = call double @llvm.floor.f64(double "); sb.push(a0); sb.push(")\n")
         } else if mathOp == guard.MATH_TRUNC {
           sb.push("  "); sb.push(res); sb.push(" = call double @llvm.trunc.f64(double "); sb.push(a0); sb.push(")\n")
+        } else if mathOp == guard.MATH_ROUND {
+          usedMath[guard.MATH_ABS] = 1; usedMath[guard.MATH_FLOOR] = 1
+          axR = reg(nextId(st)); smR = reg(nextId(st)); lt0 = reg(nextId(st)); geNh = reg(nextId(st)); isNz = reg(nextId(st))
+          flR = reg(nextId(st)); diffR = reg(nextId(st)); geH = reg(nextId(st)); flP1 = reg(nextId(st)); s1R = reg(nextId(st)); s2R = reg(nextId(st))
+          sb.push("  "); sb.push(axR); sb.push(" = call double @llvm.fabs.f64(double "); sb.push(a0); sb.push(")\n")
+          sb.push("  "); sb.push(smR); sb.push(" = fcmp olt double "); sb.push(axR); sb.push(", 0x4330000000000000\n")
+          sb.push("  "); sb.push(lt0); sb.push(" = fcmp olt double "); sb.push(a0); sb.push(", 0.000000e+00\n")
+          sb.push("  "); sb.push(geNh); sb.push(" = fcmp oge double "); sb.push(a0); sb.push(", -5.000000e-01\n")
+          sb.push("  "); sb.push(isNz); sb.push(" = and i1 "); sb.push(lt0); sb.push(", "); sb.push(geNh); sb.push("\n")
+          sb.push("  "); sb.push(flR); sb.push(" = call double @llvm.floor.f64(double "); sb.push(a0); sb.push(")\n")
+          sb.push("  "); sb.push(diffR); sb.push(" = fsub double "); sb.push(a0); sb.push(", "); sb.push(flR); sb.push("\n")
+          sb.push("  "); sb.push(geH); sb.push(" = fcmp oge double "); sb.push(diffR); sb.push(", 5.000000e-01\n")
+          sb.push("  "); sb.push(flP1); sb.push(" = fadd double "); sb.push(flR); sb.push(", 1.000000e+00\n")
+          sb.push("  "); sb.push(s1R); sb.push(" = select i1 "); sb.push(geH); sb.push(", double "); sb.push(flP1); sb.push(", double "); sb.push(flR); sb.push("\n")
+          sb.push("  "); sb.push(s2R); sb.push(" = select i1 "); sb.push(isNz); sb.push(", double -0.000000e+00, double "); sb.push(s1R); sb.push("\n")
+          sb.push("  "); sb.push(res); sb.push(" = select i1 "); sb.push(smR); sb.push(", double "); sb.push(s2R); sb.push(", double "); sb.push(a0); sb.push("\n")
+        } else if mathOp == guard.MATH_HYPOT {
+          usedMath[guard.MATH_ABS] = 1; usedMath[guard.MATH_SQRT] = 1; usedMath[guard.MATH_MAX] = 1
+          a1 = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
+          axH = reg(nextId(st)); ayH = reg(nextId(st)); iA = reg(nextId(st)); iB = reg(nextId(st)); anyInf = reg(nextId(st))
+          scH = reg(nextId(st)); isZ = reg(nextId(st)); safeSc = reg(nextId(st)); r0 = reg(nextId(st)); r1 = reg(nextId(st))
+          sq0 = reg(nextId(st)); sq1 = reg(nextId(st)); smSq = reg(nextId(st)); sr = reg(nextId(st)); scVal = reg(nextId(st)); sZ = reg(nextId(st))
+          sb.push("  "); sb.push(axH); sb.push(" = call double @llvm.fabs.f64(double "); sb.push(a0); sb.push(")\n")
+          sb.push("  "); sb.push(ayH); sb.push(" = call double @llvm.fabs.f64(double "); sb.push(a1); sb.push(")\n")
+          sb.push("  "); sb.push(iA); sb.push(" = fcmp oeq double "); sb.push(axH); sb.push(", 0x7FF0000000000000\n")
+          sb.push("  "); sb.push(iB); sb.push(" = fcmp oeq double "); sb.push(ayH); sb.push(", 0x7FF0000000000000\n")
+          sb.push("  "); sb.push(anyInf); sb.push(" = or i1 "); sb.push(iA); sb.push(", "); sb.push(iB); sb.push("\n")
+          sb.push("  "); sb.push(scH); sb.push(" = call double @llvm.maximum.f64(double "); sb.push(axH); sb.push(", double "); sb.push(ayH); sb.push(")\n")
+          sb.push("  "); sb.push(isZ); sb.push(" = fcmp oeq double "); sb.push(scH); sb.push(", 0.000000e+00\n")
+          sb.push("  "); sb.push(safeSc); sb.push(" = select i1 "); sb.push(isZ); sb.push(", double 1.000000e+00, double "); sb.push(scH); sb.push("\n")
+          sb.push("  "); sb.push(r0); sb.push(" = fdiv double "); sb.push(axH); sb.push(", "); sb.push(safeSc); sb.push("\n")
+          sb.push("  "); sb.push(r1); sb.push(" = fdiv double "); sb.push(ayH); sb.push(", "); sb.push(safeSc); sb.push("\n")
+          sb.push("  "); sb.push(sq0); sb.push(" = fmul double "); sb.push(r0); sb.push(", "); sb.push(r0); sb.push("\n")
+          sb.push("  "); sb.push(sq1); sb.push(" = fmul double "); sb.push(r1); sb.push(", "); sb.push(r1); sb.push("\n")
+          sb.push("  "); sb.push(smSq); sb.push(" = fadd double "); sb.push(sq0); sb.push(", "); sb.push(sq1); sb.push("\n")
+          sb.push("  "); sb.push(sr); sb.push(" = call double @llvm.sqrt.f64(double "); sb.push(smSq); sb.push(")\n")
+          sb.push("  "); sb.push(scVal); sb.push(" = fmul double "); sb.push(scH); sb.push(", "); sb.push(sr); sb.push("\n")
+          sb.push("  "); sb.push(sZ); sb.push(" = select i1 "); sb.push(isZ); sb.push(", double 0.000000e+00, double "); sb.push(scVal); sb.push("\n")
+          sb.push("  "); sb.push(res); sb.push(" = select i1 "); sb.push(anyInf); sb.push(", double 0x7FF0000000000000, double "); sb.push(sZ); sb.push("\n")
+        } else if mathOp == guard.NUM_IS_NAN {
+          cvN = reg(nextId(st))
+          sb.push("  "); sb.push(cvN); sb.push(" = fcmp uno double "); sb.push(a0); sb.push(", "); sb.push(a0); sb.push("\n")
+          sb.push("  "); sb.push(res); sb.push(" = uitofp i1 "); sb.push(cvN); sb.push(" to double\n")
+        } else if mathOp == guard.NUM_IS_FINITE {
+          usedMath[guard.MATH_ABS] = 1
+          axF = reg(nextId(st)); cvF = reg(nextId(st))
+          sb.push("  "); sb.push(axF); sb.push(" = call double @llvm.fabs.f64(double "); sb.push(a0); sb.push(")\n")
+          sb.push("  "); sb.push(cvF); sb.push(" = fcmp olt double "); sb.push(axF); sb.push(", 0x7FF0000000000000\n")
+          sb.push("  "); sb.push(res); sb.push(" = uitofp i1 "); sb.push(cvF); sb.push(" to double\n")
+        } else if mathOp == guard.NUM_IS_INTEGER || mathOp == guard.NUM_IS_SAFE_INT {
+          usedMath[guard.MATH_ABS] = 1; usedMath[guard.MATH_TRUNC] = 1
+          axI = reg(nextId(st)); rngI = reg(nextId(st)); trI = reg(nextId(st)); eqI = reg(nextId(st)); okI = reg(nextId(st))
+          sb.push("  "); sb.push(axI); sb.push(" = call double @llvm.fabs.f64(double "); sb.push(a0); sb.push(")\n")
+          if mathOp == guard.NUM_IS_INTEGER {
+            sb.push("  "); sb.push(rngI); sb.push(" = fcmp olt double "); sb.push(axI); sb.push(", 0x7FF0000000000000\n")
+          } else {
+            sb.push("  "); sb.push(rngI); sb.push(" = fcmp ole double "); sb.push(axI); sb.push(", 0x433FFFFFFFFFFFFF\n")
+          }
+          sb.push("  "); sb.push(trI); sb.push(" = call double @llvm.trunc.f64(double "); sb.push(a0); sb.push(")\n")
+          sb.push("  "); sb.push(eqI); sb.push(" = fcmp oeq double "); sb.push(trI); sb.push(", "); sb.push(a0); sb.push("\n")
+          sb.push("  "); sb.push(okI); sb.push(" = and i1 "); sb.push(rngI); sb.push(", "); sb.push(eqI); sb.push("\n")
+          sb.push("  "); sb.push(res); sb.push(" = uitofp i1 "); sb.push(okI); sb.push(" to double\n")
         } else if mathOp == guard.MATH_MIN {
           a1 = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
           sb.push("  "); sb.push(res); sb.push(" = call double @llvm.minimum.f64(double "); sb.push(a0); sb.push(", double "); sb.push(a1); sb.push(")\n")

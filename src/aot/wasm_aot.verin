@@ -575,6 +575,98 @@ impl {
           buf.push(11)
           return
         }
+        if mathOp == guard.MATH_ROUND {
+          // Exact 0-ULP ECMA-262 Math.round(x) via Sterbenz-exact (x - floor(x) >= 0.5)
+          emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+          buf.push(34); pushUleb(buf, tmpSlot)
+          buf.push(153) // f64.abs
+          pushF64Const(buf, 0, 1127219200) // 2^52 (4503599627370496.0)
+          buf.push(99)  // |x| < 2^52 (false for NaN, +-Inf, and already-integer |x| >= 2^52!)
+          buf.push(4); buf.push(VAL_F64)
+          // Check x < 0.0 && x >= -0.5 -> -0.0
+          buf.push(32); pushUleb(buf, tmpSlot); pushF64Const(buf, 0, 0); buf.push(99)           // x < 0.0
+          buf.push(32); pushUleb(buf, tmpSlot); pushF64Const(buf, 0, -1075838976); buf.push(102) // x >= -0.5
+          buf.push(113) // i32.and
+          buf.push(4); buf.push(VAL_F64)
+          pushF64Const(buf, 0, -2147483648) // -0.0
+          buf.push(5)
+          // fl = floor(x); (x - fl >= 0.5) ? (fl + 1.0) : fl
+          buf.push(32); pushUleb(buf, tmpSlot); buf.push(156); buf.push(33); pushUleb(buf, tmpSlot + 1) // fl
+          buf.push(32); pushUleb(buf, tmpSlot); buf.push(32); pushUleb(buf, tmpSlot + 1); buf.push(161) // x - fl (exact!)
+          pushF64Const(buf, 0, 1071644672) // 0.5
+          buf.push(102) // f64.ge
+          buf.push(4); buf.push(VAL_F64)
+          buf.push(32); pushUleb(buf, tmpSlot + 1); pushF64Const(buf, 0, 1072693248); buf.push(160) // fl + 1.0
+          buf.push(5)
+          buf.push(32); pushUleb(buf, tmpSlot + 1) // fl
+          buf.push(11)
+          buf.push(11)
+          buf.push(5)
+          buf.push(32); pushUleb(buf, tmpSlot)
+          buf.push(11)
+          return
+        }
+        if mathOp == guard.MATH_HYPOT {
+          // Evaluate both args onto stack first so nested Math.* calls never clobber tmpSlot!
+          emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+          emitExpr(ast, tbl, plan, fnIdx, ast.children[b + 1], buf, tmpSlot, tmpAddrSlot)
+          buf.push(153); buf.push(33); pushUleb(buf, tmpSlot + 1) // ay = |b|
+          buf.push(153); buf.push(33); pushUleb(buf, tmpSlot)     // ax = |a|
+          // ECMA-262: if either arg is +-Infinity (even if other is NaN!), return +Infinity
+          buf.push(32); pushUleb(buf, tmpSlot); pushF64Const(buf, 0, 2146435072); buf.push(97)
+          buf.push(32); pushUleb(buf, tmpSlot + 1); pushF64Const(buf, 0, 2146435072); buf.push(97)
+          buf.push(114) // i32.or
+          buf.push(4); buf.push(VAL_F64)
+          pushF64Const(buf, 0, 2146435072) // +Infinity
+          buf.push(5)
+          buf.push(32); pushUleb(buf, tmpSlot); buf.push(32); pushUleb(buf, tmpSlot + 1); buf.push(165) // f64.max(ax, ay)
+          buf.push(34); pushUleb(buf, tmpSlot + 2) // scale
+          pushF64Const(buf, 0, 0); buf.push(97)    // scale == 0.0
+          buf.push(4); buf.push(VAL_F64)
+          pushF64Const(buf, 0, 0) // +0.0
+          buf.push(5)
+          // scale * sqrt((ax / scale)^2 + (ay / scale)^2)
+          buf.push(32); pushUleb(buf, tmpSlot + 2)
+          buf.push(32); pushUleb(buf, tmpSlot); buf.push(32); pushUleb(buf, tmpSlot + 2); buf.push(163)
+          buf.push(34); pushUleb(buf, tmpSlot); buf.push(32); pushUleb(buf, tmpSlot); buf.push(162)
+          buf.push(32); pushUleb(buf, tmpSlot + 1); buf.push(32); pushUleb(buf, tmpSlot + 2); buf.push(163)
+          buf.push(34); pushUleb(buf, tmpSlot + 1); buf.push(32); pushUleb(buf, tmpSlot + 1); buf.push(162)
+          buf.push(160); buf.push(159); buf.push(162) // add -> sqrt -> mul
+          buf.push(11)
+          buf.push(11)
+          return
+        }
+        if mathOp == guard.NUM_IS_NAN {
+          emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+          buf.push(34); pushUleb(buf, tmpSlot)
+          buf.push(32); pushUleb(buf, tmpSlot)
+          buf.push(98) // f64.ne (x != x)
+          emitBoolToF64(buf)
+          return
+        }
+        if mathOp == guard.NUM_IS_FINITE {
+          emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+          buf.push(153) // f64.abs
+          pushF64Const(buf, 0, 2146435072) // +Infinity
+          buf.push(99)  // f64.lt
+          emitBoolToF64(buf)
+          return
+        }
+        if mathOp == guard.NUM_IS_INTEGER || mathOp == guard.NUM_IS_SAFE_INT {
+          emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+          buf.push(34); pushUleb(buf, tmpSlot)
+          buf.push(153) // f64.abs
+          if mathOp == guard.NUM_IS_INTEGER {
+            pushF64Const(buf, 0, 2146435072); buf.push(99) // |x| < +Inf
+          } else {
+            pushF64Const(buf, -1, 1128267775); buf.push(101) // |x| <= 9007199254740991.0
+          }
+          buf.push(32); pushUleb(buf, tmpSlot); buf.push(157) // f64.trunc
+          buf.push(32); pushUleb(buf, tmpSlot); buf.push(97)  // trunc(x) == x
+          buf.push(113) // i32.and
+          emitBoolToF64(buf)
+          return
+        }
         for i in 0..c {
           emitExpr(ast, tbl, plan, fnIdx, ast.children[b + i], buf, tmpSlot, tmpAddrSlot)
         }

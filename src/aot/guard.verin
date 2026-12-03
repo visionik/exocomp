@@ -39,8 +39,15 @@ interface {
   const MATH_TAN: int = 19
   const MATH_TANH: int = 20
   const MATH_ATAN2: int = 21
+  // Exact zero-import WASM + LLVM Math/Number intrinsics
+  const MATH_ROUND: int = 22
+  const MATH_HYPOT: int = 23
+  const NUM_IS_NAN: int = 24
+  const NUM_IS_FINITE: int = 25
+  const NUM_IS_INTEGER: int = 26
+  const NUM_IS_SAFE_INT: int = 27
 
-  // Supported exact IEEE-754 Math.* numeric constants
+  // Supported exact IEEE-754 Math.* and Number.* numeric constants
   const MC_NONE: int = 0
   const MC_PI: int = 1
   const MC_E: int = 2
@@ -50,6 +57,14 @@ interface {
   const MC_LN10: int = 6
   const MC_LOG2E: int = 7
   const MC_LOG10E: int = 8
+  const MC_EPSILON: int = 9
+  const MC_MAX_SAFE_INT: int = 10
+  const MC_MIN_SAFE_INT: int = 11
+  const MC_POS_INF: int = 12
+  const MC_NEG_INF: int = 13
+  const MC_NAN: int = 14
+  const MC_MAX_VALUE: int = 15
+  const MC_MIN_VALUE: int = 16
 
   // Supported static array `.reduce((acc, x) => ..., init)` reductions
   const RED_NONE: int = 0
@@ -494,20 +509,36 @@ impl {
   }
 
   fn matchMathIntrinsic {
+    if ast.kind[calleeNode] == parser.NK_IDENT && argCount == 1 {
+      cid = ast.a[calleeNode]
+      if resolveSlotList(ast, vars, cid) >= 0 { return MATH_NONE }
+      if astNameEqStr(ast, cid, "isNaN") { return NUM_IS_NAN }
+      if astNameEqStr(ast, cid, "isFinite") { return NUM_IS_FINITE }
+      return MATH_NONE
+    }
     if ast.kind[calleeNode] != parser.NK_MEMBER { return MATH_NONE }
     if ast.c[calleeNode] != 0 || ast.d[calleeNode] != 0 { return MATH_NONE }
     objN = ast.a[calleeNode]
     if ast.kind[objN] != parser.NK_IDENT { return MATH_NONE }
     objNameId = ast.a[objN]
-    if !astNameEqStr(ast, objNameId, "Math") { return MATH_NONE }
     if resolveSlotList(ast, vars, objNameId) >= 0 { return MATH_NONE }
     propId = ast.b[calleeNode]
+    if astNameEqStr(ast, objNameId, "Number") {
+      if argCount != 1 { return MATH_NONE }
+      if astNameEqStr(ast, propId, "isNaN") { return NUM_IS_NAN }
+      if astNameEqStr(ast, propId, "isFinite") { return NUM_IS_FINITE }
+      if astNameEqStr(ast, propId, "isInteger") { return NUM_IS_INTEGER }
+      if astNameEqStr(ast, propId, "isSafeInteger") { return NUM_IS_SAFE_INT }
+      return MATH_NONE
+    }
+    if !astNameEqStr(ast, objNameId, "Math") { return MATH_NONE }
     if argCount == 1 {
       if astNameEqStr(ast, propId, "abs") { return MATH_ABS }
       if astNameEqStr(ast, propId, "sqrt") { return MATH_SQRT }
       if astNameEqStr(ast, propId, "ceil") { return MATH_CEIL }
       if astNameEqStr(ast, propId, "floor") { return MATH_FLOOR }
       if astNameEqStr(ast, propId, "trunc") { return MATH_TRUNC }
+      if astNameEqStr(ast, propId, "round") { return MATH_ROUND }
       if astNameEqStr(ast, propId, "clz32") { return MATH_CLZ32 }
       if astNameEqStr(ast, propId, "sign") { return MATH_SIGN }
       if astNameEqStr(ast, propId, "fround") { return MATH_FROUND }
@@ -527,6 +558,7 @@ impl {
       if astNameEqStr(ast, propId, "imul") { return MATH_IMUL }
       if astNameEqStr(ast, propId, "pow") { return MATH_POW }
       if astNameEqStr(ast, propId, "atan2") { return MATH_ATAN2 }
+      if astNameEqStr(ast, propId, "hypot") { return MATH_HYPOT }
       return MATH_NONE
     }
     return MATH_NONE
@@ -560,9 +592,20 @@ impl {
     objN = ast.a[nodeId]
     if ast.kind[objN] != parser.NK_IDENT { return MC_NONE }
     objNameId = ast.a[objN]
-    if !astNameEqStr(ast, objNameId, "Math") { return MC_NONE }
     if resolveSlotList(ast, vars, objNameId) >= 0 { return MC_NONE }
     propId = ast.b[nodeId]
+    if astNameEqStr(ast, objNameId, "Number") {
+      if astNameEqStr(ast, propId, "EPSILON") { return MC_EPSILON }
+      if astNameEqStr(ast, propId, "MAX_SAFE_INTEGER") { return MC_MAX_SAFE_INT }
+      if astNameEqStr(ast, propId, "MIN_SAFE_INTEGER") { return MC_MIN_SAFE_INT }
+      if astNameEqStr(ast, propId, "POSITIVE_INFINITY") { return MC_POS_INF }
+      if astNameEqStr(ast, propId, "NEGATIVE_INFINITY") { return MC_NEG_INF }
+      if astNameEqStr(ast, propId, "NaN") { return MC_NAN }
+      if astNameEqStr(ast, propId, "MAX_VALUE") { return MC_MAX_VALUE }
+      if astNameEqStr(ast, propId, "MIN_VALUE") { return MC_MIN_VALUE }
+      return MC_NONE
+    }
+    if !astNameEqStr(ast, objNameId, "Math") { return MC_NONE }
     if astNameEqStr(ast, propId, "PI") { return MC_PI }
     if astNameEqStr(ast, propId, "E") { return MC_E }
     if astNameEqStr(ast, propId, "SQRT2") { return MC_SQRT2 }
@@ -583,6 +626,8 @@ impl {
     if mc == MC_LN10 { return -1145744106 }
     if mc == MC_LOG2E { return 1697350398 }
     if mc == MC_LOG10E { return 354870542 }
+    if mc == MC_MAX_SAFE_INT || mc == MC_MIN_SAFE_INT || mc == MC_MAX_VALUE { return -1 }
+    if mc == MC_MIN_VALUE { return 1 }
     return 0
   }
 
@@ -595,6 +640,14 @@ impl {
     if mc == MC_LN10 { return 1073900465 }
     if mc == MC_LOG2E { return 1073157447 }
     if mc == MC_LOG10E { return 1071369083 }
+    if mc == MC_EPSILON { return 1018167296 }
+    if mc == MC_MAX_SAFE_INT { return 1128267775 }
+    if mc == MC_MIN_SAFE_INT { return -1019215873 }
+    if mc == MC_POS_INF { return 2146435072 }
+    if mc == MC_NEG_INF { return -1048576 }
+    if mc == MC_NAN { return 2146959360 }
+    if mc == MC_MAX_VALUE { return 2146435071 }
+    if mc == MC_MIN_VALUE { return 0 }
     return 0
   }
 
@@ -898,7 +951,7 @@ impl {
       }
       mOp = matchMathIntrinsic(ast, a, c, vars)
       if mOp != MATH_NONE {
-        if (mOp >= MATH_EXP && !tbl.allowTranscendental) { return false }
+        if (mOp >= MATH_EXP && mOp <= MATH_ATAN2 && !tbl.allowTranscendental) { return false }
         if (mOp == MATH_POW && !tbl.allowTranscendental && matchExactIntPowExp(ast, ast.children[b + 1]) == 99) { return false }
         for i in 0..c {
           if !checkExpr(ast, tbl, ast.children[b + i], vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1) { return false }
@@ -1753,10 +1806,17 @@ impl {
     if (k == parser.NK_LOGICAL) {
       return isNumericValueExpr(ast, ast.b[nodeId]) && isNumericValueExpr(ast, ast.c[nodeId])
     }
-    if (k == parser.NK_CALL && ast.a[nodeId] != parser.NO_NODE && ast.kind[ast.a[nodeId]] == parser.NK_MEMBER && ast.c[ast.a[nodeId]] == 0) {
-      pIdQ = ast.b[ast.a[nodeId]]
-      if astNameEqStr(ast, pIdQ, "includes") || astNameEqStr(ast, pIdQ, "some") || astNameEqStr(ast, pIdQ, "every") {
-        return false
+    if (k == parser.NK_CALL && ast.a[nodeId] != parser.NO_NODE) {
+      calN = ast.a[nodeId]
+      if (ast.kind[calN] == parser.NK_MEMBER && ast.c[calN] == 0) {
+        pIdQ = ast.b[calN]
+        if astNameEqStr(ast, pIdQ, "includes") || astNameEqStr(ast, pIdQ, "some") || astNameEqStr(ast, pIdQ, "every") || astNameEqStr(ast, pIdQ, "isNaN") || astNameEqStr(ast, pIdQ, "isFinite") || astNameEqStr(ast, pIdQ, "isInteger") || astNameEqStr(ast, pIdQ, "isSafeInteger") {
+          return false
+        }
+      } else if (ast.kind[calN] == parser.NK_IDENT) {
+        if astNameEqStr(ast, ast.a[calN], "isNaN") || astNameEqStr(ast, ast.a[calN], "isFinite") {
+          return false
+        }
       }
     }
     return true
