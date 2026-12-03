@@ -58,37 +58,170 @@ impl {
     return val.mkError(o)
   }
 
-  /// Recursively convert a Verin `json.decode()` result into arena JSVals (for JSON.parse).
-  fn jsonValToJs(var a: arena.Arena, v: any, depth: int): val.JSVal {
-    if depth > 48 || v == null { return val.mkNull() }
-    if v is bool { return val.mkBool(v) }
-    if v is int { return val.mkNum(v + 0.0) }
-    if v is float { return val.mkNum(v) }
-    if v is str { return val.mkStr(a.internStr(v)) }
-    if v is list {
-      n = v.len
-      arr = a.allocArr(n)
-      if arr == arena.NULL_HANDLE { return val.mkUndefined() }
-      for i in 0..n {
-        el = jsonValToJs(a, v[i], depth + 1)
-        a.arrPush(arr, el.hi, el.lo)
-      }
-      return val.mkArr(arr)
+  /// Insertion-order-preserving strict RFC-8259 JSON parser (blocks __proto__, matches V8 key order).
+  pure fn jsonSkipWs(b: u8[], st: i32[]) {
+    n = b.len
+    p = st[0]
+    while p < n {
+      c = b[p]
+      if c == 32 || c == 9 || c == 10 || c == 13 { p += 1 } else { break }
     }
-    if v is record {
+    st[0] = p
+  }
+
+  pure fn jsonHexVal(c: int): int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+  }
+
+  pure fn jsonParseStr(b: u8[], st: i32[]): str {
+    n = b.len
+    p = st[0]
+    if p >= n || b[p] != 34 { st[1] = 1; return "" }
+    p += 1
+    sb = str.builder(cap: 32)
+    while p < n {
+      c = b[p]
+      if c == 34 {
+        st[0] = p + 1
+        return sb.str()
+      }
+      if c < 32 { st[1] = 1; return "" }
+      if c == 92 {
+        p += 1
+        if p >= n { st[1] = 1; return "" }
+        e = b[p]
+        if e == 34 || e == 92 || e == 47 { sb.push.byte(e); p += 1 }
+        else if e == 98 { sb.push.byte(8); p += 1 }
+        else if e == 102 { sb.push.byte(12); p += 1 }
+        else if e == 110 { sb.push.byte(10); p += 1 }
+        else if e == 114 { sb.push.byte(13); p += 1 }
+        else if e == 116 { sb.push.byte(9); p += 1 }
+        else if e == 117 && p + 4 < n {
+          h1 = jsonHexVal(b[p + 1]); h2 = jsonHexVal(b[p + 2])
+          h3 = jsonHexVal(b[p + 3]); h4 = jsonHexVal(b[p + 4])
+          if h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0 { st[1] = 1; return "" }
+          cp = h1 * 4096 + h2 * 256 + h3 * 16 + h4
+          if cp < 128 { sb.push.byte(cp) }
+          else if cp < 2048 { sb.push.byte(192.or(cp.shr.u(6))); sb.push.byte(128.or(cp.and(63))) }
+          else { sb.push.byte(224.or(cp.shr.u(12))); sb.push.byte(128.or(cp.shr.u(6).and(63))); sb.push.byte(128.or(cp.and(63))) }
+          p += 5
+        } else { st[1] = 1; return "" }
+      } else {
+        sb.push.byte(c)
+        p += 1
+      }
+    }
+    st[1] = 1
+    return ""
+  }
+
+  fn jsonParseVal(var a: arena.Arena, s: str, b: u8[], st: i32[], depth: int): val.JSVal {
+    if depth > 48 || st[1] != 0 { st[1] = 1; return val.mkNull() }
+    jsonSkipWs(b, st)
+    n = b.len
+    p = st[0]
+    if p >= n { st[1] = 1; return val.mkNull() }
+    c = b[p]
+    if c == 110 { // null
+      if p + 4 <= n && b[p + 1] == 117 && b[p + 2] == 108 && b[p + 3] == 108 {
+        st[0] = p + 4
+        return val.mkNull()
+      }
+      st[1] = 1; return val.mkNull()
+    }
+    if c == 116 { // true
+      if p + 4 <= n && b[p + 1] == 114 && b[p + 2] == 117 && b[p + 3] == 101 {
+        st[0] = p + 4
+        return val.mkBool(true)
+      }
+      st[1] = 1; return val.mkNull()
+    }
+    if c == 102 { // false
+      if p + 5 <= n && b[p + 1] == 97 && b[p + 2] == 108 && b[p + 3] == 115 && b[p + 4] == 101 {
+        st[0] = p + 5
+        return val.mkBool(false)
+      }
+      st[1] = 1; return val.mkNull()
+    }
+    if c == 34 { // string
+      sv = jsonParseStr(b, st)
+      if st[1] != 0 { return val.mkNull() }
+      sh = a.internStr(sv)
+      return val.mkStr(sh)
+    }
+    if c == 91 { // array
+      st[0] = p + 1
+      arr = a.allocArr(4)
+      if arr == arena.NULL_HANDLE { st[1] = 1; return val.mkUndefined() }
+      jsonSkipWs(b, st)
+      if st[0] < n && b[st[0]] == 93 {
+        st[0] = st[0] + 1
+        return val.mkArr(arr)
+      }
+      while true {
+        ev = jsonParseVal(a, s, b, st, depth + 1)
+        if st[1] != 0 { return val.mkNull() }
+        a.arrPush(arr, ev.hi, ev.lo)
+        jsonSkipWs(b, st)
+        if st[0] >= n { st[1] = 1; return val.mkNull() }
+        sep = b[st[0]]
+        if sep == 93 { st[0] = st[0] + 1; return val.mkArr(arr) }
+        if sep == 44 { st[0] = st[0] + 1 } else { st[1] = 1; return val.mkNull() }
+      }
+    }
+    if c == 123 { // object (preserves exact JSON key insertion order!)
+      st[0] = p + 1
       obj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
-      if obj == arena.NULL_HANDLE { return val.mkUndefined() }
-      ks = keys(v)
-      for i in 0..ks.len {
-        k = ks[i]
-        // Security: block __proto__ key during JSON.parse!
-        if k == "__proto__" { continue }
-        kh = a.internStr(k)
-        ev = jsonValToJs(a, v[k], depth + 1)
-        a.setObjProp(obj, kh, ev.hi, ev.lo)
+      if obj == arena.NULL_HANDLE { st[1] = 1; return val.mkUndefined() }
+      jsonSkipWs(b, st)
+      if st[0] < n && b[st[0]] == 125 {
+        st[0] = st[0] + 1
+        return val.mkObj(obj)
       }
-      return val.mkObj(obj)
+      while true {
+        jsonSkipWs(b, st)
+        key = jsonParseStr(b, st)
+        if st[1] != 0 { return val.mkNull() }
+        jsonSkipWs(b, st)
+        if st[0] >= n || b[st[0]] != 58 { st[1] = 1; return val.mkNull() }
+        st[0] = st[0] + 1
+        ev = jsonParseVal(a, s, b, st, depth + 1)
+        if st[1] != 0 { return val.mkNull() }
+        if key != "__proto__" {
+          kh = a.internStr(key)
+          a.setObjProp(obj, kh, ev.hi, ev.lo)
+        }
+        jsonSkipWs(b, st)
+        if st[0] >= n { st[1] = 1; return val.mkNull() }
+        sep = b[st[0]]
+        if sep == 125 { st[0] = st[0] + 1; return val.mkObj(obj) }
+        if sep == 44 { st[0] = st[0] + 1 } else { st[1] = 1; return val.mkNull() }
+      }
     }
+    // Number
+    if c == 45 || (c >= 48 && c <= 57) {
+      startN = p
+      if b[p] == 45 { p += 1 }
+      if p >= n || b[p] < 48 || b[p] > 57 { st[1] = 1; return val.mkNull() }
+      if b[p] == 48 { p += 1 } else { while p < n && b[p] >= 48 && b[p] <= 57 { p += 1 } }
+      if p < n && b[p] == 46 {
+        p += 1
+        if p >= n || b[p] < 48 || b[p] > 57 { st[1] = 1; return val.mkNull() }
+        while p < n && b[p] >= 48 && b[p] <= 57 { p += 1 }
+      }
+      if p < n && (b[p] == 101 || b[p] == 69) {
+        p += 1
+        if p < n && (b[p] == 43 || b[p] == 45) { p += 1 }
+        if p >= n || b[p] < 48 || b[p] > 57 { st[1] = 1; return val.mkNull() }
+        while p < n && b[p] >= 48 && b[p] <= 57 { p += 1 }
+      }
+      st[0] = p
+      return val.mkNum(builtins.jsParseFloat(s.slice(startN, p)))
+    }
+    st[1] = 1
     return val.mkNull()
   }
 
@@ -502,7 +635,17 @@ impl {
       54 | 55 => {
         s = builtins.valToStr(a, thisHi, thisLo)
         sub = argc >= 1 ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : "undefined"
-        idx = s.indexOf(sub)
+        fromI = argc >= 2 ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : 0
+        if fromI < 0 { fromI = 0 }
+        idx = -1
+        if fromI <= s.len {
+          if fromI == 0 {
+            idx = s.indexOf(sub)
+          } else {
+            rel = s.slice(fromI, s.len).indexOf(sub)
+            idx = rel >= 0 ? (fromI + rel) : -1
+          }
+        }
         resV = nfId == 54 ? val.mkSmi(idx) : val.mkBool(idx >= 0)
       }
       56 => {
@@ -580,11 +723,16 @@ impl {
       }
       71 => {
         s = argc >= 1 ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : "undefined"
-        parsed = json.decode(s)
-        if parsed == null && s.trim() != "null" {
+        jb = bytes(s)
+        jst = i32[2]
+        jst[0] = 0
+        jst[1] = 0
+        jv = jsonParseVal(a, s, jb, jst, 0)
+        jsonSkipWs(jb, jst)
+        if jst[1] != 0 || jst[0] != jb.len {
           return stdlib_dispatch.StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: 0, errKind: stdlib_dispatch.ERR_SYNTAX, errMsg: "Unexpected token in JSON" }
         }
-        resV = jsonValToJs(a, parsed, 0)
+        resV = jv
       }
       80 => {
         nv = argc >= 1 ? val.mkNum(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : val.mkNan()
@@ -617,6 +765,188 @@ impl {
       _ => {}
     }
     return stdlib_dispatch.StdResult { hi: resV.hi, lo: resV.lo, stepsUsed: steps, errKind: stdlib_dispatch.ERR_NONE, errMsg: "" }
+  }
+
+  fn execInstanceof(a: arena.Arena, closProtoObj: u32[], oh: int, ol: int, ch: int, cl: int): bool {
+    if ch == val.HI_CLOSURE && oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
+      targetProto = cl < 2048 ? closProtoObj[cl] : arena.NULL_HANDLE
+      if targetProto != arena.NULL_HANDLE {
+        cur = a.objProto[ol]
+        steps = 0
+        while cur != arena.NULL_HANDLE && steps < 64 {
+          if cur == targetProto { return true }
+          if val.isRomHandle(cur) { break }
+          cur = a.objProto[cur]
+          steps += 1
+        }
+      }
+      return false
+    }
+    if ch == val.HI_NATIVE {
+      if oh == val.HI_ERROR && cl >= builtins.NF_ERR_CTOR && cl <= builtins.NF_SYNTAX_ERR_CTOR { return true }
+      if oh == val.HI_MAP && cl == builtins.NF_MAP_CTOR { return true }
+      if oh == val.HI_SET && cl == builtins.NF_SET_CTOR { return true }
+      if oh == val.HI_REGEX && cl == builtins.NF_REGEXP_CTOR { return true }
+      if oh == val.HI_BUF && cl == builtins.NF_AB_CTOR { return true }
+      if oh == val.HI_URL && cl == builtins.NF_URL_CTOR { return true }
+      if oh == val.HI_URL_PARAMS && cl == builtins.NF_URL_PARAMS_CTOR { return true }
+      if oh == val.HI_VIEW {
+        vk = a.bufs.viewKind[ol]
+        if cl == builtins.NF_TA_UINT8_CTOR && vk == typed_array.KIND_UINT8 { return true }
+        if cl == builtins.NF_TA_INT8_CTOR && vk == typed_array.KIND_INT8 { return true }
+        if cl == builtins.NF_TA_UINT16_CTOR && vk == typed_array.KIND_UINT16 { return true }
+        if cl == builtins.NF_TA_INT16_CTOR && vk == typed_array.KIND_INT16 { return true }
+        if cl == builtins.NF_TA_UINT32_CTOR && vk == typed_array.KIND_UINT32 { return true }
+        if cl == builtins.NF_TA_INT32_CTOR && vk == typed_array.KIND_INT32 { return true }
+        if cl == builtins.NF_TA_FLOAT32_CTOR && vk == typed_array.KIND_FLOAT32 { return true }
+        if cl == builtins.NF_TA_FLOAT64_CTOR && vk == typed_array.KIND_FLOAT64 { return true }
+        if cl == builtins.NF_DV_CTOR && vk == typed_array.KIND_DATAVIEW { return true }
+      }
+      return false
+    }
+    if ch == val.HI_OBJ {
+      if cl == builtins.NS_ARRAY && oh == val.HI_ARR { return true }
+      if cl == builtins.NS_DATE && oh == val.HI_DATE { return true }
+      if cl == builtins.NS_PROMISE && oh == val.HI_PROMISE { return true }
+      if cl == builtins.NS_OBJECT && (val.isObj(oh) || val.isFn(oh)) { return true }
+    }
+    return false
+  }
+
+  fn execIterInit(var a: arena.Arena, sh: int, sl: int, isForIn: int): int {
+    if isForIn == 0 {
+      if sh == val.HI_ARR {
+        items = a.allocArr(a.arrLength(sl))
+        n = a.arrLength(sl)
+        for i in 0..n { el = a.getArrElem(sl, i); a.arrPush(items, el.hi, el.lo) }
+        return items
+      }
+      return stdlib_dispatch.iterableToArray(a, sh, sl)
+    }
+    items = a.allocArr(4)
+    if sh == val.HI_OBJ && !val.isRomHandle(sl) && sl < builtins.NS_BASE {
+      cur = sl
+      while cur != arena.NULL_HANDLE && !val.isRomHandle(cur) {
+        oSh = a.objShape[cur]
+        cnt = a.shapes.getPropCount(oSh)
+        if cnt > 0 {
+          ks = u32[cnt]
+          a.shapes.collectKeys(oSh, ks)
+          for i in 0..cnt { a.arrPush(items, val.HI_STR, ks[i]) }
+        }
+        cur = a.objProto[cur]
+      }
+    } else if sh == val.HI_ARR {
+      n = a.arrLength(sl)
+      for i in 0..n {
+        kh2 = a.internStr(builtins.formatNum(i + 0.0))
+        a.arrPush(items, val.HI_STR, kh2)
+      }
+    }
+    return items
+  }
+
+  fn execNewClassHelper(
+    var a: arena.Arena, bx: int, base: int, ra: int, curClos: int,
+    regsHi: u32[], regsLo: u32[], closProtoObj: u32[], closSuperCtor: u32[], closPropsObj: u32[]
+  ): bool {
+    if bx == ir.HELPER_FREEZE_OBJ {
+      if regsHi[base + ra] == val.HI_OBJ { a.freezeObj(regsLo[base + ra]) }
+    } else if bx == ir.HELPER_ARR_PUSH {
+      if regsHi[base + ra] == val.HI_ARR {
+        a.arrPush(regsLo[base + ra], regsHi[base + ra + 1], regsLo[base + ra + 1])
+      }
+    } else if bx == ir.HELPER_SPREAD_ARR {
+      if regsHi[base + ra] == val.HI_ARR {
+        sh = regsHi[base + ra + 1]; sl = regsLo[base + ra + 1]
+        srcA = stdlib_dispatch.iterableToArray(a, sh, sl)
+        n = a.arrLength(srcA)
+        for i in 0..n { el = a.getArrElem(srcA, i); a.arrPush(regsLo[base + ra], el.hi, el.lo) }
+      }
+    } else if bx == ir.HELPER_SPREAD_OBJ {
+      if regsHi[base + ra] == val.HI_OBJ && regsHi[base + ra + 1] == val.HI_OBJ {
+        srcO = regsLo[base + ra + 1]
+        if !val.isRomHandle(srcO) && srcO < builtins.NS_BASE {
+          sh = a.objShape[srcO]
+          cnt = a.shapes.getPropCount(sh)
+          if cnt > 0 {
+            ks = u32[cnt]
+            a.shapes.collectKeys(sh, ks)
+            sOff = a.objSlotsOff[srcO]
+            for i in 0..cnt {
+              a.setObjProp(regsLo[base + ra], ks[i], a.slotHi[sOff + i], a.slotLo[sOff + i])
+            }
+          }
+        }
+      }
+    } else if bx == ir.HELPER_THROW_CONST {
+      return true
+    } else if bx == ir.HELPER_SET_FN_PROTO {
+      if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_OBJ {
+        cl = regsLo[base + ra]
+        if cl < 2048 { closProtoObj[cl] = regsLo[base + ra + 1] }
+      }
+    } else if bx == ir.HELPER_OBJ_INHERIT {
+      if regsHi[base + ra] == val.HI_OBJ && regsHi[base + ra + 1] == val.HI_OBJ {
+        childO = regsLo[base + ra]
+        if !val.isRomHandle(childO) {
+          a.objProto[childO] = regsLo[base + ra + 1]
+        }
+      }
+    } else if bx == ir.HELPER_DERIVED_CTOR {
+      if regsHi[base + ra + 1] == val.HI_CLOSURE {
+        supClos = regsLo[base + ra + 1]
+        supFn = a.closFnId[supClos]
+        supUvCnt = a.closUpvalCount[supClos]
+        supUvOff = a.closUpvalOff[supClos]
+        newC = a.allocClosure(supFn, supUvCnt)
+        if newC != arena.NULL_HANDLE {
+          if newC < 2048 { closProtoObj[newC] = arena.NULL_HANDLE }
+          dstOff = a.closUpvalOff[newC]
+          for i in 0..supUvCnt {
+            a.closUpvalIds[dstOff + i] = a.closUpvalIds[supUvOff + i]
+          }
+        }
+        regsHi[base + ra] = val.HI_CLOSURE
+        regsLo[base + ra] = newC
+      }
+    } else if bx == ir.HELPER_DEFINE_GETTER || bx == ir.HELPER_DEFINE_SETTER {
+      tH = regsHi[base + ra]; tL = regsLo[base + ra]
+      kH = regsHi[base + ra + 1]; kL = regsLo[base + ra + 1]
+      fH = regsHi[base + ra + 2]; fL = regsLo[base + ra + 2]
+      ks = kH == val.HI_STR ? kL : a.internStr(builtins.valToStr(a, kH, kL))
+      targetObj = arena.NULL_HANDLE
+      if tH == val.HI_OBJ { targetObj = tL }
+      else if tH == val.HI_CLOSURE && tL < 2048 {
+        if closPropsObj[tL] == arena.NULL_HANDLE {
+          closPropsObj[tL] = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+        }
+        targetObj = closPropsObj[tL]
+      }
+      if targetObj != arena.NULL_HANDLE {
+        if bx == ir.HELPER_DEFINE_GETTER {
+          a.defineAccessor(targetObj, ks, fH, fL, val.HI_PRIM, val.PRIM_UNDEFINED)
+        } else {
+          a.defineAccessor(targetObj, ks, val.HI_PRIM, val.PRIM_UNDEFINED, fH, fL)
+        }
+      }
+    } else if bx == ir.HELPER_SET_SUPER_CTOR {
+      if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_CLOSURE {
+        cl = regsLo[base + ra]
+        if cl < 2048 { closSuperCtor[cl] = regsLo[base + ra + 1] }
+      }
+    } else if bx == ir.HELPER_GET_SUPER_CTOR {
+      sc = curClos < 2048 ? closSuperCtor[curClos] : arena.NULL_HANDLE
+      if sc != arena.NULL_HANDLE {
+        regsHi[base + ra] = val.HI_CLOSURE; regsLo[base + ra] = sc
+      } else {
+        regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+      }
+    } else if bx == ir.HELPER_LOAD_SELF_CLOS {
+      regsHi[base + ra] = val.HI_CLOSURE
+      regsLo[base + ra] = curClos
+    }
+    return false
   }
 
   fn execute {
@@ -867,16 +1197,26 @@ impl {
           }
         }
 
-        // 0x07 CLOSE_UPVAL ABC
+        // 0x07 CLOSE_UPVAL ABC (rb==1: close only exact slot base+ra; rb==0: close >= base+ra)
         7 => {
           minReg = base + ra
           uvCntNow = a.upvalCount
-          for uid in 0..uvCntNow {
-            if a.upvalIsOpen[uid] == 1 && a.upvalRegIdx[uid] >= minReg {
-              sr = a.upvalRegIdx[uid]
-              a.upvalHi[uid] = regsHi[sr]
-              a.upvalLo[uid] = regsLo[sr]
-              a.upvalIsOpen[uid] = 0
+          if rb == 1 {
+            for uid in 0..uvCntNow {
+              if a.upvalIsOpen[uid] == 1 && a.upvalRegIdx[uid] == minReg {
+                a.upvalHi[uid] = regsHi[minReg]
+                a.upvalLo[uid] = regsLo[minReg]
+                a.upvalIsOpen[uid] = 0
+              }
+            }
+          } else {
+            for uid in 0..uvCntNow {
+              if a.upvalIsOpen[uid] == 1 && a.upvalRegIdx[uid] >= minReg {
+                sr = a.upvalRegIdx[uid]
+                a.upvalHi[uid] = regsHi[sr]
+                a.upvalLo[uid] = regsLo[sr]
+                a.upvalIsOpen[uid] = 0
+              }
             }
           }
         }
@@ -1258,47 +1598,7 @@ impl {
         // 0x1D INSTANCEOF ABC (R[b] instanceof R[c])
         29 => {
           fuel -= 1
-          oh = regsHi[base + rb]; ol = regsLo[base + rb]
-          ch = regsHi[base + rc]; cl = regsLo[base + rc]
-          res = false
-          if ch == val.HI_CLOSURE && oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
-            targetProto = cl < 2048 ? closProtoObj[cl] : arena.NULL_HANDLE
-            if targetProto != arena.NULL_HANDLE {
-              cur = a.objProto[ol]
-              steps = 0
-              while cur != arena.NULL_HANDLE && steps < 64 {
-                if cur == targetProto { res = true; break }
-                if val.isRomHandle(cur) { break }
-                cur = a.objProto[cur]
-                steps += 1
-              }
-            }
-          } else if ch == val.HI_NATIVE {
-            if oh == val.HI_ERROR && cl >= builtins.NF_ERR_CTOR && cl <= builtins.NF_SYNTAX_ERR_CTOR { res = true }
-            else if oh == val.HI_MAP && cl == builtins.NF_MAP_CTOR { res = true }
-            else if oh == val.HI_SET && cl == builtins.NF_SET_CTOR { res = true }
-            else if oh == val.HI_REGEX && cl == builtins.NF_REGEXP_CTOR { res = true }
-            else if oh == val.HI_BUF && cl == builtins.NF_AB_CTOR { res = true }
-            else if oh == val.HI_URL && cl == builtins.NF_URL_CTOR { res = true }
-            else if oh == val.HI_URL_PARAMS && cl == builtins.NF_URL_PARAMS_CTOR { res = true }
-            else if oh == val.HI_VIEW {
-              vk = a.bufs.viewKind[ol]
-              if cl == builtins.NF_TA_UINT8_CTOR && vk == typed_array.KIND_UINT8 { res = true }
-              else if cl == builtins.NF_TA_INT8_CTOR && vk == typed_array.KIND_INT8 { res = true }
-              else if cl == builtins.NF_TA_UINT16_CTOR && vk == typed_array.KIND_UINT16 { res = true }
-              else if cl == builtins.NF_TA_INT16_CTOR && vk == typed_array.KIND_INT16 { res = true }
-              else if cl == builtins.NF_TA_UINT32_CTOR && vk == typed_array.KIND_UINT32 { res = true }
-              else if cl == builtins.NF_TA_INT32_CTOR && vk == typed_array.KIND_INT32 { res = true }
-              else if cl == builtins.NF_TA_FLOAT32_CTOR && vk == typed_array.KIND_FLOAT32 { res = true }
-              else if cl == builtins.NF_TA_FLOAT64_CTOR && vk == typed_array.KIND_FLOAT64 { res = true }
-              else if cl == builtins.NF_DV_CTOR && vk == typed_array.KIND_DATAVIEW { res = true }
-            }
-          } else if ch == val.HI_OBJ {
-            if cl == builtins.NS_ARRAY && oh == val.HI_ARR { res = true }
-            else if cl == builtins.NS_DATE && oh == val.HI_DATE { res = true }
-            else if cl == builtins.NS_PROMISE && oh == val.HI_PROMISE { res = true }
-            else if cl == builtins.NS_OBJECT && (val.isObj(oh) || val.isFn(oh)) { res = true }
-          }
+          res = execInstanceof(a, closProtoObj, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
           regsHi[base + ra] = val.HI_PRIM
           regsLo[base + ra] = res ? val.PRIM_TRUE : val.PRIM_FALSE
         }
@@ -2796,36 +3096,7 @@ impl {
 
         // 0x32 ITER_INIT ABC (rc==0: for..of, rc==1: for..in)
         50 => {
-          sh = regsHi[base + rb]; sl = regsLo[base + rb]
-          items = a.allocArr(4)
-          if rc == 0 {
-            if sh == val.HI_ARR {
-              n = a.arrLength(sl)
-              for i in 0..n { el = a.getArrElem(sl, i); a.arrPush(items, el.hi, el.lo) }
-            } else {
-              items = stdlib_dispatch.iterableToArray(a, sh, sl)
-            }
-          } else {
-            if sh == val.HI_OBJ && !val.isRomHandle(sl) && sl < builtins.NS_BASE {
-              cur = sl
-              while cur != arena.NULL_HANDLE && !val.isRomHandle(cur) {
-                oSh = a.objShape[cur]
-                cnt = a.shapes.getPropCount(oSh)
-                if cnt > 0 {
-                  ks = u32[cnt]
-                  a.shapes.collectKeys(oSh, ks)
-                  for i in 0..cnt { a.arrPush(items, val.HI_STR, ks[i]) }
-                }
-                cur = a.objProto[cur]
-              }
-            } else if sh == val.HI_ARR {
-              n = a.arrLength(sl)
-              for i in 0..n {
-                kh2 = a.internStr(builtins.formatNum(i + 0.0))
-                a.arrPush(items, val.HI_STR, kh2)
-              }
-            }
-          }
+          items = execIterInit(a, regsHi[base + rb], regsLo[base + rb], rc)
           itId = iterCount
           if iterCount < 256 {
             iterArr[itId] = items
@@ -2855,103 +3126,9 @@ impl {
         // 0x34 NEW_CLASS / helper sub-operations ABx
         52 => {
           bx = w.shr.u(16).and(65535)
-          if bx == ir.HELPER_FREEZE_OBJ {
-            if regsHi[base + ra] == val.HI_OBJ { a.freezeObj(regsLo[base + ra]) }
-          } else if bx == ir.HELPER_ARR_PUSH {
-            if regsHi[base + ra] == val.HI_ARR {
-              a.arrPush(regsLo[base + ra], regsHi[base + ra + 1], regsLo[base + ra + 1])
-            }
-          } else if bx == ir.HELPER_SPREAD_ARR {
-            if regsHi[base + ra] == val.HI_ARR {
-              sh = regsHi[base + ra + 1]; sl = regsLo[base + ra + 1]
-              srcA = stdlib_dispatch.iterableToArray(a, sh, sl)
-              n = a.arrLength(srcA)
-              for i in 0..n { el = a.getArrElem(srcA, i); a.arrPush(regsLo[base + ra], el.hi, el.lo) }
-            }
-          } else if bx == ir.HELPER_SPREAD_OBJ {
-            if regsHi[base + ra] == val.HI_OBJ && regsHi[base + ra + 1] == val.HI_OBJ {
-              srcO = regsLo[base + ra + 1]
-              if !val.isRomHandle(srcO) && srcO < builtins.NS_BASE {
-                sh = a.objShape[srcO]
-                cnt = a.shapes.getPropCount(sh)
-                if cnt > 0 {
-                  ks = u32[cnt]
-                  a.shapes.collectKeys(sh, ks)
-                  sOff = a.objSlotsOff[srcO]
-                  for i in 0..cnt {
-                    a.setObjProp(regsLo[base + ra], ks[i], a.slotHi[sOff + i], a.slotLo[sOff + i])
-                  }
-                }
-              }
-            }
-          } else if bx == ir.HELPER_THROW_CONST {
+          if execNewClassHelper(a, bx, base, ra, frClos[fp], regsHi, regsLo, closProtoObj, closSuperCtor, closPropsObj) {
             err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Assignment to constant variable.")
             throwHi = err.hi; throwLo = err.lo; throwing = true
-          } else if bx == ir.HELPER_SET_FN_PROTO {
-            if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_OBJ {
-              cl = regsLo[base + ra]
-              if cl < 2048 { closProtoObj[cl] = regsLo[base + ra + 1] }
-            }
-          } else if bx == ir.HELPER_OBJ_INHERIT {
-            if regsHi[base + ra] == val.HI_OBJ && regsHi[base + ra + 1] == val.HI_OBJ {
-              childO = regsLo[base + ra]
-              if !val.isRomHandle(childO) {
-                a.objProto[childO] = regsLo[base + ra + 1]
-              }
-            }
-          } else if bx == ir.HELPER_DERIVED_CTOR {
-            if regsHi[base + ra + 1] == val.HI_CLOSURE {
-              supClos = regsLo[base + ra + 1]
-              supFn = a.closFnId[supClos]
-              supUvCnt = a.closUpvalCount[supClos]
-              supUvOff = a.closUpvalOff[supClos]
-              newC = a.allocClosure(supFn, supUvCnt)
-              if newC != arena.NULL_HANDLE {
-                if newC < 2048 { closProtoObj[newC] = arena.NULL_HANDLE }
-                dstOff = a.closUpvalOff[newC]
-                for i in 0..supUvCnt {
-                  a.closUpvalIds[dstOff + i] = a.closUpvalIds[supUvOff + i]
-                }
-              }
-              regsHi[base + ra] = val.HI_CLOSURE
-              regsLo[base + ra] = newC
-            }
-          } else if bx == ir.HELPER_DEFINE_GETTER || bx == ir.HELPER_DEFINE_SETTER {
-            tH = regsHi[base + ra]; tL = regsLo[base + ra]
-            kH = regsHi[base + ra + 1]; kL = regsLo[base + ra + 1]
-            fH = regsHi[base + ra + 2]; fL = regsLo[base + ra + 2]
-            ks = kH == val.HI_STR ? kL : a.internStr(builtins.valToStr(a, kH, kL))
-            targetObj = arena.NULL_HANDLE
-            if tH == val.HI_OBJ { targetObj = tL }
-            else if tH == val.HI_CLOSURE && tL < 2048 {
-              if closPropsObj[tL] == arena.NULL_HANDLE {
-                closPropsObj[tL] = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
-              }
-              targetObj = closPropsObj[tL]
-            }
-            if targetObj != arena.NULL_HANDLE {
-              if bx == ir.HELPER_DEFINE_GETTER {
-                a.defineAccessor(targetObj, ks, fH, fL, val.HI_PRIM, val.PRIM_UNDEFINED)
-              } else {
-                a.defineAccessor(targetObj, ks, val.HI_PRIM, val.PRIM_UNDEFINED, fH, fL)
-              }
-            }
-          } else if bx == ir.HELPER_SET_SUPER_CTOR {
-            if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_CLOSURE {
-              cl = regsLo[base + ra]
-              if cl < 2048 { closSuperCtor[cl] = regsLo[base + ra + 1] }
-            }
-          } else if bx == ir.HELPER_GET_SUPER_CTOR {
-            curCl = frClos[fp]
-            sc = curCl < 2048 ? closSuperCtor[curCl] : arena.NULL_HANDLE
-            if sc != arena.NULL_HANDLE {
-              regsHi[base + ra] = val.HI_CLOSURE; regsLo[base + ra] = sc
-            } else {
-              regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
-            }
-          } else if bx == ir.HELPER_LOAD_SELF_CLOS {
-            regsHi[base + ra] = val.HI_CLOSURE
-            regsLo[base + ra] = frClos[fp]
           }
         }
 
@@ -2961,9 +3138,25 @@ impl {
           kh = a.ics.keyHandle[rc]
           resV = val.mkUndefined()
           if oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
-            ownProto = a.objProto[ol]
-            if ownProto != arena.NULL_HANDLE && !val.isRomHandle(ownProto) {
-              supProto = a.objProto[ownProto]
+            // Walk prototype chain to find holder prototype owning the currently executing method closure,
+            // then start super lookup from holder's prototype (supports arbitrary-depth class hierarchies!).
+            curClos = frClos[fp]
+            holder = a.objProto[ol]
+            curP = holder
+            steps = 0
+            while curP != arena.NULL_HANDLE && !val.isRomHandle(curP) && steps < 32 {
+              if a.hasOwnProp(curP, kh) {
+                mv = a.getObjPropByKey(curP, kh)
+                if mv.hi == val.HI_CLOSURE && mv.lo == curClos {
+                  holder = curP
+                  break
+                }
+              }
+              curP = a.objProto[curP]
+              steps += 1
+            }
+            if holder != arena.NULL_HANDLE && !val.isRomHandle(holder) {
+              supProto = a.objProto[holder]
               if supProto != arena.NULL_HANDLE {
                 resV = a.getObjPropByKey(supProto, kh)
               }
@@ -2985,6 +3178,112 @@ impl {
             ph = a.allocProxy(tH, tL, hH, hL)
             regsHi[base + ra] = val.HI_PROXY
             regsLo[base + ra] = ph
+          }
+        }
+
+        // 0x3A OP_ADD_SMI ABC: R[a] = R[b] + signed8(c) (JS + semantics)
+        58 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          k8 = rc >= 128 ? (rc - 256) : rc
+          if h1 == val.HI_SMI {
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            sum = i1 + k8
+            if sum >= -2147483648 && sum <= 2147483647 {
+              regsHi[base + ra] = val.HI_SMI
+              regsLo[base + ra] = sum < 0 ? (sum + val.U32_MOD) : sum
+            } else {
+              nv = val.mkFloat(sum + 0.0)
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            }
+          } else if h1 == val.HI_STR {
+            s2 = a.internStr(builtins.formatNum(k8 + 0.0))
+            regsHi[base + ra] = val.HI_STR
+            regsLo[base + ra] = a.strConcat(l1, s2)
+          } else if val.isNum(h1) {
+            nv = val.mkNum(val.toFloat(h1, l1) + (k8 + 0.0))
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          } else if val.isObj(h1) {
+            s1 = a.internStr(builtins.valToStr(a, h1, l1))
+            s2 = a.internStr(builtins.formatNum(k8 + 0.0))
+            regsHi[base + ra] = val.HI_STR
+            regsLo[base + ra] = a.strConcat(s1, s2)
+          } else {
+            nv = val.mkNum(builtins.valToFloat(a, h1, l1) + (k8 + 0.0))
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          }
+        }
+
+        // 0x3B OP_MUL_SMI ABC: R[a] = R[b] * signed8(c)
+        59 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          k8 = rc >= 128 ? (rc - 256) : rc
+          if h1 == val.HI_SMI {
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            if i1 >= -16777215 && i1 <= 16777215 {
+              prod = i1 * k8
+              if prod == 0 && (i1 < 0 || k8 < 0) {
+                regsHi[base + ra] = val.NEG_ZERO_HI; regsLo[base + ra] = 0
+              } else {
+                regsHi[base + ra] = val.HI_SMI
+                regsLo[base + ra] = prod < 0 ? (prod + val.U32_MOD) : prod
+              }
+            } else {
+              nv = builtins.jsMulVals(a, h1, l1, val.HI_SMI, k8 < 0 ? (k8 + val.U32_MOD) : k8)
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            }
+          } else {
+            nv = builtins.jsMulVals(a, h1, l1, val.HI_SMI, k8 < 0 ? (k8 + val.U32_MOD) : k8)
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          }
+        }
+
+        // 0x3C OP_LT_SMI ABC: R[a] = R[b] < signed8(c)
+        60 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          k8 = rc >= 128 ? (rc - 256) : rc
+          lt = false
+          if h1 == val.HI_SMI {
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            lt = i1 < k8
+          } else {
+            lt = builtins.valToFloat(a, h1, l1) < (k8 + 0.0)
+          }
+          regsHi[base + ra] = val.HI_PRIM
+          regsLo[base + ra] = lt ? val.PRIM_TRUE : val.PRIM_FALSE
+        }
+
+        // 0x3D OP_LE_SMI ABC: R[a] = R[b] <= signed8(c)
+        61 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          k8 = rc >= 128 ? (rc - 256) : rc
+          le = false
+          if h1 == val.HI_SMI {
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            le = i1 <= k8
+          } else {
+            le = builtins.valToFloat(a, h1, l1) <= (k8 + 0.0)
+          }
+          regsHi[base + ra] = val.HI_PRIM
+          regsLo[base + ra] = le ? val.PRIM_TRUE : val.PRIM_FALSE
+        }
+
+        // 0x3E OP_INC_SMI ABC: R[a] = ToNumber(R[b]) + signed8(c) (++, --, -k)
+        62 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          k8 = rc >= 128 ? (rc - 256) : rc
+          if h1 == val.HI_SMI {
+            i1 = l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1
+            sum = i1 + k8
+            if sum >= -2147483648 && sum <= 2147483647 {
+              regsHi[base + ra] = val.HI_SMI
+              regsLo[base + ra] = sum < 0 ? (sum + val.U32_MOD) : sum
+            } else {
+              nv = val.mkFloat(sum + 0.0)
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            }
+          } else {
+            nv = val.mkNum(builtins.valToFloat(a, h1, l1) + (k8 + 0.0))
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
           }
         }
 

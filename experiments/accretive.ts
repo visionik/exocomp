@@ -125,6 +125,36 @@ export const BETS = defineBets({
     evidence:
       "test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none.",
   },
+  vmSuperinstructionsAndDirectRegs: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding verified Phase 4 superinstructions (ADD_SMI, MUL_SMI, LT_SMI, LE_SMI, INC_SMI in 0x3A..0x3E), direct local-register operand addressing (eliminating redundant MOV temp, local instructions in ir.verin), and outlining cold opcodes (INSTANCEOF/ITER_INIT/NEW_CLASS) out of vm.execute will cut bytecode dispatch count 35-45% and reduce benchMs >12% across Fast WASM & LLVM Native.",
+    metric: "benchMs, p95EvalUs",
+    evidence:
+      "paired n=15 (warmup=1, alpha=0.05) vs Cycle 2: benchMs 69.3->59.4ms (-14.3%, 95% CI [-11.1,-8.7]ms, p<0.0001; Fast WASM -14.4%, Native -14.0%), p95EvalUs -19.9%, arithLoop 16.5->10.0ms (-39%), compileMs 53.0s, parity 100%.",
+  },
+  zeroAllocArrAndKeywordLex: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Inlining array element GET_ELEM/SET_ELEM directly on a.arrElemHi/Lo, inlining 4-way PIC fast hit in SET_PROP_IC, and replacing string-slicing matchKeyword with zero-alloc byte comparison + eager IC dedup will cut lexerHeavy, polyShapes & mapSetJson latency >10%.",
+    metric: "benchMs, lexerHeavy",
+    evidence:
+      "FALSIFIED (paired n=15 vs Bet 3A): benchMs 60.7->61.8ms (+1.8%, p=0.32; Fast WASM +1.5%, Native +2.4%, lexerHeavy +2.8%, proxyTraps +7.0%). Inlining extra branches into vm.execute bloated I-cache and eager O(N^2) IC dedup added compile overhead. Reverted (retained only >=240 IC overflow safety guard).",
+  },
+  phase2TestsAndTsCorpus: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding comprehensive 4-way Phase 2 differential tests (including catastrophic ReDoS linear NFA verification) and a 32-file real-world standalone .ts corpus under test/corpus/ guarantees broad TypeScript compatibility and catches spec bugs with zero runtime regression.",
+    metric: "parityPassRate, dxAxScore",
+    evidence:
+      "test/phase2.test.ts (4-way + ReDoS (a+)+b x35 21.3ms across 3 engines) and test/corpus.test.ts (32/32 standalone .ts files 4-way parity Safe==Fast==Native==V8) PASS 100%; uncovered & fixed 5 spec bugs (encodeURIComponent %20, String.indexOf fromIndex, arbitrary-depth super, for(let) upval close, insertion-order RFC-8259 JSON.parse); benchMs 59.4ms.",
+  },
 });
 
 export function getExocompFactors(extra: Record<string, string | number | boolean> = {}) {

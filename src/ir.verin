@@ -59,8 +59,9 @@ impl {
     constHi: u32[]
     constLo: u32[]
 
-    // Deferred IC key AST nameIds (materialized into Arena at end of compile)
+    // Deferred IC key AST nameIds & kind (0=GET, 1=SET) (materialized into Arena at end of compile)
     icNameIds: u32[]
+    icKind: u8[]
     // Synthetic string literals added by compiler (e.g. "prototype")
     synStrBytes: u8[]
     synStrOff: u32[]
@@ -196,17 +197,45 @@ impl {
     return id + SYN_STR_BIT
   }
 
-  fn allocIc(ctx: CompCtx, nameId: int): int {
-    // Reuse existing IC slot if > 250? Each site gets its own monomorphic 1-slot IC (0..255)
-    // If we exceed 255 ICs, reuse slot with same nameId to fit 8-bit `c` operand!
-    if ctx.icNameIds.len >= 250 {
-      for i in 0..ctx.icNameIds.len {
-        if ctx.icNameIds[i] == nameId { return i }
+  pure fn rawNamesEqual(ctx: CompCtx, id1: int, id2: int): bool {
+    if id1 == id2 { return true }
+    if id1 < SYN_STR_BIT && id2 < SYN_STR_BIT {
+      n1 = ctx.ast.nameLen[id1]
+      if n1 != ctx.ast.nameLen[id2] { return false }
+      o1 = ctx.ast.nameOff[id1]
+      o2 = ctx.ast.nameOff[id2]
+      for i in 0..n1 {
+        if ctx.ast.nameBytes[o1 + i] != ctx.ast.nameBytes[o2 + i] { return false }
+      }
+      return true
+    }
+    s1 = id1 >= SYN_STR_BIT ? getSynStr(ctx, id1 - SYN_STR_BIT) : ctx.ast.getName(id1)
+    s2 = id2 >= SYN_STR_BIT ? getSynStr(ctx, id2 - SYN_STR_BIT) : ctx.ast.getName(id2)
+    return s1 == s2
+  }
+
+  fn allocIcKind(ctx: CompCtx, nameId: int, kind: int): int {
+    // Only deduplicate once we approach 8-bit `rc` IC limit (240..255) to avoid O(N^2) compile cost!
+    n = ctx.icNameIds.len
+    if n >= 240 {
+      for i in 0..n {
+        if ctx.icKind[i] == kind && rawNamesEqual(ctx, ctx.icNameIds[i], nameId) {
+          return i
+        }
       }
     }
-    id = ctx.icNameIds.len
+    id = n
     ctx.icNameIds.push(nameId)
+    ctx.icKind.push(kind)
     return id
+  }
+
+  fn allocIc(ctx: CompCtx, nameId: int): int {
+    return allocIcKind(ctx, nameId, 0)
+  }
+
+  fn allocSetIc(ctx: CompCtx, nameId: int): int {
+    return allocIcKind(ctx, nameId, 1)
   }
 
   fn emitLoadNumHalves(ctx: CompCtx, dst: int, hi: int, lo: int, ln: int) {
@@ -420,8 +449,101 @@ impl {
   }
 
   // ==========================================================================
-  // Expression Compiler -> dst register
+  // Expression Compiler -> dst register (with Phase 4 direct-reg & Smi fusion)
   // ==========================================================================
+  pure fn localReg(ctx: CompCtx, nodeId: int): int {
+    if nodeId == parser.NO_NODE { return -1 }
+    if ctx.ast.kind[nodeId] == parser.NK_IDENT && ctx.sc.resKind[nodeId] == scope.RES_LOCAL {
+      return ctx.sc.resSlot[nodeId]
+    }
+    return -1
+  }
+
+  pure fn isSideEffectFree(ctx: CompCtx, nodeId: int): bool {
+    if nodeId == parser.NO_NODE { return true }
+    k = ctx.ast.kind[nodeId]
+    return k == parser.NK_IDENT || k == parser.NK_NUM_LIT || k == parser.NK_STR_LIT || k == parser.NK_BOOL_LIT || k == parser.NK_NULL_LIT || k == parser.NK_THIS
+  }
+
+  pure fn smallSmi8(ctx: CompCtx, nodeId: int): int {
+    if nodeId == parser.NO_NODE || ctx.ast.kind[nodeId] != parser.NK_NUM_LIT { return 999 }
+    idx = ctx.ast.a[nodeId]
+    hi = ctx.ast.numHi[idx]
+    lo = ctx.ast.numLo[idx]
+    if hi == val.NEG_ZERO_HI && lo == 0 { return 999 }
+    f: float = f64.fromHalves(lo, hi)
+    if f != f || f < -128.0 || f > 127.0 { return 999 }
+    iv = int(f)
+    if (iv + 0.0) == f { return iv }
+    return 999
+  }
+
+  fn emitExprVoid(ctx: CompCtx, nodeId: int) {
+    if (nodeId == parser.NO_NODE || ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { return }
+    k = ctx.ast.kind[nodeId]
+    a = ctx.ast.a[nodeId]
+    b = ctx.ast.b[nodeId]
+    c = ctx.ast.c[nodeId]
+    ln = ctx.ast.line[nodeId]
+    savedTop = ctx.st[ST_REG_TOP]
+
+    // Fast path 1: statement-position `i++` / `i--` on mutable local -> 1 single OP_INC_SMI!
+    if k == parser.NK_UPDATE {
+      slot = localReg(ctx, b)
+      if slot >= 0 && ctx.sc.resIsConst[b] == 0 {
+        delta = a == lexer.TK_PLUSPLUS ? 1 : 255
+        emitABC(ctx, bytecode.OP_INC_SMI, slot, slot, delta, ln)
+        ctx.st[ST_REG_TOP] = savedTop
+        return
+      }
+    }
+
+    // Fast path 2: statement-position `x = expr` or `x += expr` on mutable local -> write directly into x's slot!
+    if k == parser.NK_ASSIGN {
+      slot = localReg(ctx, b)
+      if slot >= 0 && ctx.sc.resIsConst[b] == 0 {
+        if a == lexer.TK_ASSIGN {
+          emitExpr(ctx, c, slot)
+          ctx.st[ST_REG_TOP] = savedTop
+          return
+        }
+        if a != lexer.TK_ANDEQ && a != lexer.TK_OREQ && a != lexer.TK_QQEQ {
+          binTk = compoundToBinTk(a)
+          s8 = smallSmi8(ctx, c)
+          if s8 != 999 {
+            if binTk == lexer.TK_PLUS {
+              emitABC(ctx, bytecode.OP_ADD_SMI, slot, slot, s8.and(255), ln)
+              ctx.st[ST_REG_TOP] = savedTop
+              return
+            }
+            if binTk == lexer.TK_MINUS && s8 >= -127 {
+              emitABC(ctx, bytecode.OP_INC_SMI, slot, slot, (-s8).and(255), ln)
+              ctx.st[ST_REG_TOP] = savedTop
+              return
+            }
+            if binTk == lexer.TK_STAR {
+              emitABC(ctx, bytecode.OP_MUL_SMI, slot, slot, s8.and(255), ln)
+              ctx.st[ST_REG_TOP] = savedTop
+              return
+            }
+          }
+          rR = localReg(ctx, c)
+          if rR < 0 {
+            rR = allocReg(ctx)
+            emitExpr(ctx, c, rR)
+          }
+          emitBinOp(ctx, binTk, slot, slot, rR, ln)
+          ctx.st[ST_REG_TOP] = savedTop
+          return
+        }
+      }
+    }
+
+    tmp = allocReg(ctx)
+    emitExpr(ctx, nodeId, tmp)
+    ctx.st[ST_REG_TOP] = savedTop
+  }
+
   fn emitExpr(ctx: CompCtx, nodeId: int, dst: int) {
     if (nodeId == parser.NO_NODE || ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { return }
     k = ctx.ast.kind[nodeId]
@@ -517,7 +639,7 @@ impl {
             } else {
               vR = allocReg(ctx)
               emitExpr(ctx, ctx.ast.c[pr], vR)
-              ic = allocIc(ctx, ctx.ast.a[pr])
+              ic = allocSetIc(ctx, ctx.ast.a[pr])
               emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, vR, ic, ln)
             }
           }
@@ -578,55 +700,100 @@ impl {
       41 => { // NK_UPDATE (++ / --)
         isInc = a == lexer.TK_PLUSPLUS
         isPre = c == 1
-        oneR = allocReg(ctx)
-        emitAsBx(ctx, bytecode.OP_LOAD_SMI, oneR, 1, ln)
-        opCode = isInc ? bytecode.OP_ADD : bytecode.OP_SUB
-        if ctx.ast.kind[b] == parser.NK_IDENT {
-          oldR = allocReg(ctx)
-          newR = allocReg(ctx)
-          emitLoadIdent(ctx, b, oldR, ln)
-          // Convert to number first via unary + so ++"5" == 6
-          emitABC(ctx, bytecode.OP_NEG, oldR, oldR, 1, ln)
-          emitABC(ctx, opCode, newR, oldR, oneR, ln)
-          emitStoreIdent(ctx, b, newR, ln)
+        locSlot = localReg(ctx, b)
+        if locSlot >= 0 && ctx.sc.resIsConst[b] == 0 {
+          delta = isInc ? 1 : 255
           if isPre {
-            emitABC(ctx, bytecode.OP_MOV, dst, newR, 0, ln)
+            emitABC(ctx, bytecode.OP_INC_SMI, locSlot, locSlot, delta, ln)
+            if dst != locSlot { emitABC(ctx, bytecode.OP_MOV, dst, locSlot, 0, ln) }
           } else {
-            emitABC(ctx, bytecode.OP_MOV, dst, oldR, 0, ln)
+            if dst != locSlot {
+              emitABC(ctx, bytecode.OP_NEG, dst, locSlot, 1, ln)
+              emitABC(ctx, bytecode.OP_INC_SMI, locSlot, locSlot, delta, ln)
+            } else {
+              oldR = allocReg(ctx)
+              emitABC(ctx, bytecode.OP_NEG, oldR, locSlot, 1, ln)
+              emitABC(ctx, bytecode.OP_INC_SMI, locSlot, locSlot, delta, ln)
+              emitABC(ctx, bytecode.OP_MOV, dst, oldR, 0, ln)
+            }
           }
-        } else if ctx.ast.kind[b] == parser.NK_MEMBER {
-          objR = allocReg(ctx)
-          oldR = allocReg(ctx)
-          newR = allocReg(ctx)
-          emitExpr(ctx, ctx.ast.a[b], objR)
-          if ctx.ast.c[b] == 1 {
-            keyR = allocReg(ctx)
-            emitExpr(ctx, ctx.ast.b[b], keyR)
-            emitABC(ctx, bytecode.OP_GET_ELEM, oldR, objR, keyR, ln)
+        } else {
+          oneR = allocReg(ctx)
+          emitAsBx(ctx, bytecode.OP_LOAD_SMI, oneR, 1, ln)
+          opCode = isInc ? bytecode.OP_ADD : bytecode.OP_SUB
+          if ctx.ast.kind[b] == parser.NK_IDENT {
+            oldR = allocReg(ctx)
+            newR = allocReg(ctx)
+            emitLoadIdent(ctx, b, oldR, ln)
+            // Convert to number first via unary + so ++"5" == 6
             emitABC(ctx, bytecode.OP_NEG, oldR, oldR, 1, ln)
             emitABC(ctx, opCode, newR, oldR, oneR, ln)
-            emitABC(ctx, bytecode.OP_SET_ELEM, objR, keyR, newR, ln)
-          } else {
-            icGet = allocIc(ctx, ctx.ast.b[b])
-            icSet = allocIc(ctx, ctx.ast.b[b])
-            emitABC(ctx, bytecode.OP_GET_PROP_IC, oldR, objR, icGet, ln)
-            emitABC(ctx, bytecode.OP_NEG, oldR, oldR, 1, ln)
-            emitABC(ctx, opCode, newR, oldR, oneR, ln)
-            emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, newR, icSet, ln)
-          }
-          if isPre {
-            emitABC(ctx, bytecode.OP_MOV, dst, newR, 0, ln)
-          } else {
-            emitABC(ctx, bytecode.OP_MOV, dst, oldR, 0, ln)
+            emitStoreIdent(ctx, b, newR, ln)
+            if isPre {
+              emitABC(ctx, bytecode.OP_MOV, dst, newR, 0, ln)
+            } else {
+              emitABC(ctx, bytecode.OP_MOV, dst, oldR, 0, ln)
+            }
+          } else if ctx.ast.kind[b] == parser.NK_MEMBER {
+            objR = allocReg(ctx)
+            oldR = allocReg(ctx)
+            newR = allocReg(ctx)
+            emitExpr(ctx, ctx.ast.a[b], objR)
+            if ctx.ast.c[b] == 1 {
+              keyR = allocReg(ctx)
+              emitExpr(ctx, ctx.ast.b[b], keyR)
+              emitABC(ctx, bytecode.OP_GET_ELEM, oldR, objR, keyR, ln)
+              emitABC(ctx, bytecode.OP_NEG, oldR, oldR, 1, ln)
+              emitABC(ctx, opCode, newR, oldR, oneR, ln)
+              emitABC(ctx, bytecode.OP_SET_ELEM, objR, keyR, newR, ln)
+            } else {
+              icGet = allocIc(ctx, ctx.ast.b[b])
+              icSet = allocSetIc(ctx, ctx.ast.b[b])
+              emitABC(ctx, bytecode.OP_GET_PROP_IC, oldR, objR, icGet, ln)
+              emitABC(ctx, bytecode.OP_NEG, oldR, oldR, 1, ln)
+              emitABC(ctx, opCode, newR, oldR, oneR, ln)
+              emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, newR, icSet, ln)
+            }
+            if isPre {
+              emitABC(ctx, bytecode.OP_MOV, dst, newR, 0, ln)
+            } else {
+              emitABC(ctx, bytecode.OP_MOV, dst, oldR, 0, ln)
+            }
           }
         }
       }
-      42 => { // NK_BINARY
-        rL = allocReg(ctx)
-        rR = allocReg(ctx)
-        emitExpr(ctx, b, rL)
-        emitExpr(ctx, c, rR)
-        emitBinOp(ctx, a, dst, rL, rR, ln)
+      42 => { // NK_BINARY (with Phase 4 direct-local operands & Smi immediate superinstructions)
+        s8 = smallSmi8(ctx, c)
+        if s8 != 999 && (a == lexer.TK_PLUS || (a == lexer.TK_MINUS && s8 >= -127) || a == lexer.TK_STAR || a == lexer.TK_LT || a == lexer.TK_LE) {
+          rL = localReg(ctx, b)
+          if rL < 0 {
+            rL = allocReg(ctx)
+            emitExpr(ctx, b, rL)
+          }
+          if a == lexer.TK_PLUS {
+            emitABC(ctx, bytecode.OP_ADD_SMI, dst, rL, s8.and(255), ln)
+          } else if a == lexer.TK_MINUS {
+            emitABC(ctx, bytecode.OP_INC_SMI, dst, rL, (-s8).and(255), ln)
+          } else if a == lexer.TK_STAR {
+            emitABC(ctx, bytecode.OP_MUL_SMI, dst, rL, s8.and(255), ln)
+          } else if a == lexer.TK_LT {
+            emitABC(ctx, bytecode.OP_LT_SMI, dst, rL, s8.and(255), ln)
+          } else {
+            emitABC(ctx, bytecode.OP_LE_SMI, dst, rL, s8.and(255), ln)
+          }
+        } else {
+          rL = isSideEffectFree(ctx, c) ? localReg(ctx, b) : -1
+          if rL < 0 {
+            rL = allocReg(ctx)
+            emitExpr(ctx, b, rL)
+          }
+          rR = localReg(ctx, c)
+          if rR < 0 {
+            rR = allocReg(ctx)
+            emitExpr(ctx, c, rR)
+          }
+          emitBinOp(ctx, a, dst, rL, rR, ln)
+        }
       }
       43 => { // NK_LOGICAL (&&, ||, ??)
         emitExpr(ctx, b, dst)
@@ -663,34 +830,43 @@ impl {
         if a != parser.NO_NODE && ctx.ast.kind[a] == parser.NK_SUPER && c == 0 {
           ic = allocIc(ctx, b)
           emitABC(ctx, bytecode.OP_SUPER_GET, dst, 0, ic, ln)
+        } else if d == 0 && c == 0 {
+          objR = localReg(ctx, a)
+          if objR < 0 {
+            objR = allocReg(ctx)
+            emitExpr(ctx, a, objR)
+          }
+          ic = allocIc(ctx, b)
+          emitABC(ctx, bytecode.OP_GET_PROP_IC, dst, objR, ic, ln)
+        } else if d == 0 && c == 1 {
+          objR = isSideEffectFree(ctx, b) ? localReg(ctx, a) : -1
+          if objR < 0 {
+            objR = allocReg(ctx)
+            emitExpr(ctx, a, objR)
+          }
+          kR = localReg(ctx, b)
+          if kR < 0 {
+            kR = allocReg(ctx)
+            emitExpr(ctx, b, kR)
+          }
+          emitABC(ctx, bytecode.OP_GET_ELEM, dst, objR, kR, ln)
         } else {
           objR = allocReg(ctx)
           emitExpr(ctx, a, objR)
-          if d == 1 {
-            // Optional chaining `obj?.prop` or `obj?.[idx]`
-            nullJ = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, objR, ln)
-            if c == 1 {
-              kR = allocReg(ctx)
-              emitExpr(ctx, b, kR)
-              emitABC(ctx, bytecode.OP_GET_ELEM, dst, objR, kR, ln)
-            } else {
-              ic = allocIc(ctx, b)
-              emitABC(ctx, bytecode.OP_GET_PROP_IC, dst, objR, ic, ln)
-            }
-            doneJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
-            patchJump(ctx, nullJ, curPc(ctx))
-            emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_UNDEFINED, 0, ln)
-            patchJump(ctx, doneJ, curPc(ctx))
+          // Optional chaining `obj?.prop` or `obj?.[idx]`
+          nullJ = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, objR, ln)
+          if c == 1 {
+            kR = allocReg(ctx)
+            emitExpr(ctx, b, kR)
+            emitABC(ctx, bytecode.OP_GET_ELEM, dst, objR, kR, ln)
           } else {
-            if c == 1 {
-              kR = allocReg(ctx)
-              emitExpr(ctx, b, kR)
-              emitABC(ctx, bytecode.OP_GET_ELEM, dst, objR, kR, ln)
-            } else {
-              ic = allocIc(ctx, b)
-              emitABC(ctx, bytecode.OP_GET_PROP_IC, dst, objR, ic, ln)
-            }
+            ic = allocIc(ctx, b)
+            emitABC(ctx, bytecode.OP_GET_PROP_IC, dst, objR, ic, ln)
           }
+          doneJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+          patchJump(ctx, nullJ, curPc(ctx))
+          emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_UNDEFINED, 0, ln)
+          patchJump(ctx, doneJ, curPc(ctx))
         }
       }
       47 => { // NK_CALL
@@ -767,7 +943,7 @@ impl {
           emitExpr(ctx, rhs, dst)
           emitABC(ctx, bytecode.OP_SET_ELEM, objR, kR, dst, ln)
         } else {
-          ic = allocIc(ctx, ctx.ast.b[lhs])
+          ic = allocSetIc(ctx, ctx.ast.b[lhs])
           emitExpr(ctx, rhs, dst)
           emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, dst, ic, ln)
         }
@@ -799,7 +975,7 @@ impl {
         isComp = ctx.ast.c[lhs] == 1
         kR = isComp ? allocReg(ctx) : 0
         icGet = isComp ? 0 : allocIc(ctx, ctx.ast.b[lhs])
-        icSet = isComp ? 0 : allocIc(ctx, ctx.ast.b[lhs])
+        icSet = isComp ? 0 : allocSetIc(ctx, ctx.ast.b[lhs])
         if isComp {
           emitExpr(ctx, ctx.ast.b[lhs], kR)
           emitABC(ctx, bytecode.OP_GET_ELEM, dst, objR, kR, ln)
@@ -848,7 +1024,7 @@ impl {
         emitABC(ctx, bytecode.OP_SET_ELEM, objR, kR, dst, ln)
       } else {
         icGet = allocIc(ctx, ctx.ast.b[lhs])
-        icSet = allocIc(ctx, ctx.ast.b[lhs])
+        icSet = allocSetIc(ctx, ctx.ast.b[lhs])
         emitABC(ctx, bytecode.OP_GET_PROP_IC, rL, objR, icGet, ln)
         emitExpr(ctx, rhs, rR)
         emitBinOp(ctx, binTk, dst, rL, rR, ln)
@@ -1066,8 +1242,7 @@ impl {
       }
       3 | 19 => {} // NK_EMPTY / NK_FUNC_DECL (already hoisted)
       4 => { // NK_EXPR_STMT
-        tmp = allocReg(ctx)
-        emitExpr(ctx, a, tmp)
+        emitExprVoid(ctx, a)
       }
       5 => { // NK_VAR_DECL
         if d != parser.NO_NODE {
@@ -1133,8 +1308,7 @@ impl {
           if ctx.ast.kind[a] == parser.NK_VAR_DECL || ctx.ast.kind[a] == parser.NK_BLOCK {
             emitStmt(ctx, a)
           } else {
-            tmp = allocReg(ctx)
-            emitExpr(ctx, a, tmp)
+            emitExprVoid(ctx, a)
             ctx.st[ST_REG_TOP] = savedTop
           }
         }
@@ -1142,17 +1316,23 @@ impl {
         condPc = curPc(ctx)
         exitJ = NO_PATCH
         if b != parser.NO_NODE {
-          condR = allocReg(ctx)
-          emitExpr(ctx, b, condR)
+          condR = localReg(ctx, b)
+          if condR < 0 {
+            condR = allocReg(ctx)
+            emitExpr(ctx, b, condR)
+          }
           exitJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
           ctx.st[ST_REG_TOP] = savedTop
         }
         emitStmt(ctx, d)
         updPc = curPc(ctx)
         patchList(ctx, ctx.loopContHead[ld], updPc)
+        // ES6 per-iteration lexical binding for `for (let x = ...)` when closure captures exist
+        if a != parser.NO_NODE && ctx.ast.kind[a] == parser.NK_VAR_DECL && ctx.ast.a[a] != parser.VAR_VAR && ctx.sc.fnHasCaptured[ctx.st[ST_CUR_FN]] == 1 {
+          emitABC(ctx, bytecode.OP_CLOSE_UPVAL, ctx.sc.resSlot[a], 1, 0, ln)
+        }
         if c != parser.NO_NODE {
-          tmp = allocReg(ctx)
-          emitExpr(ctx, c, tmp)
+          emitExprVoid(ctx, c)
           ctx.st[ST_REG_TOP] = savedTop
         }
         backJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
@@ -1184,13 +1364,18 @@ impl {
         ctx.st[ST_LOOP_DEPTH] = ld
       }
       12 => { // NK_RETURN
-        retR = allocReg(ctx)
         if a != parser.NO_NODE {
-          emitExpr(ctx, a, retR)
+          retR = localReg(ctx, a)
+          if retR < 0 {
+            retR = allocReg(ctx)
+            emitExpr(ctx, a, retR)
+          }
+          emitReturn(ctx, retR, ln)
         } else {
+          retR = allocReg(ctx)
           emitABC(ctx, bytecode.OP_LOAD_PRIM, retR, val.PRIM_UNDEFINED, 0, ln)
+          emitReturn(ctx, retR, ln)
         }
-        emitReturn(ctx, retR, ln)
       }
       13 => { // NK_BREAK
         ld = ctx.st[ST_LOOP_DEPTH]
@@ -1269,7 +1454,7 @@ impl {
         for i in 0..c {
           pr = ctx.ast.children[b + i]
           emitExpr(ctx, ctx.ast.c[pr], vR)
-          ic = allocIc(ctx, ctx.ast.a[pr])
+          ic = allocSetIc(ctx, ctx.ast.a[pr])
           emitABC(ctx, bytecode.OP_SET_PROP_IC, slot, vR, ic, ln)
         }
         emitABx(ctx, bytecode.OP_NEW_CLASS, slot, HELPER_FREEZE_OBJ, ln)
@@ -1337,7 +1522,7 @@ impl {
               hOp = mFl.and(parser.NF_GETTER) != 0 ? HELPER_DEFINE_GETTER : HELPER_DEFINE_SETTER
               emitABx(ctx, bytecode.OP_NEW_CLASS, aBase, hOp, ln)
             } else {
-              ic = allocIc(ctx, ctx.ast.a[mp])
+              ic = allocSetIc(ctx, ctx.ast.a[mp])
               emitABC(ctx, bytecode.OP_SET_PROP_IC, targetR, mR, ic, ln)
             }
           }
@@ -1592,6 +1777,7 @@ impl {
       constHi: u32[](cap: 64),
       constLo: u32[](cap: 64),
       icNameIds: u32[](cap: 64),
+      icKind: u8[](cap: 64),
       synStrBytes: u8[](cap: 128),
       synStrOff: u32[](cap: 16),
       synStrLen: u32[](cap: 16),
