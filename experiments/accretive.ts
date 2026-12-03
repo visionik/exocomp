@@ -946,24 +946,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): MCP `resources/list` & `resources/read` (`exocomp://capabilities`, `exocomp://stats`) verified in CI.",
   },
   phase5LlvmAotTranscendentalMathIntrinsics: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding target-aware transcendental math intrinsic support (`Math.exp`, `Math.log`, `Math.log2`, `Math.log10`, `Math.sin`, `Math.cos`, `Math.tan`, `Math.tanh`, `Math.atan2`, and general `Math.pow(x, y)` / `x ** y`) plus global `Infinity`/`NaN` constants to src/aot/guard.verin (`buildModTableForTarget(ast, allowTranscendental)`), src/aot/wasm_aot.verin, and src/aot/llvm_aot.verin (`@llvm.exp/log/log2/log10/sin/cos/pow.f64`, `@tan`, `@tanh`, `@atan2`) unlocks native LLVM `-O3` AOT compilation of AI/ML softmax, sigmoid, GELU, cross-entropy, and DSP trig loops while keeping standalone zero-import WASM AOT 100% sound on Tier 0 fallback.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5AC, 29/29 PASS): Safe==Fast identical `.ll`, `opt -passes=verify` & `clang -O3 -lm` native execution matches Node v22 V8 (<1e-12) across softmaxEntropy, sigmoidVec, gelu, and trigLogPow while zero-import WASM cleanly skips all 4 functions. Benchmark (n=15): softmaxEntropy(512) Tier 0 VM 713.05ms -> LLVM `-O3` 11.781us (**60,525x** vs Tier 0 VM); N=4096 vs Node v22 V8 TurboFan JIT: sigmoidVec=37.736us (**2.20x** vs V8 83.034us), softmaxEntropy=100.269us (**1.88x** vs V8 188.440us), geluVec=132.755us (**1.18x** vs V8 156.996us); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): LLVM IR transcendentals (`sigmoidVec` 2.20x, `softmaxEntropy` 1.88x / 60,525x vs Tier 0, `geluVec` 1.18x vs V8) verified in Phase 5AC.",
   },
   expandedTsCorpus70RealWorldPrograms: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Expanding `test/corpus/` from 60 to 70 standalone real-world TypeScript programs (Base64url RFC 4648, Prefix Trie Autocomplete, Binary Min-Heap Dijkstra, Kahn Topological Sort, RFC 4180 CSV Parser, Huffman Coding, RFC 6902 JSON Patch, Vector Cosine k-NN Search, Mini SQL Hash Join + GROUP BY, LZ77 Sliding-Window Codec) verified 4-way (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`) hardens real-world TypeScript fidelity with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/corpus.test.ts PASS: 70/70 standalone real-world `.ts` programs verified 100% 4-way identical across Safe WASM == Fast WASM == LLVM Native == Node.js V8 (zero edits to Tier 0 VM/parser required).",
+      "BANKED (superseded by 80-program corpus): 70/70 4-way parity verified across 7 cycles.",
   },
   tier0RegisterResidentPcAndCallFastPath: {
     status: "dilutive",
@@ -1094,6 +1094,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/corpus.test.ts PASS: 80/80 standalone real-world `.ts` programs verified 100% 4-way identical across Safe WASM == Fast WASM == LLVM Native == Node.js V8 (zero edits to Tier 0 VM/parser required).",
+  },
+  phase5AotLocalDenseNumericArraysInMain: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Lowering non-escaping fixed-length dense numeric JS arrays in `__exo_main()` — numeric array literals `[e0, e1, ...]` (`<= 1024` const numeric elements) and `new Array(N).fill(constNum)` (`0 <= N <= 65536`) — to 16B-aligned `VT_F64_ARR` linear memory (WASM + bulk `memory.fill`/init loop + full 128-bit SIMD & call-site helper inference) and `alloca [N x double]` (LLVM `-O3`) in src/aot/guard.verin, wasm_aot.verin, and llvm_aot.verin unlocks >1,000x speedups over Tier 0 VM and beats Node v22 V8 TurboFan JIT on idiomatic plain-JS array DP/sieve/vector scripts while soundly falling back to Tier 0 for `.push`/heterogeneous/escaping arrays.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AJ, 36/36 PASS): plain-JS `[...]` & `new Array(N).fill(v)` compile to Safe==Fast byte-identical WASM (`hasMain=true`, `mainSimd=true`, call-site helper SIMD inference) & `opt -passes=verify`/`clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 5 negative guards (bare `new Array(8)` holes, string elems, sparse holes, `.push()`, escaping array). Benchmark (n=15, warmup=3, zero annotations, zero TypedArrays): `plainJsArrayDot4096` (494B .wasm) = 5.57us (**4.92x faster than Node V8 JIT** 27.40us & **102,377x vs Tier 0 VM** 570.07ms); `plainJsSieve4096` (271B .wasm) = 40.62us (**848x vs Tier 0 VM**); `plainJsFibDp4096` (340B .wasm) = 63.64us (**542x vs Tier 0 VM**).",
+  },
+  exocompCliProfileSubcommand: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp profile <file.ts | -e code> [--iters N] [--compare-v8] [--json]` (and registering `profile` in `exocomp completion bash|zsh|fish`) to bin/exocomp.ts gives developers and AI agents a unified one-command tier, bytecode, fuel/memory, AOT/SIMD speedup, and optional V8 parity+speedup profiler with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp profile -e ... --iters 3 --compare-v8 --json` and human output reporting Tier 0 VM median/cold/fuel/mem, Tier 1 WASM + 128-bit SIMD compile/median/speedup, Node V8 parity & speedup, and shell completion registration.",
   },
 });
 

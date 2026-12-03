@@ -3595,3 +3595,74 @@ function subWrapU8(y: Uint8Array, x: Uint8Array, n: number): number {
   for (let i = 0; i < an; i++) seq[i + 1] = Math.abs(seq[i] - 100);
   for (let i = 0; i <= an; i++) assert.equal(u8A[i], seq[i], `absDiffU8 alias[${i}]`);
 });
+
+test("Phase 5AJ: Local Dense Numeric JS Arrays ([...] & new Array(N).fill(v)) in __exo_main — WASM SIMD + Call-Site Inference + LLVM -O3 + Sound Fallback", async () => {
+  const DENSE_JS = `
+function sumArr(a, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += a[i];
+  return s;
+}
+const N = 256;
+const dp = new Array(N).fill(0);
+dp[0] = 1;
+dp[1] = 1;
+for (let i = 2; i < dp.length; i++) {
+  dp[i] = (dp[i - 1] + dp[i - 2]) % 1000000007;
+}
+const ones = new Array(64).fill(1.5);
+const weights = [0.5, -1.25, 2.0, 3.75, Math.PI, -0.5, 4.0, 0.25];
+const empty = [];
+let wSum = 0;
+for (let i = 0; i < weights.length; i++) wSum += weights[i];
+return dp[N - 1] + sumArr(ones, ones.length) + wSum + empty.length;
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", DENSE_JS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", DENSE_JS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.equal(safeOut.mainSimd, true, "weights.length sum loop should trigger 128-bit WASM SIMD");
+  assert.equal(safeOut.usesMemory, true);
+  assert.equal(safeOut.exported.length, 1);
+  assert.equal(safeOut.exported[0].name, "sumArr");
+  assert.equal(safeOut.exported[0].simd, true);
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const wMain = (instance.exports as Record<string, () => number>).__exo_main;
+  const v8Res = new Function(`"use strict";\n${DENSE_JS}`)();
+  assert.ok(Math.abs(wMain() - v8Res) < 1e-9, `WASM mismatch: ${wMain()} vs ${v8Res}`);
+  assert.ok(Math.abs(wMain() - v8Res) < 1e-9, "repeat call must cleanly re-initialize arrays");
+
+  const vmEnv = JSON.parse(String(fastM.view("evalJs", DENSE_JS, 500000, 4 * 1024 * 1024)));
+  assert.equal(vmEnv.status, "completed");
+  assert.ok(Math.abs(vmEnv.value - v8Res) < 1e-9);
+
+  // LLVM IR parity (opt -passes=verify + clang -O3 native)
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", DENSE_JS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  assert.equal(llOut.hasMain, true);
+  const llPath = join(tmpDir, "c44_dense_arr.ll");
+  const drvPath = join(tmpDir, "c44_dense_arr.c");
+  const binPath = join(tmpDir, "c44_dense_arr.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void){ printf("%.9f\\n", exo_aot___exo_main()); return 0; }\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  const gotLl = Number(execFileSync(binPath, { encoding: "utf8" }).trim());
+  assert.ok(Math.abs(gotLl - v8Res) < 1e-6, `LLVM mismatch: ${gotLl} vs ${v8Res}`);
+
+  // Soundness negative guards: MUST fall back cleanly to Tier 0!
+  const negDenseCases: Array<[string, string]> = [
+    ["bareNewArrayHoles", `const a = new Array(8); return a.length;`],
+    ["stringElemLit", `const a = [1, "two", 3]; return a.length;`],
+    ["sparseHoleLit", `const a = [1, , 3]; return a.length;`],
+    ["mutatingPush", `const a = [1, 2, 3]; a.push(4); return a.length;`],
+    ["escapingArray", `const a = [1, 2, 3]; return a;`],
+  ];
+  for (const [label, src] of negDenseCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed");
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
+  }
+});

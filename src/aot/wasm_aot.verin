@@ -2970,7 +2970,41 @@ impl {
         byteLen = sLen * elemB
         buf.push(65); pushSleb(buf, off)
         buf.push(33); pushUleb(buf, sl)
-        if byteLen > 0 {
+        if ast.kind[c] == parser.NK_ARRAY_LIT {
+          elOff = ast.a[c]
+          for ei in 0..sLen {
+            buf.push(65); pushSleb(buf, off + ei * 8)
+            emitExpr(ast, tbl, plan, fnIdx, ast.children[elOff + ei], buf, tmpSlot, tmpAddrSlot)
+            buf.push(57); buf.push(3); buf.push(0) // f64.store align=3 offset=0
+          }
+        } else if ast.kind[c] == parser.NK_CALL {
+          if byteLen > 0 {
+            fillArg = ast.children[ast.b[c]]
+            isExactZero = ast.kind[fillArg] == parser.NK_NUM_LIT && ast.numLo[ast.a[fillArg]] == 0 && ast.numHi[ast.a[fillArg]] == 0
+            if isExactZero {
+              buf.push(65); pushSleb(buf, off)
+              buf.push(65); buf.push(0)
+              buf.push(65); pushSleb(buf, byteLen)
+              buf.push(252); buf.push(11); buf.push(0) // memory.fill 0
+            } else {
+              emitExpr(ast, tbl, plan, fnIdx, fillArg, buf, tmpSlot, tmpAddrSlot)
+              buf.push(33); pushUleb(buf, tmpSlot)
+              buf.push(65); pushSleb(buf, off)
+              buf.push(33); pushUleb(buf, tmpAddrSlot)
+              buf.push(3); buf.push(64) // loop void
+              buf.push(32); pushUleb(buf, tmpAddrSlot)
+              buf.push(32); pushUleb(buf, tmpSlot)
+              buf.push(57); buf.push(3); buf.push(0) // f64.store
+              buf.push(32); pushUleb(buf, tmpAddrSlot)
+              buf.push(65); buf.push(8); buf.push(106) // ptr += 8
+              buf.push(34); pushUleb(buf, tmpAddrSlot)
+              buf.push(65); pushSleb(buf, off + byteLen)
+              buf.push(73) // i32.lt_u
+              buf.push(13); buf.push(0) // br_if 0
+              buf.push(11) // end loop
+            }
+          }
+        } else if byteLen > 0 {
           buf.push(65); pushSleb(buf, off)
           buf.push(65); buf.push(0)
           buf.push(65); pushSleb(buf, byteLen)

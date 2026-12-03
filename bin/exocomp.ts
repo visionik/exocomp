@@ -202,6 +202,7 @@ Usage:
   exocomp test <dir|file.ts> [options]     Run .ts/.js scripts in zero-cap isolates (--diff --aot --filter --fail-fast)
   exocomp trace <file.ts|-e 'code'>        Execution telemetry + Type Sidecar & Tier 1 AOT advisor
   exocomp explain <file.ts|-e 'code'>      Explain Tier 1 AOT/SIMD eligibility vs Tier 0 fallback + hints
+  exocomp profile <file.ts|-e 'code'>      Unified Tier 0 / Tier 1 AOT+SIMD / V8 performance & fuel profiler
   exocomp snapshot <file.ts|-e 'code'>     Run to tool suspension & write SPEC 12 EXOC .exoc snapshot
   exocomp resume <snap.exoc> [options]     Verify SHA-256 & resume a suspended .exoc snapshot
   exocomp dts <file.ts|-e 'code'>          Generate TypeScript ambient tools .d.ts from SPEC 5.2 manifest
@@ -1724,6 +1725,150 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       }
     }
     process.exit(0);
+  } else if (cmd === "profile") {
+    const inlineIdx = args.indexOf("-e");
+    const code =
+      inlineIdx >= 0 && inlineIdx + 1 < args.length
+        ? args[inlineIdx + 1]
+        : args[1] && !args[1].startsWith("-")
+          ? readFileSync(resolve(args[1]), "utf8")
+          : null;
+    if (code == null) {
+      console.error("Error: missing file or -e '<code>'. Usage: exocomp profile <file.ts|-e 'code'> [--iters N] [--compare-v8] [--json]");
+      process.exit(2);
+    }
+    const iters = parseFlagNum(args, "--iters", 10);
+    const compareV8 = args.includes("--compare-v8");
+    const eng = await loadExocompEngine(mode);
+    const report = explainCode(eng, code) as any;
+    if (report.status !== "completed") {
+      eng.close();
+      if (jsonOut) console.log(JSON.stringify(report));
+      else console.error(formatHuman(report, 0));
+      process.exit(1);
+    }
+
+    const medianOf = (xs: number[]): number => {
+      const s = [...xs].sort((a, b) => a - b);
+      return s[Math.floor(s.length / 2)] ?? 0;
+    };
+
+    // Tier 0 VM measurement (1 cold + `iters` warm)
+    const t0Cold = performance.now();
+    const vmEnv = eng.evalJs(code, fuel, maxMem);
+    const tier0ColdMs = performance.now() - t0Cold;
+    const tier0Samples: number[] = [];
+    if (vmEnv.status === "completed") {
+      for (let i = 0; i < iters; i++) {
+        const ts = performance.now();
+        eng.evalJs(code, fuel, maxMem);
+        tier0Samples.push(performance.now() - ts);
+      }
+    }
+    const tier0MedianMs = tier0Samples.length > 0 ? medianOf(tier0Samples) : tier0ColdMs;
+
+    // Tier 1 WASM AOT measurement if __exo_main eligible
+    let tier1: { eligible: boolean; simd: boolean; wasmBytes: number; compileMs?: number; medianMs?: number; speedupVsTier0?: number; value?: number } = {
+      eligible: false,
+      simd: false,
+      wasmBytes: report.wasmBytes ?? 0,
+    };
+    if (report.hasMain) {
+      const tc0 = performance.now();
+      const aot = eng.aotCompileJs(code, "wasm");
+      const { instance } = await WebAssembly.instantiate(Buffer.from(String(aot.wasmHex), "hex"));
+      const compileMs = performance.now() - tc0;
+      const mainFn = (instance.exports as Record<string, () => number>).__exo_main;
+      const aotVal = mainFn();
+      const reps = 50;
+      const t1Samples: number[] = [];
+      for (let i = 0; i < iters; i++) {
+        const ts = performance.now();
+        let acc = 0;
+        for (let r = 0; r < reps; r++) acc += mainFn();
+        if (acc === -999999999) console.log(acc);
+        t1Samples.push((performance.now() - ts) / reps);
+      }
+      const t1Med = medianOf(t1Samples);
+      tier1 = {
+        eligible: true,
+        simd: Boolean(report.mainSimd),
+        wasmBytes: Number(aot.wasmBytes ?? 0),
+        compileMs: Number(compileMs.toFixed(3)),
+        medianMs: Number(t1Med.toFixed(5)),
+        speedupVsTier0: t1Med > 0 ? Number((tier0MedianMs / t1Med).toFixed(2)) : undefined,
+        value: Object.is(aotVal, -0) ? 0 : aotVal,
+      };
+    }
+
+    // Optional Node.js V8 comparison & parity check
+    let v8: { medianMs: number; parity: boolean; tier1SpeedupVsV8?: number; tier0SpeedupVsV8?: number } | undefined;
+    if (compareV8) {
+      const bodyOnly = stripTypeScriptTypes(`function __exo_main() {\n${code}\n}`, { mode: "transform" });
+      const v8Fn = new Function(`"use strict";\n${bodyOnly}\nreturn __exo_main();`) as () => unknown;
+      const v8Val = v8Fn();
+      const v8Reps = tier1.eligible ? 50 : 1;
+      const v8Samples: number[] = [];
+      for (let i = 0; i < iters; i++) {
+        const ts = performance.now();
+        for (let r = 0; r < v8Reps; r++) v8Fn();
+        v8Samples.push((performance.now() - ts) / v8Reps);
+      }
+      const v8Med = medianOf(v8Samples);
+      const refVal = tier1.eligible ? tier1.value : vmEnv.value;
+      const parity = JSON.stringify(refVal) === JSON.stringify(v8Val);
+      v8 = {
+        medianMs: Number(v8Med.toFixed(5)),
+        parity,
+        tier1SpeedupVsV8: tier1.eligible && (tier1.medianMs ?? 0) > 0 ? Number((v8Med / tier1.medianMs!).toFixed(2)) : undefined,
+        tier0SpeedupVsV8: tier0MedianMs > 0 ? Number((v8Med / tier0MedianMs).toFixed(2)) : undefined,
+      };
+    }
+    eng.close();
+
+    const profileObj = {
+      status: vmEnv.status,
+      engine: mode,
+      caps: "none" as const,
+      iters,
+      value: vmEnv.value,
+      tools: report.tools,
+      bytecode: report.bytecode,
+      tier0: {
+        coldMs: Number(tier0ColdMs.toFixed(3)),
+        medianMs: Number(tier0MedianMs.toFixed(3)),
+        fuelUsed: vmEnv.fuelUsed ?? 0,
+        memBytes: vmEnv.memBytes ?? 0,
+      },
+      tier1,
+      llvmHasMain: Boolean(report.llvmHasMain),
+      llvmIrBytes: report.llvmIrBytes ?? 0,
+      tier1Functions: report.tier1Functions,
+      tier0Fallbacks: report.tier0Fallbacks,
+      ...(v8 ? { v8 } : {}),
+    };
+    if (jsonOut) {
+      console.log(JSON.stringify(profileObj));
+    } else {
+      console.log(`EXOCOMP PROFILE (${mode}, caps: none, iters=${iters})`);
+      console.log(`  Result: ${JSON.stringify(profileObj.value)} · tools=[${profileObj.tools.join(", ") || "none"}]`);
+      console.log(
+        `  Tier 0 VM: median=${profileObj.tier0.medianMs}ms (cold=${profileObj.tier0.coldMs}ms) · fuel=${profileObj.tier0.fuelUsed} · mem=${profileObj.tier0.memBytes}B · insts=${profileObj.bytecode.codeCount}`,
+      );
+      if (tier1.eligible) {
+        console.log(
+          `  Tier 1 WASM${tier1.simd ? " + 128-bit SIMD" : ""}: median=${tier1.medianMs}ms (compile=${tier1.compileMs}ms, ${tier1.wasmBytes}B) · ${tier1.speedupVsTier0}x vs Tier 0`,
+        );
+      } else {
+        console.log(`  Tier 1 WASM: fallback to Tier 0 (llvmHasMain=${profileObj.llvmHasMain ? "yes" : "no"})`);
+      }
+      if (v8) {
+        console.log(
+          `  Node.js V8: median=${v8.medianMs}ms · parity=${v8.parity ? "OK" : "MISMATCH"}${v8.tier1SpeedupVsV8 != null ? ` · Tier 1=${v8.tier1SpeedupVsV8}x vs V8` : ""}`,
+        );
+      }
+    }
+    process.exit(vmEnv.status === "completed" ? 0 : 1);
   } else if (cmd === "doctor") {
     const t0 = performance.now();
     const eng = await loadExocompEngine(mode);
@@ -2377,6 +2522,7 @@ exocomp bench agent.ts --compare-v8
       "test",
       "trace",
       "explain",
+      "profile",
       "snapshot",
       "resume",
       "dts",
