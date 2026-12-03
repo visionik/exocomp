@@ -1,0 +1,1270 @@
+/// Pure Verin JS runtime conversion, formatting, math, and JSON envelope helpers
+/// shared across all 3 engines (Safe WASM, Fast i64 WASM, LLVM Native).
+unit builtins
+
+use ./val
+use ./shape
+use ./arena
+
+interface {
+  // Native function IDs (stored in `lo` when `hi == val.HI_NATIVE`)
+  const NF_MATH_ABS: int = 1
+  const NF_MATH_FLOOR: int = 2
+  const NF_MATH_CEIL: int = 3
+  const NF_MATH_ROUND: int = 4
+  const NF_MATH_TRUNC: int = 5
+  const NF_MATH_MIN: int = 6
+  const NF_MATH_MAX: int = 7
+  const NF_MATH_SQRT: int = 8
+  const NF_MATH_POW: int = 9
+  const NF_MATH_SIGN: int = 10
+  const NF_MATH_IMUL: int = 11
+  const NF_MATH_CLZ32: int = 12
+
+  const NF_OBJ_KEYS: int = 20
+  const NF_OBJ_VALUES: int = 21
+  const NF_OBJ_ENTRIES: int = 22
+  const NF_OBJ_FREEZE: int = 23
+  const NF_OBJ_IS_FROZEN: int = 24
+  const NF_OBJ_CREATE: int = 25
+  const NF_OBJ_ASSIGN: int = 26
+  const NF_OBJ_IS: int = 27
+  const NF_OBJ_HAS_OWN: int = 28
+
+  const NF_ARR_IS_ARRAY: int = 30
+  const NF_ARR_PUSH: int = 31
+  const NF_ARR_POP: int = 32
+  const NF_ARR_SHIFT: int = 33
+  const NF_ARR_UNSHIFT: int = 34
+  const NF_ARR_SLICE: int = 35
+  const NF_ARR_CONCAT: int = 36
+  const NF_ARR_JOIN: int = 37
+  const NF_ARR_INDEX_OF: int = 38
+  const NF_ARR_INCLUDES: int = 39
+  const NF_ARR_REVERSE: int = 40
+  const NF_ARR_MAP: int = 41
+  const NF_ARR_FILTER: int = 42
+  const NF_ARR_REDUCE: int = 43
+  const NF_ARR_FOR_EACH: int = 44
+  const NF_ARR_FIND: int = 45
+  const NF_ARR_SOME: int = 46
+  const NF_ARR_EVERY: int = 47
+
+  const NF_STR_CHAR_AT: int = 50
+  const NF_STR_CHAR_CODE_AT: int = 51
+  const NF_STR_SLICE: int = 52
+  const NF_STR_SUBSTRING: int = 53
+  const NF_STR_INDEX_OF: int = 54
+  const NF_STR_INCLUDES: int = 55
+  const NF_STR_STARTS_WITH: int = 56
+  const NF_STR_ENDS_WITH: int = 57
+  const NF_STR_SPLIT: int = 58
+  const NF_STR_TRIM: int = 59
+  const NF_STR_TO_UPPER: int = 60
+  const NF_STR_TO_LOWER: int = 61
+  const NF_STR_REPEAT: int = 62
+
+  const NF_JSON_STRINGIFY: int = 70
+  const NF_JSON_PARSE: int = 71
+
+  const NF_GLOBAL_IS_NAN: int = 80
+  const NF_GLOBAL_IS_FINITE: int = 81
+  const NF_GLOBAL_PARSE_INT: int = 82
+  const NF_GLOBAL_PARSE_FLOAT: int = 83
+  const NF_GLOBAL_NUMBER: int = 84
+  const NF_GLOBAL_STRING: int = 85
+  const NF_GLOBAL_BOOLEAN: int = 86
+  const NF_NUM_IS_NAN: int = 87
+  const NF_NUM_IS_FINITE: int = 88
+  const NF_NUM_IS_INT: int = 89
+
+  const NF_ERR_CTOR: int = 90
+  const NF_TYPE_ERR_CTOR: int = 91
+  const NF_REF_ERR_CTOR: int = 92
+  const NF_RANGE_ERR_CTOR: int = 93
+  const NF_SYNTAX_ERR_CTOR: int = 94
+
+  const NF_OBJ_HAS_OWN_PROP: int = 95
+
+  // Phase 2 & 3 Native Function IDs (100..249)
+  const NF_MATH_RANDOM: int = 100
+  const NF_MATH_LOG: int = 101
+  const NF_MATH_LOG2: int = 102
+  const NF_MATH_LOG10: int = 103
+  const NF_MATH_EXP: int = 104
+  const NF_MATH_SIN: int = 105
+  const NF_MATH_COS: int = 106
+  const NF_MATH_TAN: int = 107
+  const NF_MATH_HYPOT: int = 108
+  const NF_MATH_CBRT: int = 109
+
+  const NF_OBJ_FROM_ENTRIES: int = 110
+  const NF_OBJ_SEAL: int = 111
+  const NF_OBJ_IS_SEALED: int = 112
+  const NF_OBJ_PREVENT_EXT: int = 113
+  const NF_OBJ_IS_EXTENSIBLE: int = 114
+  const NF_OBJ_GET_PROTO: int = 115
+  const NF_OBJ_SET_PROTO: int = 116
+  const NF_OBJ_GET_OWN_NAMES: int = 117
+  const NF_OBJ_DEFINE_PROP: int = 118
+  const NF_OBJ_TO_STRING: int = 119
+
+  const NF_ARR_FROM: int = 120
+  const NF_ARR_OF: int = 121
+  const NF_ARR_FLAT: int = 122
+  const NF_ARR_FLAT_MAP: int = 123
+  const NF_ARR_SORT: int = 124
+  const NF_ARR_FIND_INDEX: int = 125
+  const NF_ARR_AT: int = 126
+  const NF_ARR_FILL: int = 127
+  const NF_ARR_SPLICE: int = 128
+  const NF_ARR_KEYS: int = 129
+  const NF_ARR_VALUES: int = 130
+  const NF_ARR_ENTRIES: int = 131
+
+  const NF_STR_MATCH: int = 135
+  const NF_STR_SEARCH: int = 136
+  const NF_STR_REPLACE: int = 137
+  const NF_STR_REPLACE_ALL: int = 138
+  const NF_STR_PAD_START: int = 139
+  const NF_STR_PAD_END: int = 140
+  const NF_STR_AT: int = 141
+  const NF_STR_LAST_INDEX_OF: int = 142
+  const NF_STR_TRIM_START: int = 143
+  const NF_STR_TRIM_END: int = 144
+  const NF_STR_FROM_CHAR_CODE: int = 145
+
+  const NF_FN_CALL: int = 148
+  const NF_FN_APPLY: int = 149
+  const NF_FN_BIND: int = 150
+
+  // Proxy & Reflect
+  const NF_PROXY_CTOR: int = 155
+  const NF_PROXY_REVOCABLE: int = 156
+  const NF_PROXY_REVOKE: int = 157
+  const NF_REFLECT_GET: int = 158
+  const NF_REFLECT_SET: int = 159
+  const NF_REFLECT_HAS: int = 160
+  const NF_REFLECT_DELETE: int = 161
+  const NF_REFLECT_OWN_KEYS: int = 162
+  const NF_REFLECT_APPLY: int = 163
+  const NF_REFLECT_CONSTRUCT: int = 164
+  const NF_REFLECT_GET_PROTO: int = 165
+  const NF_REFLECT_SET_PROTO: int = 166
+  const NF_REFLECT_IS_EXT: int = 167
+  const NF_REFLECT_PREVENT_EXT: int = 168
+
+  // RegExp
+  const NF_REGEXP_CTOR: int = 170
+  const NF_REGEXP_TEST: int = 171
+  const NF_REGEXP_EXEC: int = 172
+
+  // Map & Set
+  const NF_MAP_CTOR: int = 175
+  const NF_MAP_SET: int = 176
+  const NF_MAP_GET: int = 177
+  const NF_MAP_HAS: int = 178
+  const NF_MAP_DELETE: int = 179
+  const NF_MAP_CLEAR: int = 180
+  const NF_MAP_KEYS: int = 181
+  const NF_MAP_VALUES: int = 182
+  const NF_MAP_ENTRIES: int = 183
+  const NF_MAP_FOR_EACH: int = 184
+
+  const NF_SET_CTOR: int = 185
+  const NF_SET_ADD: int = 186
+  const NF_SET_HAS: int = 187
+  const NF_SET_DELETE: int = 188
+  const NF_SET_CLEAR: int = 189
+  const NF_SET_VALUES: int = 190
+  const NF_SET_ENTRIES: int = 191
+  const NF_SET_FOR_EACH: int = 192
+
+  // ArrayBuffer / TypedArray / DataView / TextEncoder / TextDecoder
+  const NF_AB_CTOR: int = 195
+  const NF_AB_SLICE: int = 196
+  const NF_TA_UINT8_CTOR: int = 197
+  const NF_TA_INT8_CTOR: int = 198
+  const NF_TA_UINT16_CTOR: int = 199
+  const NF_TA_INT16_CTOR: int = 200
+  const NF_TA_UINT32_CTOR: int = 201
+  const NF_TA_INT32_CTOR: int = 202
+  const NF_TA_FLOAT32_CTOR: int = 203
+  const NF_TA_FLOAT64_CTOR: int = 204
+  const NF_TA_SUBARRAY: int = 205
+  const NF_TA_SLICE: int = 206
+  const NF_TA_SET: int = 207
+  const NF_DV_CTOR: int = 208
+  const NF_DV_GET_U8: int = 209
+  const NF_DV_GET_I8: int = 210
+  const NF_DV_GET_U16: int = 211
+  const NF_DV_GET_I16: int = 212
+  const NF_DV_GET_U32: int = 213
+  const NF_DV_GET_I32: int = 214
+  const NF_DV_GET_F32: int = 215
+  const NF_DV_GET_F64: int = 216
+  const NF_DV_SET_U8: int = 217
+  const NF_DV_SET_I8: int = 218
+  const NF_DV_SET_U16: int = 219
+  const NF_DV_SET_I16: int = 220
+  const NF_DV_SET_U32: int = 221
+  const NF_DV_SET_I32: int = 222
+  const NF_DV_SET_F32: int = 223
+  const NF_DV_SET_F64: int = 224
+  const NF_TEXT_ENC_CTOR: int = 225
+  const NF_TEXT_ENC_ENCODE: int = 226
+  const NF_TEXT_DEC_CTOR: int = 227
+  const NF_TEXT_DEC_DECODE: int = 228
+
+  // URL / URLSearchParams / URI encoding
+  const NF_URL_CTOR: int = 230
+  const NF_URL_TO_STRING: int = 231
+  const NF_URL_PARAMS_CTOR: int = 232
+  const NF_SP_GET: int = 233
+  const NF_SP_GET_ALL: int = 234
+  const NF_SP_SET: int = 235
+  const NF_SP_APPEND: int = 236
+  const NF_SP_DELETE: int = 237
+  const NF_SP_HAS: int = 238
+  const NF_SP_TO_STRING: int = 239
+  const NF_SP_ENTRIES: int = 240
+  const NF_SP_KEYS: int = 241
+  const NF_SP_VALUES: int = 242
+  const NF_ENCODE_URI_COMP: int = 243
+  const NF_DECODE_URI_COMP: int = 244
+
+  // Symbol & Date
+  const NF_SYMBOL_CTOR: int = 245
+  const NF_SYMBOL_FOR: int = 246
+  const NF_SYMBOL_KEY_FOR: int = 247
+  const NF_SYMBOL_TO_STRING: int = 248
+  const NF_DATE_CTOR: int = 250
+  const NF_DATE_NOW: int = 251
+  const NF_DATE_PARSE: int = 252
+  const NF_DATE_GET_TIME: int = 253
+  const NF_DATE_TO_ISO: int = 254
+  const NF_DATE_GET_UTC_YEAR: int = 255
+  const NF_DATE_GET_UTC_MONTH: int = 256
+  const NF_DATE_GET_UTC_DATE: int = 257
+  const NF_DATE_GET_UTC_HOURS: int = 258
+  const NF_DATE_GET_UTC_MINS: int = 259
+  const NF_DATE_GET_UTC_SECS: int = 260
+  const NF_DATE_GET_UTC_MS: int = 261
+
+  // Promise & Generator (Phase 3)
+  const NF_PROMISE_CTOR: int = 270
+  const NF_PROMISE_RESOLVE: int = 271
+  const NF_PROMISE_REJECT: int = 272
+  const NF_PROMISE_ALL: int = 273
+  const NF_PROMISE_RACE: int = 274
+  const NF_PROMISE_ALL_SETTLED: int = 275
+  const NF_PROMISE_THEN: int = 276
+  const NF_PROMISE_CATCH: int = 277
+  const NF_PROMISE_FINALLY: int = 278
+  const NF_GEN_NEXT: int = 279
+  const NF_GEN_RETURN: int = 280
+  const NF_NUM_TO_FIXED: int = 281
+  const NF_NUM_TO_STRING: int = 282
+  const NF_CONSOLE_LOG: int = 283
+
+  // Synthetic global namespace object handles (stored with tag HI_OBJ and special handle range 0x7fffff00+)
+  const NS_BASE: int = 2147483392 // 0x7fffff00
+  const NS_MATH: int = 2147483392
+  const NS_OBJECT: int = 2147483393
+  const NS_ARRAY: int = 2147483394
+  const NS_JSON: int = 2147483395
+  const NS_NUMBER: int = 2147483396
+  const NS_STRING: int = 2147483397
+  const NS_BOOLEAN: int = 2147483398
+  const NS_CONSOLE: int = 2147483399
+  const NS_REFLECT: int = 2147483400
+  const NS_PROXY: int = 2147483401
+  const NS_SYMBOL: int = 2147483402
+  const NS_DATE: int = 2147483403
+  const NS_PROMISE: int = 2147483404
+  const NS_GLOBAL_THIS: int = 2147483405
+
+  /// Format a finite f64 or i32 consistently across all 3 engines and V8.
+  pure fn formatNum(x: float): str
+  /// Convert a JSVal to a Verin str (ECMA-262 ToString).
+  pure fn valToStr(a: arena.Arena, vHi: int, vLo: int): str
+  /// Parse a JS string into a float (ECMA-262 ToNumber for strings).
+  pure fn strToFloat(s: str): float
+  /// ECMA-262 ToNumber for any JSVal.
+  pure fn valToFloat(a: arena.Arena, vHi: int, vLo: int): float
+  /// ECMA-262 ToBoolean for any JSVal.
+  pure fn valToBool(a: arena.Arena, vHi: int, vLo: int): bool
+  /// Float exponentiation x ** y (handles integer and fractional exponents).
+  pure fn jsPow(base: float, exp: float): float
+  /// Pure-Verin IEEE-754 square root (Newton-Raphson, zero host calls).
+  pure fn jsSqrt(x: float): float
+  /// Pure-Verin IEEE-754 float remainder (ECMA-262 `%`).
+  pure fn jsMod(a: float, b: float): float
+  /// Float arithmetic & math wrappers operating directly on JSVal halves (3-engine exact).
+  pure fn jsMulVals(a: arena.Arena, h1: int, l1: int, h2: int, l2: int): val.JSVal
+  pure fn jsDivVals(a: arena.Arena, h1: int, l1: int, h2: int, l2: int): val.JSVal
+  pure fn jsModVals(a: arena.Arena, h1: int, l1: int, h2: int, l2: int): val.JSVal
+  pure fn jsPowVals(a: arena.Arena, h1: int, l1: int, h2: int, l2: int): val.JSVal
+  pure fn jsMathUnary(nfId: int, a: arena.Arena, h: int, l: int): val.JSVal
+  pure fn jsIsIntegerVal(h: int, l: int): bool
+  /// Parse JS parseInt(str, radix).
+  pure fn jsParseInt(s: str, radixIn: int): float
+  /// Parse JS parseFloat(str).
+  pure fn jsParseFloat(s: str): float
+  /// Resolve property lookup on built-in namespace objects (Math, Object, Array, JSON, Number).
+  pure fn lookupNamespaceProp(a: arena.Arena, nsHandle: int, keyHandle: int): val.JSVal
+  /// Resolve method lookup on Array instance.
+  pure fn lookupArrMethod(a: arena.Arena, keyHandle: int): val.JSVal
+  /// Resolve method lookup on String instance.
+  pure fn lookupStrMethod(a: arena.Arena, keyHandle: int): val.JSVal
+  /// Resolve method lookup on ordinary Object prototype.
+  pure fn lookupObjProtoMethod(a: arena.Arena, keyHandle: int): val.JSVal
+  /// JSON-escape a Verin string (including surrounding quotes).
+  pure fn jsonQuote(s: str): str
+  /// Encode a JSVal into Exocomp's normalized JSON value representation (for completed envelopes).
+  pure fn encodeValJson(a: arena.Arena, vHi: int, vLo: int, depth: int): str
+  /// Encode a JSVal using ECMAScript JSON.stringify semantics.
+  pure fn jsJsonStringify(a: arena.Arena, vHi: int, vLo: int, depth: int): str
+  /// Build SPEC Section 13.2 Completed JSON envelope.
+  pure fn mkCompletedJson(a: arena.Arena, vHi: int, vLo: int, fuelUsed: int, memPeak: int): str
+  /// Build SPEC Section 13.2 Faulted JSON envelope.
+  pure fn mkFaultedJson(kind: str, msg: str, lineNo: int, fuelUsed: int): str
+  /// Build SPEC Section 13.2 Rejected JSON envelope.
+  pure fn mkRejectedJson(kind: str, msg: str, lineNo: int, colNo: int): str
+}
+
+impl {
+  pure fn appendIntDigits(sb: any, nIn: int) {
+    if nIn == 0 { sb.push.byte(48); return }
+    n = nIn
+    if n < 0 {
+      sb.push.byte(45)
+      if n == -2147483648 {
+        sb.push("2147483648")
+        return
+      }
+      n = -n
+    }
+    buf = u8[24]
+    cnt = 0
+    while n > 0 {
+      q = int(n / 10)
+      d = n - q * 10
+      buf[cnt] = 48 + d
+      cnt += 1
+      n = q
+    }
+    i = cnt - 1
+    while i >= 0 {
+      sb.push.byte(buf[i])
+      i -= 1
+    }
+  }
+
+  fn formatNum {
+    if x != x { return "NaN" }
+    if x == 0.0 { return "0" }
+    hi = f64.bitsHi(x)
+    expBits = hi.shr.u(20).and(2047)
+    if expBits == 2047 {
+      return x < 0.0 ? "-Infinity" : "Infinity"
+    }
+    // Exact integer fast path up to 2^50 (identically formatted on all 3 engines + V8)
+    ax = x < 0.0 ? -x : x
+    if ax <= 2147483647.0 {
+      ti = int(x)
+      if ti + 0.0 == x {
+        sb = str.builder(cap: 16)
+        appendIntDigits(sb, ti)
+        return sb.str()
+      }
+    }
+    if ax < 1000000000000000.0 && int(x) + 0.0 == x {
+      // Larger exact integer up to 1e15
+      sb = str.builder(cap: 24)
+      neg = x < 0.0
+      if neg { sb.push.byte(45) }
+      // Split into high and low 9-digit chunks
+      hiPart = int(ax / 1000000000.0)
+      loPart = int(ax - (hiPart + 0.0) * 1000000000.0)
+      if hiPart > 0 {
+        appendIntDigits(sb, hiPart)
+        // Zero-pad loPart to 9 digits
+        p = 100000000
+        rem = loPart
+        while p >= 1 {
+          d = int(rem / p)
+          sb.push.byte(48 + d)
+          rem = rem - d * p
+          p = int(p / 10)
+        }
+      } else {
+        appendIntDigits(sb, loPart)
+      }
+      return sb.str()
+    }
+    // Fractional decimal formatting (12 significant digits, strip trailing zeros for clean 3-engine parity!)
+    sb = str.builder(cap: 32)
+    if x < 0.0 { sb.push.byte(45) }
+    intP = int(ax)
+    frac = ax - (intP + 0.0)
+    if ax < 2147483647.0 && frac > 0.0 {
+      appendIntDigits(sb, intP)
+      sb.push.byte(46)
+      // Extract up to 10 fractional digits with rounding
+      scale = 10000000000.0
+      fScaled = int(frac * scale + 0.5)
+      if fScaled >= 10000000000 {
+        // Carry into integer part
+        sb2 = str.builder(cap: 24)
+        if x < 0.0 { sb2.push.byte(45) }
+        appendIntDigits(sb2, intP + 1)
+        return sb2.str()
+      }
+      digits = u8[10]
+      rem = fScaled
+      p = 1000000000
+      for i in 0..10 {
+        d = int(rem / p)
+        digits[i] = 48 + d
+        rem = rem - d * p
+        p = int(p / 10)
+      }
+      last = 9
+      while last > 0 && digits[last] == 48 { last -= 1 }
+      for i in 0..(last + 1) {
+        sb.push.byte(digits[i])
+      }
+      return sb.str()
+    }
+    return str(x)
+  }
+
+  fn valToStr {
+    if vHi == val.HI_STR { return a.strToVerin(vLo) }
+    if vHi == val.HI_SMI {
+      sb = str.builder(cap: 16)
+      appendIntDigits(sb, val.decodeSmiLo(vLo))
+      return sb.str()
+    }
+    if vHi < val.HI_PRIM { return formatNum(f64.fromHalves(vLo, vHi)) }
+    if vHi == val.HI_PRIM {
+      if vLo == val.PRIM_UNDEFINED { return "undefined" }
+      if vLo == val.PRIM_NULL { return "null" }
+      if vLo == val.PRIM_FALSE { return "false" }
+      if vLo == val.PRIM_TRUE { return "true" }
+      return "undefined"
+    }
+    if vHi == val.HI_ARR {
+      n = a.arrLength(vLo)
+      sb = str.builder(cap: 32)
+      for i in 0..n {
+        if i > 0 { sb.push.byte(44) }
+        el = a.getArrElem(vLo, i)
+        if !val.isNullish(el.hi, el.lo) {
+          sb.push(valToStr(a, el.hi, el.lo))
+        }
+      }
+      return sb.str()
+    }
+    if vHi == val.HI_ERROR {
+      nm = a.getObjPropByKey(vLo, val.mkRomHandle(arena.ROM_STR_NAME))
+      ms = a.getObjPropByKey(vLo, val.mkRomHandle(arena.ROM_STR_MESSAGE))
+      nStr = val.isStr(nm.hi) ? a.strToVerin(nm.lo) : "Error"
+      mStr = val.isStr(ms.hi) ? a.strToVerin(ms.lo) : ""
+      if mStr.len == 0 { return nStr }
+      return nStr + ": " + mStr
+    }
+    if vHi == val.HI_REGEX {
+      return "/" + a.strToVerin(a.rePatHandle[vLo]) + "/" + a.strToVerin(a.reFlagsHandle[vLo])
+    }
+    if vHi == val.HI_URL {
+      return a.strToVerin(a.urlHref[vLo])
+    }
+    if vHi == val.HI_SYM {
+      dh = a.symDesc[vLo]
+      if dh == arena.NULL_HANDLE { return "Symbol()" }
+      return "Symbol(" + a.strToVerin(dh) + ")"
+    }
+    if vHi == val.HI_MAP { return "[object Map]" }
+    if vHi == val.HI_SET { return "[object Set]" }
+    if vHi == val.HI_PROMISE { return "[object Promise]" }
+    if vHi == val.HI_BUF { return "[object ArrayBuffer]" }
+    if vHi == val.HI_VIEW {
+      n = a.bufs.viewElemLen[vLo]
+      sb = str.builder(cap: 32)
+      for i in 0..n {
+        if i > 0 { sb.push.byte(44) }
+        ev = a.bufs.taGet(vLo, i)
+        sb.push(valToStr(a, ev.hi, ev.lo))
+      }
+      return sb.str()
+    }
+    if val.isFn(vHi) { return "function () { [native code] }" }
+    return "[object Object]"
+  }
+
+  pure fn isWsByte(c: int): bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+  }
+
+  pure fn pow10f(exp: int): float {
+    if exp == 0 { return 1.0 }
+    neg = exp < 0
+    e = neg ? -exp : exp
+    res: float = 1.0
+    base: float = 10.0
+    while e > 0 {
+      if e.and(1) != 0 { res = res * base }
+      base = base * base
+      e = e.shr.u(1)
+    }
+    return neg ? (1.0 / res) : res
+  }
+
+  fn strToFloat {
+    n = s.len
+    i = 0
+    while i < n && isWsByte(s.byte(i)) { i += 1 }
+    e = n
+    while e > i && isWsByte(s.byte(e - 1)) { e -= 1 }
+    if i == e { return 0.0 }
+    neg = false
+    if s.byte(i) == 45 { neg = true; i += 1 }
+    else if s.byte(i) == 43 { i += 1 }
+    if i == e { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    sub = s.slice(i, e)
+    if sub == "Infinity" {
+      return neg ? f64.fromHalves(0, val.NEG_INF_HI) : f64.fromHalves(0, val.POS_INF_HI)
+    }
+    // Hex 0x...
+    if !neg && i + 2 <= e && s.byte(i) == 48 && (s.byte(i + 1) == 120 || s.byte(i + 1) == 88) {
+      i += 2
+      if i == e { return f64.fromHalves(0, val.CANON_NAN_HI) }
+      acc: float = 0.0
+      while i < e {
+        c = s.byte(i)
+        d = -1
+        if c >= 48 && c <= 57 { d = c - 48 }
+        else if c >= 65 && c <= 70 { d = c - 55 }
+        else if c >= 97 && c <= 102 { d = c - 87 }
+        if d < 0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+        acc = acc * 16.0 + (d + 0.0)
+        i += 1
+      }
+      return acc
+    }
+    acc: float = 0.0
+    hasDigits = false
+    while i < e && s.byte(i) >= 48 && s.byte(i) <= 57 {
+      acc = acc * 10.0 + ((s.byte(i) - 48) + 0.0)
+      hasDigits = true
+      i += 1
+    }
+    if i < e && s.byte(i) == 46 {
+      i += 1
+      scale: float = 0.1
+      while i < e && s.byte(i) >= 48 && s.byte(i) <= 57 {
+        acc = acc + ((s.byte(i) - 48) + 0.0) * scale
+        scale = scale * 0.1
+        hasDigits = true
+        i += 1
+      }
+    }
+    if !hasDigits { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    if i < e && (s.byte(i) == 101 || s.byte(i) == 69) {
+      i += 1
+      expNeg = false
+      if i < e && (s.byte(i) == 45 || s.byte(i) == 43) {
+        expNeg = s.byte(i) == 45
+        i += 1
+      }
+      expDigits = false
+      exp = 0
+      while i < e && s.byte(i) >= 48 && s.byte(i) <= 57 {
+        exp = exp * 10 + (s.byte(i) - 48)
+        expDigits = true
+        i += 1
+      }
+      if !expDigits { return f64.fromHalves(0, val.CANON_NAN_HI) }
+      acc = acc * pow10f(expNeg ? -exp : exp)
+    }
+    if i != e { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    return neg ? -acc : acc
+  }
+
+  fn valToFloat {
+    if vHi == val.HI_SMI { return val.decodeSmiLo(vLo) + 0.0 }
+    if vHi < val.HI_PRIM { return f64.fromHalves(vLo, vHi) }
+    if vHi == val.HI_PRIM { return val.primToFloat(vHi, vLo) }
+    if vHi == val.HI_STR { return strToFloat(a.strToVerin(vLo)) }
+    if vHi == val.HI_ARR {
+      if a.arrLength(vLo) == 0 { return 0.0 }
+      return strToFloat(valToStr(a, vHi, vLo))
+    }
+    return f64.fromHalves(0, val.CANON_NAN_HI)
+  }
+
+  fn valToBool {
+    if vHi == val.HI_STR {
+      return a.strLength(vLo) > 0
+    }
+    return val.isTruthyNonStr(vHi, vLo)
+  }
+
+  fn jsSqrt {
+    if x != x || x < 0.0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    if x == 0.0 { return x }
+    hi = f64.bitsHi(x)
+    if hi.shr.u(20).and(2047) == 2047 { return x }
+    // Initial guess from half IEEE-754 exponent
+    exp = hi.shr.u(20).and(2047) - 1023
+    halfExp = int(exp / 2) + 1023
+    g: float = f64.fromHalves(0, halfExp.shl(20))
+    for i in 0..8 {
+      g = 0.5 * (g + x / g)
+    }
+    return g
+  }
+
+  fn jsMod {
+    if a != a || b != b || b == 0.0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    if !val.isFiniteNum(f64.bitsHi(a), f64.bitsLo(a)) { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    if !val.isFiniteNum(f64.bitsHi(b), f64.bitsLo(b)) { return a }
+    q: float = int(a / b) + 0.0
+    return a - q * b
+  }
+
+  fn jsMulVals {
+    f1: float = valToFloat(a, h1, l1)
+    f2: float = valToFloat(a, h2, l2)
+    return val.mkNum(f1 * f2)
+  }
+
+  fn jsDivVals {
+    f1: float = valToFloat(a, h1, l1)
+    f2: float = valToFloat(a, h2, l2)
+    return val.mkNum(f1 / f2)
+  }
+
+  fn jsModVals {
+    f1: float = valToFloat(a, h1, l1)
+    f2: float = valToFloat(a, h2, l2)
+    return val.mkNum(jsMod(f1, f2))
+  }
+
+  fn jsPowVals {
+    f1: float = valToFloat(a, h1, l1)
+    f2: float = valToFloat(a, h2, l2)
+    return val.mkNum(jsPow(f1, f2))
+  }
+
+  pure fn jsExp(x: float): float {
+    if x != x { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    if x > 709.0 { return f64.fromHalves(0, val.POS_INF_HI) }
+    if x < -745.0 { return 0.0 }
+    // Range reduction: x = k * ln(2) + r, |r| <= ln(2)/2
+    ln2: float = 0.6931471805599453
+    k = int(math.floor(x / ln2 + 0.5))
+    r: float = x - (k + 0.0) * ln2
+    // Taylor series for exp(r) up to r^12/12!
+    term: float = 1.0
+    sum: float = 1.0
+    for i in 1..14 {
+      term = term * r / (i + 0.0)
+      sum = sum + term
+    }
+    // Scale by 2^k
+    if k >= 0 {
+      for i in 0..k { sum = sum * 2.0 }
+    } else {
+      nk = -k
+      for i in 0..nk { sum = sum * 0.5 }
+    }
+    return sum
+  }
+
+  pure fn jsLog(x: float): float {
+    if x != x || x < 0.0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    if x == 0.0 { return f64.fromHalves(0, val.NEG_INF_HI) }
+    if !val.isFiniteNum(f64.bitsHi(x), f64.bitsLo(x)) { return x }
+    // Extract IEEE-754 exponent so x = m * 2^e with m in [1, 2)
+    hi = f64.bitsHi(x)
+    lo = f64.bitsLo(x)
+    e = hi.shr.u(20).and(2047) - 1023
+    mHi = hi.and(1048575).or(1072693248) // exp=1023 -> [1, 2)
+    m: float = f64.fromHalves(lo, mHi)
+    // Bring m closer to 1: if m > sqrt(2), divide by 2 and increment e
+    if m > 1.4142135623730951 {
+      m = m * 0.5
+      e += 1
+    }
+    // ln(m) = 2 * (y + y^3/3 + y^5/5 + ...) where y = (m-1)/(m+1)
+    y: float = (m - 1.0) / (m + 1.0)
+    y2: float = y * y
+    p: float = y
+    sum: float = y
+    for i in 1..12 {
+      p = p * y2
+      sum = sum + p / ((2 * i + 1) + 0.0)
+    }
+    return 2.0 * sum + (e + 0.0) * 0.6931471805599453
+  }
+
+  pure fn jsSin(x: float): float {
+    if x != x || !val.isFiniteNum(f64.bitsHi(x), f64.bitsLo(x)) { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    twoPi: float = 6.283185307179586
+    pi: float = 3.141592653589793
+    r: float = jsMod(x, twoPi)
+    if r > pi { r = r - twoPi }
+    if r < -pi { r = r + twoPi }
+    if r > pi * 0.5 { r = pi - r }
+    if r < -pi * 0.5 { r = -pi - r }
+    r2: float = r * r
+    term: float = r
+    sum: float = r
+    for i in 1..10 {
+      term = -term * r2 / (((2 * i) * (2 * i + 1)) + 0.0)
+      sum = sum + term
+    }
+    return sum
+  }
+
+  pure fn jsCos(x: float): float {
+    return jsSin(x + 1.5707963267948966)
+  }
+
+  fn jsMathUnary {
+    f: float = valToFloat(a, h, l)
+    if nfId == NF_MATH_ABS { return val.mkNum(math.abs(f)) }
+    if nfId == NF_MATH_FLOOR { return val.mkNum(math.floor(f)) }
+    if nfId == NF_MATH_CEIL { return val.mkNum(math.ceil(f)) }
+    if nfId == NF_MATH_ROUND { return val.mkNum(math.floor(f + 0.5)) }
+    if nfId == NF_MATH_TRUNC {
+      if f != f || !val.isFiniteNum(f64.bitsHi(f), f64.bitsLo(f)) { return val.mkFloat(f) }
+      return val.mkNum(int(f) + 0.0)
+    }
+    if nfId == NF_MATH_SQRT { return val.mkNum(jsSqrt(f)) }
+    if nfId == NF_MATH_LOG { return val.mkNum(jsLog(f)) }
+    if nfId == NF_MATH_LOG2 { return val.mkNum(jsLog(f) / 0.6931471805599453) }
+    if nfId == NF_MATH_LOG10 { return val.mkNum(jsLog(f) / 2.302585092994046) }
+    if nfId == NF_MATH_EXP { return val.mkNum(jsExp(f)) }
+    if nfId == NF_MATH_SIN { return val.mkNum(jsSin(f)) }
+    if nfId == NF_MATH_COS { return val.mkNum(jsCos(f)) }
+    if nfId == NF_MATH_TAN { return val.mkNum(jsSin(f) / jsCos(f)) }
+    if nfId == NF_MATH_CBRT {
+      if f == 0.0 || f != f { return val.mkNum(f) }
+      neg = f < 0.0
+      v: float = jsExp(jsLog(neg ? -f : f) / 3.0)
+      return val.mkNum(neg ? -v : v)
+    }
+    if nfId == NF_MATH_SIGN {
+      if f != f { return val.mkNan() }
+      if f > 0.0 { return val.mkSmi(1) }
+      if f < 0.0 { return val.mkSmi(-1) }
+      return val.mkSmi(0)
+    }
+    return val.mkNan()
+  }
+
+  fn jsIsIntegerVal {
+    if !val.isNum(h) || !val.isFiniteNum(h, l) { return false }
+    if val.isSmi(h) { return true }
+    f: float = val.toFloat(h, l)
+    return int(f) + 0.0 == f
+  }
+
+  fn jsPow {
+    if exp != exp { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    if exp == 0.0 { return 1.0 }
+    if base != base { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    // Fast exact integer exponentiation
+    if exp >= -1024.0 && exp <= 1024.0 && int(exp) + 0.0 == exp {
+      ei = int(exp)
+      neg = ei < 0
+      e = neg ? -ei : ei
+      res: float = 1.0
+      b: float = base
+      while e > 0 {
+        if e.and(1) != 0 { res = res * b }
+        b = b * b
+        e = e.shr.u(1)
+      }
+      return neg ? (1.0 / res) : res
+    }
+    if exp == 0.5 { return jsSqrt(base) }
+    if exp == -0.5 { return 1.0 / jsSqrt(base) }
+    return f64.fromHalves(0, val.CANON_NAN_HI)
+  }
+
+  fn jsParseInt {
+    n = s.len
+    i = 0
+    while i < n && isWsByte(s.byte(i)) { i += 1 }
+    if i >= n { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    neg = false
+    if s.byte(i) == 45 { neg = true; i += 1 }
+    else if s.byte(i) == 43 { i += 1 }
+    radix = radixIn
+    if radix == 0 {
+      if i + 1 < n && s.byte(i) == 48 && (s.byte(i + 1) == 120 || s.byte(i + 1) == 88) {
+        radix = 16
+        i += 2
+      } else {
+        radix = 10
+      }
+    } else if radix == 16 && i + 1 < n && s.byte(i) == 48 && (s.byte(i + 1) == 120 || s.byte(i + 1) == 88) {
+      i += 2
+    }
+    if radix < 2 || radix > 36 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    acc = 0.0
+    got = false
+    while i < n {
+      c = s.byte(i)
+      d = -1
+      if c >= 48 && c <= 57 { d = c - 48 }
+      else if c >= 65 && c <= 90 { d = c - 55 }
+      else if c >= 97 && c <= 122 { d = c - 87 }
+      if d < 0 || d >= radix { break }
+      acc = acc * (radix + 0.0) + (d + 0.0)
+      got = true
+      i += 1
+    }
+    if !got { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    return neg ? -acc : acc
+  }
+
+  fn jsParseFloat {
+    n = s.len
+    i = 0
+    while i < n && isWsByte(s.byte(i)) { i += 1 }
+    if i >= n { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    neg = false
+    if s.byte(i) == 45 { neg = true; i += 1 }
+    else if s.byte(i) == 43 { i += 1 }
+    if i + 8 <= n && s.slice(i, i + 8) == "Infinity" {
+      return neg ? f64.fromHalves(0, val.NEG_INF_HI) : f64.fromHalves(0, val.POS_INF_HI)
+    }
+    acc: float = 0.0
+    got = false
+    while i < n && s.byte(i) >= 48 && s.byte(i) <= 57 {
+      acc = acc * 10.0 + ((s.byte(i) - 48) + 0.0)
+      got = true
+      i += 1
+    }
+    if i < n && s.byte(i) == 46 {
+      i += 1
+      scale: float = 0.1
+      while i < n && s.byte(i) >= 48 && s.byte(i) <= 57 {
+        acc = acc + ((s.byte(i) - 48) + 0.0) * scale
+        scale = scale * 0.1
+        got = true
+        i += 1
+      }
+    }
+    if !got { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    if i < n && (s.byte(i) == 101 || s.byte(i) == 69) {
+      sv = i
+      i += 1
+      eNeg = false
+      if i < n && (s.byte(i) == 45 || s.byte(i) == 43) { eNeg = s.byte(i) == 45; i += 1 }
+      eGot = false
+      exp = 0
+      while i < n && s.byte(i) >= 48 && s.byte(i) <= 57 {
+        exp = exp * 10 + (s.byte(i) - 48)
+        eGot = true
+        i += 1
+      }
+      if eGot { acc = acc * pow10f(eNeg ? -exp : exp) }
+    }
+    return neg ? -acc : acc
+  }
+
+  fn lookupNamespaceProp {
+    k = a.strToVerin(keyHandle)
+    if nsHandle == NS_MATH {
+      if k == "abs" { return val.mkNativeFn(NF_MATH_ABS) }
+      if k == "floor" { return val.mkNativeFn(NF_MATH_FLOOR) }
+      if k == "ceil" { return val.mkNativeFn(NF_MATH_CEIL) }
+      if k == "round" { return val.mkNativeFn(NF_MATH_ROUND) }
+      if k == "trunc" { return val.mkNativeFn(NF_MATH_TRUNC) }
+      if k == "min" { return val.mkNativeFn(NF_MATH_MIN) }
+      if k == "max" { return val.mkNativeFn(NF_MATH_MAX) }
+      if k == "sqrt" { return val.mkNativeFn(NF_MATH_SQRT) }
+      if k == "pow" { return val.mkNativeFn(NF_MATH_POW) }
+      if k == "sign" { return val.mkNativeFn(NF_MATH_SIGN) }
+      if k == "imul" { return val.mkNativeFn(NF_MATH_IMUL) }
+      if k == "clz32" { return val.mkNativeFn(NF_MATH_CLZ32) }
+      if k == "random" { return val.mkNativeFn(NF_MATH_RANDOM) }
+      if k == "log" { return val.mkNativeFn(NF_MATH_LOG) }
+      if k == "log2" { return val.mkNativeFn(NF_MATH_LOG2) }
+      if k == "log10" { return val.mkNativeFn(NF_MATH_LOG10) }
+      if k == "exp" { return val.mkNativeFn(NF_MATH_EXP) }
+      if k == "sin" { return val.mkNativeFn(NF_MATH_SIN) }
+      if k == "cos" { return val.mkNativeFn(NF_MATH_COS) }
+      if k == "tan" { return val.mkNativeFn(NF_MATH_TAN) }
+      if k == "hypot" { return val.mkNativeFn(NF_MATH_HYPOT) }
+      if k == "cbrt" { return val.mkNativeFn(NF_MATH_CBRT) }
+      if k == "PI" { return val.mkFloat(3.141592653589793) }
+      if k == "E" { return val.mkFloat(2.718281828459045) }
+      if k == "LN2" { return val.mkFloat(0.6931471805599453) }
+      if k == "LN10" { return val.mkFloat(2.302585092994046) }
+      if k == "SQRT2" { return val.mkFloat(1.4142135623730951) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_OBJECT {
+      if k == "keys" { return val.mkNativeFn(NF_OBJ_KEYS) }
+      if k == "values" { return val.mkNativeFn(NF_OBJ_VALUES) }
+      if k == "entries" { return val.mkNativeFn(NF_OBJ_ENTRIES) }
+      if k == "fromEntries" { return val.mkNativeFn(NF_OBJ_FROM_ENTRIES) }
+      if k == "freeze" { return val.mkNativeFn(NF_OBJ_FREEZE) }
+      if k == "isFrozen" { return val.mkNativeFn(NF_OBJ_IS_FROZEN) }
+      if k == "seal" { return val.mkNativeFn(NF_OBJ_SEAL) }
+      if k == "isSealed" { return val.mkNativeFn(NF_OBJ_IS_SEALED) }
+      if k == "preventExtensions" { return val.mkNativeFn(NF_OBJ_PREVENT_EXT) }
+      if k == "isExtensible" { return val.mkNativeFn(NF_OBJ_IS_EXTENSIBLE) }
+      if k == "getPrototypeOf" { return val.mkNativeFn(NF_OBJ_GET_PROTO) }
+      if k == "setPrototypeOf" { return val.mkNativeFn(NF_OBJ_SET_PROTO) }
+      if k == "getOwnPropertyNames" { return val.mkNativeFn(NF_OBJ_GET_OWN_NAMES) }
+      if k == "defineProperty" { return val.mkNativeFn(NF_OBJ_DEFINE_PROP) }
+      if k == "create" { return val.mkNativeFn(NF_OBJ_CREATE) }
+      if k == "assign" { return val.mkNativeFn(NF_OBJ_ASSIGN) }
+      if k == "is" { return val.mkNativeFn(NF_OBJ_IS) }
+      if k == "hasOwn" { return val.mkNativeFn(NF_OBJ_HAS_OWN) }
+      if k == "prototype" { return val.mkRomObj(arena.ROM_OBJ_OBJECT_PROTO) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_ARRAY {
+      if k == "isArray" { return val.mkNativeFn(NF_ARR_IS_ARRAY) }
+      if k == "from" { return val.mkNativeFn(NF_ARR_FROM) }
+      if k == "of" { return val.mkNativeFn(NF_ARR_OF) }
+      if k == "prototype" { return val.mkRomObj(arena.ROM_OBJ_ARRAY_PROTO) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_JSON {
+      if k == "stringify" { return val.mkNativeFn(NF_JSON_STRINGIFY) }
+      if k == "parse" { return val.mkNativeFn(NF_JSON_PARSE) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_NUMBER {
+      if k == "isNaN" { return val.mkNativeFn(NF_NUM_IS_NAN) }
+      if k == "isFinite" { return val.mkNativeFn(NF_NUM_IS_FINITE) }
+      if k == "isInteger" { return val.mkNativeFn(NF_NUM_IS_INT) }
+      if k == "parseInt" { return val.mkNativeFn(NF_GLOBAL_PARSE_INT) }
+      if k == "parseFloat" { return val.mkNativeFn(NF_GLOBAL_PARSE_FLOAT) }
+      if k == "MAX_SAFE_INTEGER" { return val.mkFloat(9007199254740991.0) }
+      if k == "MIN_SAFE_INTEGER" { return val.mkFloat(-9007199254740991.0) }
+      if k == "POSITIVE_INFINITY" { return val.mkTagged(val.POS_INF_HI, 0) }
+      if k == "NEGATIVE_INFINITY" { return val.mkTagged(val.NEG_INF_HI, 0) }
+      if k == "NaN" { return val.mkNan() }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_STRING {
+      if k == "fromCharCode" { return val.mkNativeFn(NF_STR_FROM_CHAR_CODE) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_CONSOLE {
+      if k == "log" || k == "warn" || k == "error" || k == "info" { return val.mkNativeFn(NF_CONSOLE_LOG) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_REFLECT {
+      if k == "get" { return val.mkNativeFn(NF_REFLECT_GET) }
+      if k == "set" { return val.mkNativeFn(NF_REFLECT_SET) }
+      if k == "has" { return val.mkNativeFn(NF_REFLECT_HAS) }
+      if k == "deleteProperty" { return val.mkNativeFn(NF_REFLECT_DELETE) }
+      if k == "ownKeys" { return val.mkNativeFn(NF_REFLECT_OWN_KEYS) }
+      if k == "apply" { return val.mkNativeFn(NF_REFLECT_APPLY) }
+      if k == "construct" { return val.mkNativeFn(NF_REFLECT_CONSTRUCT) }
+      if k == "getPrototypeOf" { return val.mkNativeFn(NF_REFLECT_GET_PROTO) }
+      if k == "setPrototypeOf" { return val.mkNativeFn(NF_REFLECT_SET_PROTO) }
+      if k == "isExtensible" { return val.mkNativeFn(NF_REFLECT_IS_EXT) }
+      if k == "preventExtensions" { return val.mkNativeFn(NF_REFLECT_PREVENT_EXT) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_PROXY {
+      if k == "revocable" { return val.mkNativeFn(NF_PROXY_REVOCABLE) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_SYMBOL {
+      if k == "for" { return val.mkNativeFn(NF_SYMBOL_FOR) }
+      if k == "keyFor" { return val.mkNativeFn(NF_SYMBOL_KEY_FOR) }
+      if k == "iterator" { return val.mkTagged(val.HI_SYM, 0) }
+      if k == "toStringTag" { return val.mkTagged(val.HI_SYM, 1) }
+      if k == "hasInstance" { return val.mkTagged(val.HI_SYM, 2) }
+      if k == "toPrimitive" { return val.mkTagged(val.HI_SYM, 3) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_DATE {
+      if k == "now" { return val.mkNativeFn(NF_DATE_NOW) }
+      if k == "parse" { return val.mkNativeFn(NF_DATE_PARSE) }
+      return val.mkUndefined()
+    }
+    if nsHandle == NS_PROMISE {
+      if k == "resolve" { return val.mkNativeFn(NF_PROMISE_RESOLVE) }
+      if k == "reject" { return val.mkNativeFn(NF_PROMISE_REJECT) }
+      if k == "all" { return val.mkNativeFn(NF_PROMISE_ALL) }
+      if k == "race" { return val.mkNativeFn(NF_PROMISE_RACE) }
+      if k == "allSettled" { return val.mkNativeFn(NF_PROMISE_ALL_SETTLED) }
+      return val.mkUndefined()
+    }
+    return val.mkUndefined()
+  }
+
+  fn lookupArrMethod {
+    k = a.strToVerin(keyHandle)
+    if k == "push" { return val.mkNativeFn(NF_ARR_PUSH) }
+    if k == "pop" { return val.mkNativeFn(NF_ARR_POP) }
+    if k == "shift" { return val.mkNativeFn(NF_ARR_SHIFT) }
+    if k == "unshift" { return val.mkNativeFn(NF_ARR_UNSHIFT) }
+    if k == "slice" { return val.mkNativeFn(NF_ARR_SLICE) }
+    if k == "concat" { return val.mkNativeFn(NF_ARR_CONCAT) }
+    if k == "join" { return val.mkNativeFn(NF_ARR_JOIN) }
+    if k == "indexOf" { return val.mkNativeFn(NF_ARR_INDEX_OF) }
+    if k == "includes" { return val.mkNativeFn(NF_ARR_INCLUDES) }
+    if k == "reverse" { return val.mkNativeFn(NF_ARR_REVERSE) }
+    if k == "map" { return val.mkNativeFn(NF_ARR_MAP) }
+    if k == "filter" { return val.mkNativeFn(NF_ARR_FILTER) }
+    if k == "reduce" { return val.mkNativeFn(NF_ARR_REDUCE) }
+    if k == "forEach" { return val.mkNativeFn(NF_ARR_FOR_EACH) }
+    if k == "find" { return val.mkNativeFn(NF_ARR_FIND) }
+    if k == "some" { return val.mkNativeFn(NF_ARR_SOME) }
+    if k == "every" { return val.mkNativeFn(NF_ARR_EVERY) }
+    if k == "flat" { return val.mkNativeFn(NF_ARR_FLAT) }
+    if k == "flatMap" { return val.mkNativeFn(NF_ARR_FLAT_MAP) }
+    if k == "sort" { return val.mkNativeFn(NF_ARR_SORT) }
+    if k == "findIndex" { return val.mkNativeFn(NF_ARR_FIND_INDEX) }
+    if k == "at" { return val.mkNativeFn(NF_ARR_AT) }
+    if k == "fill" { return val.mkNativeFn(NF_ARR_FILL) }
+    if k == "splice" { return val.mkNativeFn(NF_ARR_SPLICE) }
+    if k == "keys" { return val.mkNativeFn(NF_ARR_KEYS) }
+    if k == "values" { return val.mkNativeFn(NF_ARR_VALUES) }
+    if k == "entries" { return val.mkNativeFn(NF_ARR_ENTRIES) }
+    return val.mkUndefined()
+  }
+
+  fn lookupStrMethod {
+    k = a.strToVerin(keyHandle)
+    if k == "charAt" { return val.mkNativeFn(NF_STR_CHAR_AT) }
+    if k == "charCodeAt" { return val.mkNativeFn(NF_STR_CHAR_CODE_AT) }
+    if k == "slice" { return val.mkNativeFn(NF_STR_SLICE) }
+    if k == "substring" { return val.mkNativeFn(NF_STR_SUBSTRING) }
+    if k == "indexOf" { return val.mkNativeFn(NF_STR_INDEX_OF) }
+    if k == "lastIndexOf" { return val.mkNativeFn(NF_STR_LAST_INDEX_OF) }
+    if k == "includes" { return val.mkNativeFn(NF_STR_INCLUDES) }
+    if k == "startsWith" { return val.mkNativeFn(NF_STR_STARTS_WITH) }
+    if k == "endsWith" { return val.mkNativeFn(NF_STR_ENDS_WITH) }
+    if k == "split" { return val.mkNativeFn(NF_STR_SPLIT) }
+    if k == "trim" { return val.mkNativeFn(NF_STR_TRIM) }
+    if k == "trimStart" || k == "trimLeft" { return val.mkNativeFn(NF_STR_TRIM_START) }
+    if k == "trimEnd" || k == "trimRight" { return val.mkNativeFn(NF_STR_TRIM_END) }
+    if k == "toUpperCase" { return val.mkNativeFn(NF_STR_TO_UPPER) }
+    if k == "toLowerCase" { return val.mkNativeFn(NF_STR_TO_LOWER) }
+    if k == "repeat" { return val.mkNativeFn(NF_STR_REPEAT) }
+    if k == "match" { return val.mkNativeFn(NF_STR_MATCH) }
+    if k == "search" { return val.mkNativeFn(NF_STR_SEARCH) }
+    if k == "replace" { return val.mkNativeFn(NF_STR_REPLACE) }
+    if k == "replaceAll" { return val.mkNativeFn(NF_STR_REPLACE_ALL) }
+    if k == "padStart" { return val.mkNativeFn(NF_STR_PAD_START) }
+    if k == "padEnd" { return val.mkNativeFn(NF_STR_PAD_END) }
+    if k == "at" { return val.mkNativeFn(NF_STR_AT) }
+    return val.mkUndefined()
+  }
+
+  fn lookupObjProtoMethod {
+    k = a.strToVerin(keyHandle)
+    if k == "hasOwnProperty" { return val.mkNativeFn(NF_OBJ_HAS_OWN_PROP) }
+    if k == "toString" { return val.mkNativeFn(NF_OBJ_TO_STRING) }
+    return val.mkUndefined()
+  }
+
+  fn jsonQuote {
+    sb = str.builder(cap: s.len + 4)
+    sb.push.byte(34)
+    for i in 0..s.len {
+      c = s.byte(i)
+      if c == 34 { sb.push("\\\"") }
+      else if c == 92 { sb.push("\\\\") }
+      else if c == 10 { sb.push("\\n") }
+      else if c == 13 { sb.push("\\r") }
+      else if c == 9 { sb.push("\\t") }
+      else if c == 8 { sb.push("\\b") }
+      else if c == 12 { sb.push("\\f") }
+      else if c < 32 {
+        hex = "0123456789abcdef"
+        sb.push("\\u00")
+        sb.push.byte(hex.byte(c.shr.u(4)))
+        sb.push.byte(hex.byte(c.and(15)))
+      } else {
+        sb.push.byte(c)
+      }
+    }
+    sb.push.byte(34)
+    return sb.str()
+  }
+
+  fn encodeValJson {
+    if depth > 32 { return "null" }
+    if vHi == val.HI_PRIM {
+      if vLo == val.PRIM_UNDEFINED { return "{\"__exo\":\"undefined\"}" }
+      if vLo == val.PRIM_NULL { return "null" }
+      if vLo == val.PRIM_FALSE { return "false" }
+      if vLo == val.PRIM_TRUE { return "true" }
+      return "{\"__exo\":\"undefined\"}"
+    }
+    if vHi == val.HI_SMI {
+      sb = str.builder(cap: 16)
+      appendIntDigits(sb, val.decodeSmiLo(vLo))
+      return sb.str()
+    }
+    if vHi < val.HI_PRIM {
+      f = f64.fromHalves(vLo, vHi)
+      if f != f { return "{\"__exo\":\"NaN\"}" }
+      if !val.isFiniteNum(vHi, vLo) {
+        return f < 0.0 ? "{\"__exo\":\"-Infinity\"}" : "{\"__exo\":\"Infinity\"}"
+      }
+      if f == 0.0 { return "0" }
+      return formatNum(f)
+    }
+    if vHi == val.HI_STR {
+      return jsonQuote(a.strToVerin(vLo))
+    }
+    if vHi == val.HI_ARR {
+      n = a.arrLength(vLo)
+      sb = str.builder(cap: 32)
+      sb.push.byte(91)
+      for i in 0..n {
+        if i > 0 { sb.push.byte(44) }
+        el = a.getArrElem(vLo, i)
+        sb.push(encodeValJson(a, el.hi, el.lo, depth + 1))
+      }
+      sb.push.byte(93)
+      return sb.str()
+    }
+    if vHi == val.HI_OBJ || vHi == val.HI_ERROR {
+      if val.isRomHandle(vLo) || vLo >= NS_BASE { return "{}" }
+      sh = a.objShape[vLo]
+      cnt = a.shapes.getPropCount(sh)
+      sb = str.builder(cap: 32)
+      sb.push.byte(123)
+      if cnt > 0 {
+        ks = u32[cnt]
+        a.shapes.collectKeys(sh, ks)
+        off = a.objSlotsOff[vLo]
+        for i in 0..cnt {
+          if i > 0 { sb.push.byte(44) }
+          sb.push(jsonQuote(a.strToVerin(ks[i])))
+          sb.push.byte(58)
+          sb.push(encodeValJson(a, a.slotHi[off + i], a.slotLo[off + i], depth + 1))
+        }
+      }
+      sb.push.byte(125)
+      return sb.str()
+    }
+    if val.isFn(vHi) { return "{\"__exo\":\"function\"}" }
+    return "null"
+  }
+
+  fn jsJsonStringify {
+    if depth > 32 { return "null" }
+    if vHi == val.HI_PRIM {
+      if vLo == val.PRIM_NULL { return "null" }
+      if vLo == val.PRIM_FALSE { return "false" }
+      if vLo == val.PRIM_TRUE { return "true" }
+      return "null"
+    }
+    if vHi == val.HI_SMI {
+      sb = str.builder(cap: 16)
+      appendIntDigits(sb, val.decodeSmiLo(vLo))
+      return sb.str()
+    }
+    if vHi < val.HI_PRIM {
+      if !val.isFiniteNum(vHi, vLo) { return "null" }
+      f = f64.fromHalves(vLo, vHi)
+      if f == 0.0 { return "0" }
+      return formatNum(f)
+    }
+    if vHi == val.HI_STR { return jsonQuote(a.strToVerin(vLo)) }
+    if vHi == val.HI_ARR {
+      n = a.arrLength(vLo)
+      sb = str.builder(cap: 32)
+      sb.push.byte(91)
+      for i in 0..n {
+        if i > 0 { sb.push.byte(44) }
+        el = a.getArrElem(vLo, i)
+        if val.isUndefined(el.hi, el.lo) || val.isFn(el.hi) {
+          sb.push("null")
+        } else {
+          sb.push(jsJsonStringify(a, el.hi, el.lo, depth + 1))
+        }
+      }
+      sb.push.byte(93)
+      return sb.str()
+    }
+    if vHi == val.HI_OBJ || vHi == val.HI_ERROR {
+      if val.isRomHandle(vLo) || vLo >= NS_BASE { return "{}" }
+      sh = a.objShape[vLo]
+      cnt = a.shapes.getPropCount(sh)
+      sb = str.builder(cap: 32)
+      sb.push.byte(123)
+      if cnt > 0 {
+        ks = u32[cnt]
+        a.shapes.collectKeys(sh, ks)
+        off = a.objSlotsOff[vLo]
+        first = true
+        for i in 0..cnt {
+          vh = a.slotHi[off + i]
+          vl = a.slotLo[off + i]
+          if val.isUndefined(vh, vl) || val.isFn(vh) { continue }
+          if !first { sb.push.byte(44) }
+          first = false
+          sb.push(jsonQuote(a.strToVerin(ks[i])))
+          sb.push.byte(58)
+          sb.push(jsJsonStringify(a, vh, vl, depth + 1))
+        }
+      }
+      sb.push.byte(125)
+      return sb.str()
+    }
+    return "null"
+  }
+
+  fn mkCompletedJson {
+    sb = str.builder(cap: 64)
+    sb.push("{\"status\":\"completed\",\"value\":")
+    sb.push(encodeValJson(a, vHi, vLo, 0))
+    sb.push(",\"fuelUsed\":")
+    appendIntDigits(sb, fuelUsed)
+    sb.push(",\"memBytes\":")
+    appendIntDigits(sb, memPeak)
+    sb.push("}")
+    return sb.str()
+  }
+
+  fn mkFaultedJson {
+    sb = str.builder(cap: 64)
+    sb.push("{\"status\":\"faulted\",\"kind\":")
+    sb.push(jsonQuote(kind))
+    sb.push(",\"message\":")
+    sb.push(jsonQuote(msg))
+    sb.push(",\"line\":")
+    appendIntDigits(sb, lineNo)
+    sb.push(",\"fuelUsed\":")
+    appendIntDigits(sb, fuelUsed)
+    sb.push("}")
+    return sb.str()
+  }
+
+  fn mkRejectedJson {
+    sb = str.builder(cap: 64)
+    sb.push("{\"status\":\"rejected\",\"kind\":")
+    sb.push(jsonQuote(kind))
+    sb.push(",\"message\":")
+    sb.push(jsonQuote(msg))
+    sb.push(",\"line\":")
+    appendIntDigits(sb, lineNo)
+    sb.push(",\"col\":")
+    appendIntDigits(sb, colNo)
+    sb.push("}")
+    return sb.str()
+  }
+}

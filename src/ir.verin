@@ -1,0 +1,1663 @@
+/// 3-Address Register IR and Bytecode Compiler (SPEC Sections 4.1, 4.2, 10).
+///
+/// Compiles a parsed AstPool + static ScopeInfo into a fixed-width 32-bit
+/// Register BytecodeModule, materializing interned string constants and 1-slot ICs
+/// into the Isolate Arena in a single flat pass (100% 3-engine Safe/Fast/Native parity).
+unit ir
+
+use ./val
+use ./shape
+use ./arena
+use ./lexer
+use ./parser
+use ./scope
+use ./bytecode
+
+interface {
+  // Auxiliary OP_NEW_CLASS / helper sub-operations (bx operand)
+  const HELPER_FREEZE_OBJ: int = 1
+  const HELPER_SET_PROTO: int = 2
+  const HELPER_SPREAD_ARR: int = 3
+  const HELPER_SPREAD_OBJ: int = 4
+  const HELPER_THROW_CONST: int = 5
+  const HELPER_ARR_PUSH: int = 6
+  const HELPER_SET_FN_PROTO: int = 7
+  const HELPER_OBJ_INHERIT: int = 8
+  const HELPER_DERIVED_CTOR: int = 9
+  const HELPER_DEFINE_GETTER: int = 10
+  const HELPER_DEFINE_SETTER: int = 11
+  const HELPER_SET_SUPER_CTOR: int = 12
+  const HELPER_GET_SUPER_CTOR: int = 13
+
+  /// Compile AST + ScopeInfo into a verified-ready BytecodeModule and register ICs/strings in `a`.
+  fn compile(ast: parser.AstPool, sc: scope.ScopeInfo, var a: arena.Arena): bytecode.BytecodeModule
+}
+
+impl {
+  const ST_CUR_FN: int = 0
+  const ST_REG_TOP: int = 1
+  const ST_MAX_REGS: int = 2
+  const ST_FN_CODE_OFF: int = 3
+  const ST_FN_EX_OFF: int = 4
+  const ST_LOOP_DEPTH: int = 5
+  const ST_FIN_DEPTH: int = 6
+  const ST_ERR_KIND: int = 7
+  const ST_ERR_LINE: int = 8
+  const ST_ERR_COL: int = 9
+
+  const NO_PATCH: int = 4294967295
+
+  struct CompCtx {
+    ast: parser.AstPool
+    sc: scope.ScopeInfo
+    st: i32[]
+    errBytes: u8[]
+
+    code: u32[]
+    codeLine: u32[]
+    constHi: u32[]
+    constLo: u32[]
+
+    // Deferred IC key AST nameIds (materialized into Arena at end of compile)
+    icNameIds: u32[]
+    // Synthetic string literals added by compiler (e.g. "prototype")
+    synStrBytes: u8[]
+    synStrOff: u32[]
+    synStrLen: u32[]
+    // Bit 30 marks a synthetic string ID vs AST nameId before Arena materialization
+    // (0..2^30-1 = AST nameId, >= 1073741824 = synthetic string index)
+
+    fnCodeOff: u32[]
+    fnCodeLen: u32[]
+    fnNumRegs: u32[]
+    fnNumParams: u32[]
+    fnIsArrow: u8[]
+    fnIsAsync: u8[]
+    fnIsGen: u8[]
+    fnHasRest: u8[]
+    fnRestSlot: u32[]
+    fnUpvalOff: u32[]
+    fnUpvalCount: u32[]
+    fnExOff: u32[]
+    fnExLen: u32[]
+
+    exTryStart: u32[]
+    exTryEnd: u32[]
+    exCatchPc: u32[]
+    exCatchReg: u32[]
+
+    loopIsSwitch: u8[]
+    loopBreakHead: u32[]
+    loopContHead: u32[]
+    patchPc: u32[]
+    patchNext: u32[]
+
+    finKindReg: u32[]
+    finValReg: u32[]
+    finRetHead: u32[]
+    // Static tool call manifest (SPEC Section 5.2) as synthetic string indices
+    toolSynIds: u32[]
+  }
+
+  const SYN_STR_BIT: int = 1073741824 // 0x40000000
+
+  fn failComp(ctx: CompCtx, kind: int, msg: str, nodeId: int) {
+    if (ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { return }
+    ctx.st[ST_ERR_KIND] = kind
+    if nodeId != parser.NO_NODE && nodeId < ctx.ast.nodeCount {
+      ctx.st[ST_ERR_LINE] = ctx.ast.line[nodeId]
+      ctx.st[ST_ERR_COL] = ctx.ast.col[nodeId]
+    }
+    for i in 0..msg.len { ctx.errBytes.push(msg.byte(i)) }
+  }
+
+  fn allocReg(ctx: CompCtx): int {
+    r = ctx.st[ST_REG_TOP]
+    if r >= bytecode.MAX_REGS_PER_FN {
+      failComp(ctx, parser.ERR_SYNTAX, "Function exceeded maximum register count", parser.NO_NODE)
+      return bytecode.MAX_REGS_PER_FN - 1
+    }
+    ctx.st[ST_REG_TOP] = r + 1
+    if r + 1 > ctx.st[ST_MAX_REGS] {
+      ctx.st[ST_MAX_REGS] = r + 1
+    }
+    return r
+  }
+
+  fn allocRegBlock(ctx: CompCtx, count: int): int {
+    base = ctx.st[ST_REG_TOP]
+    if base + count > bytecode.MAX_REGS_PER_FN {
+      failComp(ctx, parser.ERR_SYNTAX, "Function exceeded maximum register count", parser.NO_NODE)
+      return base
+    }
+    ctx.st[ST_REG_TOP] = base + count
+    if base + count > ctx.st[ST_MAX_REGS] {
+      ctx.st[ST_MAX_REGS] = base + count
+    }
+    return base
+  }
+
+  pure fn curPc(ctx: CompCtx): int {
+    return ctx.code.len - ctx.st[ST_FN_CODE_OFF]
+  }
+
+  fn emitWord(ctx: CompCtx, word: int, lineNo: int): int {
+    relPc = ctx.code.len - ctx.st[ST_FN_CODE_OFF]
+    ctx.code.push(word)
+    ctx.codeLine.push(lineNo)
+    return relPc
+  }
+
+  fn emitABC(ctx: CompCtx, op: int, a: int, b: int, c: int, ln: int): int {
+    return emitWord(ctx, bytecode.encABC(op, a, b, c), ln)
+  }
+
+  fn emitABx(ctx: CompCtx, op: int, a: int, bx: int, ln: int): int {
+    return emitWord(ctx, bytecode.encABx(op, a, bx), ln)
+  }
+
+  fn emitAsBx(ctx: CompCtx, op: int, a: int, sbx: int, ln: int): int {
+    return emitWord(ctx, bytecode.encAsBx(op, a, sbx), ln)
+  }
+
+  fn emitJump(ctx: CompCtx, op: int, reg: int, ln: int): int {
+    return emitAsBx(ctx, op, reg, 0, ln)
+  }
+
+  fn patchJump(ctx: CompCtx, relPc: int, targetRelPc: int) {
+    absIdx = ctx.st[ST_FN_CODE_OFF] + relPc
+    oldW = ctx.code[absIdx]
+    op = bytecode.decOp(oldW)
+    a = bytecode.decA(oldW)
+    sbx = targetRelPc - (relPc + 1)
+    ctx.code[absIdx] = bytecode.encAsBx(op, a, sbx)
+  }
+
+  fn addConst(ctx: CompCtx, hi: int, lo: int): int {
+    n = ctx.constHi.len
+    for i in 0..n {
+      if ctx.constHi[i] == hi && ctx.constLo[i] == lo {
+        return i
+      }
+    }
+    id = n
+    ctx.constHi.push(hi)
+    ctx.constLo.push(lo)
+    return id
+  }
+
+  fn addSynStr(ctx: CompCtx, s: str): int {
+    id = ctx.synStrOff.len
+    off = ctx.synStrBytes.len
+    for i in 0..s.len { ctx.synStrBytes.push(s.byte(i)) }
+    ctx.synStrOff.push(off)
+    ctx.synStrLen.push(s.len)
+    return id + SYN_STR_BIT
+  }
+
+  fn allocIc(ctx: CompCtx, nameId: int): int {
+    // Reuse existing IC slot if > 250? Each site gets its own monomorphic 1-slot IC (0..255)
+    // If we exceed 255 ICs, reuse slot with same nameId to fit 8-bit `c` operand!
+    if ctx.icNameIds.len >= 250 {
+      for i in 0..ctx.icNameIds.len {
+        if ctx.icNameIds[i] == nameId { return i }
+      }
+    }
+    id = ctx.icNameIds.len
+    ctx.icNameIds.push(nameId)
+    return id
+  }
+
+  fn emitLoadNumHalves(ctx: CompCtx, dst: int, hi: int, lo: int, ln: int) {
+    f = f64.fromHalves(lo, hi)
+    jv = val.mkNum(f)
+    if val.isSmi(jv.hi) {
+      sv = val.decodeSmiLo(jv.lo)
+      if sv >= -32768 && sv <= 32767 {
+        emitAsBx(ctx, bytecode.OP_LOAD_SMI, dst, sv, ln)
+        return
+      }
+    }
+    ci = addConst(ctx, jv.hi, jv.lo)
+    emitABx(ctx, bytecode.OP_LOAD_CONST, dst, ci, ln)
+  }
+
+  fn emitLoadStrName(ctx: CompCtx, dst: int, nameId: int, ln: int) {
+    ci = addConst(ctx, val.HI_STR, nameId)
+    emitABx(ctx, bytecode.OP_LOAD_CONST, dst, ci, ln)
+  }
+
+  fn pushPatch(ctx: CompCtx, headVal: int, relPc: int): int {
+    id = ctx.patchPc.len
+    ctx.patchPc.push(relPc)
+    ctx.patchNext.push(headVal)
+    return id
+  }
+
+  fn patchList(ctx: CompCtx, headIn: int, targetPc: int) {
+    cur = headIn
+    while cur != NO_PATCH {
+      patchJump(ctx, ctx.patchPc[cur], targetPc)
+      cur = ctx.patchNext[cur]
+    }
+  }
+
+  fn pushLoop(ctx: CompCtx, isSwitch: int): int {
+    d = ctx.st[ST_LOOP_DEPTH]
+    if d < ctx.loopIsSwitch.len {
+      ctx.loopIsSwitch[d] = isSwitch
+      ctx.loopBreakHead[d] = NO_PATCH
+      ctx.loopContHead[d] = NO_PATCH
+    } else {
+      ctx.loopIsSwitch.push(isSwitch)
+      ctx.loopBreakHead.push(NO_PATCH)
+      ctx.loopContHead.push(NO_PATCH)
+    }
+    ctx.st[ST_LOOP_DEPTH] = d + 1
+    return d
+  }
+
+  fn emitBinOp(ctx: CompCtx, tk: int, dst: int, rL: int, rR: int, ln: int) {
+    match tk {
+      24 => { emitABC(ctx, bytecode.OP_ADD, dst, rL, rR, ln) }       // +
+      25 => { emitABC(ctx, bytecode.OP_SUB, dst, rL, rR, ln) }       // -
+      26 => { emitABC(ctx, bytecode.OP_MUL, dst, rL, rR, ln) }       // *
+      27 => { emitABC(ctx, bytecode.OP_DIV, dst, rL, rR, ln) }       // /
+      28 => { emitABC(ctx, bytecode.OP_MOD, dst, rL, rR, ln) }       // %
+      29 => { emitABC(ctx, bytecode.OP_POW, dst, rL, rR, ln) }       // **
+      32 => { emitABC(ctx, bytecode.OP_BAND, dst, rL, rR, ln) }      // &
+      33 => { emitABC(ctx, bytecode.OP_BOR, dst, rL, rR, ln) }       // |
+      34 => { emitABC(ctx, bytecode.OP_BXOR, dst, rL, rR, ln) }      // ^
+      36 => { emitABC(ctx, bytecode.OP_SHL, dst, rL, rR, ln) }       // <<
+      37 => { emitABC(ctx, bytecode.OP_SHR, dst, rL, rR, ln) }       // >>
+      38 => { emitABC(ctx, bytecode.OP_USHR, dst, rL, rR, ln) }      // >>>
+      43 => { emitABC(ctx, bytecode.OP_EQ_LOOSE, dst, rL, rR, ln) }  // ==
+      44 => {                                                         // !=
+        emitABC(ctx, bytecode.OP_EQ_LOOSE, dst, rL, rR, ln)
+        emitABC(ctx, bytecode.OP_NOT, dst, dst, 0, ln)
+      }
+      45 => { emitABC(ctx, bytecode.OP_EQ_STRICT, dst, rL, rR, ln) } // ===
+      46 => {                                                         // !==
+        emitABC(ctx, bytecode.OP_EQ_STRICT, dst, rL, rR, ln)
+        emitABC(ctx, bytecode.OP_NOT, dst, dst, 0, ln)
+      }
+      47 => { emitABC(ctx, bytecode.OP_LT, dst, rL, rR, ln) }        // <
+      48 => { emitABC(ctx, bytecode.OP_LE, dst, rL, rR, ln) }        // <=
+      49 => { emitABC(ctx, bytecode.OP_LT, dst, rR, rL, ln) }        // > (swapped <)
+      50 => { emitABC(ctx, bytecode.OP_LE, dst, rR, rL, ln) }        // >= (swapped <=)
+      93 => { emitABC(ctx, bytecode.OP_IN_OP, dst, rL, rR, ln) }     // in
+      94 => { emitABC(ctx, bytecode.OP_INSTANCEOF, dst, rL, rR, ln) }// instanceof
+      _ => {}
+    }
+  }
+
+  pure fn compoundToBinTk(op: int): int {
+    return match op {
+      52 => 24 // += -> +
+      53 => 25 // -= -> -
+      54 => 26 // *= -> *
+      55 => 27 // /= -> /
+      56 => 28 // %= -> %
+      57 => 29 // **= -> **
+      58 => 32 // &= -> &
+      59 => 33 // |= -> |
+      60 => 34 // ^= -> ^
+      61 => 36 // <<= -> <<
+      62 => 37 // >>= -> >>
+      63 => 38 // >>>= -> >>>
+      _ => 0
+    }
+  }
+
+  fn emitStoreIdent(ctx: CompCtx, identNode: int, srcReg: int, ln: int) {
+    rk = ctx.sc.resKind[identNode]
+    rs = ctx.sc.resSlot[identNode]
+    rf = ctx.sc.resFlags[identNode]
+    if rf.and(scope.FLAG_CONST) != 0 {
+      // Runtime TypeError("Assignment to constant variable.") — matches V8 even inside try/catch!
+      emitABx(ctx, bytecode.OP_NEW_CLASS, srcReg, HELPER_THROW_CONST, ln)
+      return
+    }
+    if rk == scope.RES_LOCAL {
+      if rs != srcReg { emitABC(ctx, bytecode.OP_MOV, rs, srcReg, 0, ln) }
+    } else if rk == scope.RES_UPVAL {
+      emitABx(ctx, bytecode.OP_SET_UPVAL, srcReg, rs, ln)
+    } else {
+      // Strict mode forbids assigning to undeclared/ROM globals -> TypeError / ReferenceError
+      emitABx(ctx, bytecode.OP_NEW_CLASS, srcReg, HELPER_THROW_CONST, ln)
+    }
+  }
+
+  fn emitLoadIdent(ctx: CompCtx, identNode: int, dst: int, ln: int) {
+    rk = ctx.sc.resKind[identNode]
+    rs = ctx.sc.resSlot[identNode]
+    if rk == scope.RES_LOCAL {
+      if rs != dst { emitABC(ctx, bytecode.OP_MOV, dst, rs, 0, ln) }
+    } else if rk == scope.RES_UPVAL {
+      emitABx(ctx, bytecode.OP_GET_UPVAL, dst, rs, ln)
+    } else {
+      emitABx(ctx, bytecode.OP_GET_GLOBAL, dst, rs, ln)
+    }
+  }
+
+  fn emitDestructure(ctx: CompCtx, patNode: int, rhsReg: int, ln: int) {
+    pk = ctx.ast.kind[patNode]
+    savedTop = ctx.st[ST_REG_TOP]
+    if pk == parser.NK_ARRAY_PAT {
+      off = ctx.ast.a[patNode]
+      lnN = ctx.ast.b[patNode]
+      for i in 0..lnN {
+        el = ctx.ast.children[off + i]
+        if (el == parser.NO_NODE) { continue }
+        slot = ctx.sc.resSlot[el]
+        isRest = ctx.ast.c[el]
+        if isRest == 1 {
+          // Rest slice: copy elements from i..rhs.length into a new array
+          idxR = allocReg(ctx)
+          lenR = allocReg(ctx)
+          condR = allocReg(ctx)
+          tmpV = allocReg(ctx)
+          oneR = allocReg(ctx)
+          emitABC(ctx, bytecode.OP_NEW_ARRAY, slot, 0, 0, ln)
+          emitAsBx(ctx, bytecode.OP_LOAD_SMI, idxR, i, ln)
+          lenIc = allocIc(ctx, addSynStr(ctx, "length"))
+          emitABC(ctx, bytecode.OP_GET_PROP_IC, lenR, rhsReg, lenIc, ln)
+          emitAsBx(ctx, bytecode.OP_LOAD_SMI, oneR, 1, ln)
+          loopTop = curPc(ctx)
+          emitABC(ctx, bytecode.OP_LT, condR, idxR, lenR, ln)
+          exitJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
+          emitABC(ctx, bytecode.OP_GET_ELEM, tmpV, rhsReg, idxR, ln)
+          // Push tmpV onto slot via OP_SET_ELEM at current len or helper
+          pBase = allocRegBlock(ctx, 2)
+          emitABC(ctx, bytecode.OP_MOV, pBase, slot, 0, ln)
+          emitABC(ctx, bytecode.OP_MOV, pBase + 1, tmpV, 0, ln)
+          emitABx(ctx, bytecode.OP_NEW_CLASS, pBase, HELPER_ARR_PUSH, ln)
+          emitABC(ctx, bytecode.OP_ADD, idxR, idxR, oneR, ln)
+          backJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+          patchJump(ctx, backJ, loopTop)
+          patchJump(ctx, exitJ, curPc(ctx))
+          ctx.st[ST_REG_TOP] = savedTop
+        } else {
+          idxR = allocReg(ctx)
+          emitAsBx(ctx, bytecode.OP_LOAD_SMI, idxR, i, ln)
+          emitABC(ctx, bytecode.OP_GET_ELEM, slot, rhsReg, idxR, ln)
+          defE = ctx.ast.b[el]
+          if defE != parser.NO_NODE {
+            undefR = allocReg(ctx)
+            eqR = allocReg(ctx)
+            emitABC(ctx, bytecode.OP_LOAD_PRIM, undefR, val.PRIM_UNDEFINED, 0, ln)
+            emitABC(ctx, bytecode.OP_EQ_STRICT, eqR, slot, undefR, ln)
+            skipJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, eqR, ln)
+            emitExpr(ctx, defE, slot)
+            patchJump(ctx, skipJ, curPc(ctx))
+          }
+          ctx.st[ST_REG_TOP] = savedTop
+        }
+      }
+    } else if pk == parser.NK_OBJECT_PAT {
+      off = ctx.ast.a[patNode]
+      lnN = ctx.ast.b[patNode]
+      for i in 0..lnN {
+        pr = ctx.ast.children[off + i]
+        keyId = ctx.ast.a[pr]
+        slot = ctx.sc.resSlot[pr]
+        ic = allocIc(ctx, keyId)
+        emitABC(ctx, bytecode.OP_GET_PROP_IC, slot, rhsReg, ic, ln)
+        defE = ctx.ast.c[pr]
+        if defE != parser.NO_NODE {
+          undefR = allocReg(ctx)
+          eqR = allocReg(ctx)
+          emitABC(ctx, bytecode.OP_LOAD_PRIM, undefR, val.PRIM_UNDEFINED, 0, ln)
+          emitABC(ctx, bytecode.OP_EQ_STRICT, eqR, slot, undefR, ln)
+          skipJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, eqR, ln)
+          emitExpr(ctx, defE, slot)
+          patchJump(ctx, skipJ, curPc(ctx))
+        }
+        ctx.st[ST_REG_TOP] = savedTop
+      }
+    }
+  }
+
+  // ==========================================================================
+  // Expression Compiler -> dst register
+  // ==========================================================================
+  fn emitExpr(ctx: CompCtx, nodeId: int, dst: int) {
+    if (nodeId == parser.NO_NODE || ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { return }
+    k = ctx.ast.kind[nodeId]
+    a = ctx.ast.a[nodeId]
+    b = ctx.ast.b[nodeId]
+    c = ctx.ast.c[nodeId]
+    d = ctx.ast.d[nodeId]
+    ln = ctx.ast.line[nodeId]
+    savedTop = ctx.st[ST_REG_TOP]
+
+    match k {
+      30 => { emitLoadNumHalves(ctx, dst, ctx.ast.numHi[a], ctx.ast.numLo[a], ln) } // NK_NUM_LIT
+      31 => { emitLoadStrName(ctx, dst, a, ln) }              // NK_STR_LIT
+      32 => { emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, a == 1 ? val.PRIM_TRUE : val.PRIM_FALSE, 0, ln) }
+      33 => { emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_NULL, 0, ln) }
+      34 => { // NK_THIS -> slot 0 in non-arrow functions
+        if ctx.sc.fnIsArrow[ctx.st[ST_CUR_FN]] == 0 {
+          if dst != 0 { emitABC(ctx, bytecode.OP_MOV, dst, 0, 0, ln) }
+        } else {
+          emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_UNDEFINED, 0, ln)
+        }
+      }
+      35 => { emitLoadIdent(ctx, nodeId, dst, ln) }           // NK_IDENT
+      36 => { // NK_ARRAY_LIT
+        // Check if any element is NK_SPREAD
+        hasSpread = false
+        for i in 0..b {
+          el = ctx.ast.children[a + i]
+          if el != parser.NO_NODE && ctx.ast.kind[el] == parser.NK_SPREAD {
+            hasSpread = true
+            break
+          }
+        }
+        if !hasSpread && b <= 32 {
+          base = allocRegBlock(ctx, 1 + b)
+          for i in 0..b {
+            el = ctx.ast.children[a + i]
+            if el == parser.NO_NODE {
+              emitABC(ctx, bytecode.OP_LOAD_PRIM, base + 1 + i, val.PRIM_UNDEFINED, 0, ln)
+            } else {
+              emitExpr(ctx, el, base + 1 + i)
+            }
+          }
+          emitABC(ctx, bytecode.OP_NEW_ARRAY, base, b, b, ln)
+          if base != dst { emitABC(ctx, bytecode.OP_MOV, dst, base, 0, ln) }
+        } else {
+          arrR = allocReg(ctx)
+          emitABC(ctx, bytecode.OP_NEW_ARRAY, arrR, b > 4 ? b : 4, 0, ln)
+          for i in 0..b {
+            el = ctx.ast.children[a + i]
+            pBase = allocRegBlock(ctx, 2)
+            emitABC(ctx, bytecode.OP_MOV, pBase, arrR, 0, ln)
+            if el == parser.NO_NODE {
+              emitABC(ctx, bytecode.OP_LOAD_PRIM, pBase + 1, val.PRIM_UNDEFINED, 0, ln)
+              emitABx(ctx, bytecode.OP_NEW_CLASS, pBase, HELPER_ARR_PUSH, ln)
+            } else if ctx.ast.kind[el] == parser.NK_SPREAD {
+              emitExpr(ctx, ctx.ast.a[el], pBase + 1)
+              emitABx(ctx, bytecode.OP_NEW_CLASS, pBase, HELPER_SPREAD_ARR, ln)
+            } else {
+              emitExpr(ctx, el, pBase + 1)
+              emitABx(ctx, bytecode.OP_NEW_CLASS, pBase, HELPER_ARR_PUSH, ln)
+            }
+            ctx.st[ST_REG_TOP] = arrR + 1
+          }
+          if arrR != dst { emitABC(ctx, bytecode.OP_MOV, dst, arrR, 0, ln) }
+        }
+      }
+      37 => { // NK_OBJECT_LIT
+        objR = allocReg(ctx)
+        emitABx(ctx, bytecode.OP_NEW_OBJECT, objR, shape.SHAPE_ROOT, ln)
+        for i in 0..b {
+          pr = ctx.ast.children[a + i]
+          if ctx.ast.kind[pr] == parser.NK_SPREAD {
+            sBase = allocRegBlock(ctx, 2)
+            emitABC(ctx, bytecode.OP_MOV, sBase, objR, 0, ln)
+            emitExpr(ctx, ctx.ast.a[pr], sBase + 1)
+            emitABx(ctx, bytecode.OP_NEW_CLASS, sBase, HELPER_SPREAD_OBJ, ln)
+          } else if ctx.ast.d[pr] == 1 {
+            kR = allocReg(ctx)
+            vR = allocReg(ctx)
+            emitExpr(ctx, ctx.ast.b[pr], kR)
+            emitExpr(ctx, ctx.ast.c[pr], vR)
+            emitABC(ctx, bytecode.OP_SET_ELEM, objR, kR, vR, ln)
+          } else {
+            pFlags = ctx.ast.flags[pr]
+            if pFlags.and(parser.NF_GETTER) != 0 || pFlags.and(parser.NF_SETTER) != 0 {
+              aBase = allocRegBlock(ctx, 3)
+              emitABC(ctx, bytecode.OP_MOV, aBase, objR, 0, ln)
+              emitLoadStrName(ctx, aBase + 1, ctx.ast.a[pr], ln)
+              emitExpr(ctx, ctx.ast.c[pr], aBase + 2)
+              hOp = pFlags.and(parser.NF_GETTER) != 0 ? HELPER_DEFINE_GETTER : HELPER_DEFINE_SETTER
+              emitABx(ctx, bytecode.OP_NEW_CLASS, aBase, hOp, ln)
+            } else {
+              vR = allocReg(ctx)
+              emitExpr(ctx, ctx.ast.c[pr], vR)
+              ic = allocIc(ctx, ctx.ast.a[pr])
+              emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, vR, ic, ln)
+            }
+          }
+          ctx.st[ST_REG_TOP] = objR + 1
+        }
+        if objR != dst { emitABC(ctx, bytecode.OP_MOV, dst, objR, 0, ln) }
+      }
+      39 => { // NK_TEMPLATE
+        if b == 0 {
+          emitLoadStrName(ctx, dst, addSynStr(ctx, ""), ln)
+        } else {
+          accR = allocReg(ctx)
+          tmpR = allocReg(ctx)
+          emitExpr(ctx, ctx.ast.children[a], accR)
+          for i in 1..b {
+            emitExpr(ctx, ctx.ast.children[a + i], tmpR)
+            emitABC(ctx, bytecode.OP_ADD, accR, accR, tmpR, ln)
+          }
+          if accR != dst { emitABC(ctx, bytecode.OP_MOV, dst, accR, 0, ln) }
+        }
+      }
+      40 => { // NK_UNARY
+        if a == lexer.TK_TYPEOF && ctx.ast.kind[b] == parser.NK_IDENT && ctx.sc.resKind[b] == scope.RES_GLOBAL {
+          // typeof undeclaredVar MUST NOT throw ReferenceError!
+          emitABC(ctx, bytecode.OP_TYPEOF, dst, ctx.sc.resSlot[b], 1, ln)
+        } else if a == lexer.TK_DELETE {
+          if ctx.ast.kind[b] == parser.NK_MEMBER {
+            objR = allocReg(ctx)
+            keyR = allocReg(ctx)
+            emitExpr(ctx, ctx.ast.a[b], objR)
+            if ctx.ast.c[b] == 1 {
+              emitExpr(ctx, ctx.ast.b[b], keyR)
+            } else {
+              emitLoadStrName(ctx, keyR, ctx.ast.b[b], ln)
+            }
+            emitABC(ctx, bytecode.OP_DEL_PROP, dst, objR, keyR, ln)
+          } else {
+            emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_TRUE, 0, ln)
+          }
+        } else {
+          srcR = allocReg(ctx)
+          emitExpr(ctx, b, srcR)
+          if a == lexer.TK_BANG {
+            emitABC(ctx, bytecode.OP_NOT, dst, srcR, 0, ln)
+          } else if a == lexer.TK_MINUS {
+            emitABC(ctx, bytecode.OP_NEG, dst, srcR, 0, ln)
+          } else if a == lexer.TK_PLUS {
+            emitABC(ctx, bytecode.OP_NEG, dst, srcR, 1, ln)
+          } else if a == lexer.TK_TILDE {
+            emitABC(ctx, bytecode.OP_NEG, dst, srcR, 2, ln)
+          } else if a == lexer.TK_TYPEOF {
+            emitABC(ctx, bytecode.OP_TYPEOF, dst, srcR, 0, ln)
+          } else if a == lexer.TK_VOID {
+            emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_UNDEFINED, 0, ln)
+          }
+        }
+      }
+      41 => { // NK_UPDATE (++ / --)
+        isInc = a == lexer.TK_PLUSPLUS
+        isPre = c == 1
+        oneR = allocReg(ctx)
+        emitAsBx(ctx, bytecode.OP_LOAD_SMI, oneR, 1, ln)
+        opCode = isInc ? bytecode.OP_ADD : bytecode.OP_SUB
+        if ctx.ast.kind[b] == parser.NK_IDENT {
+          oldR = allocReg(ctx)
+          newR = allocReg(ctx)
+          emitLoadIdent(ctx, b, oldR, ln)
+          // Convert to number first via unary + so ++"5" == 6
+          emitABC(ctx, bytecode.OP_NEG, oldR, oldR, 1, ln)
+          emitABC(ctx, opCode, newR, oldR, oneR, ln)
+          emitStoreIdent(ctx, b, newR, ln)
+          if isPre {
+            emitABC(ctx, bytecode.OP_MOV, dst, newR, 0, ln)
+          } else {
+            emitABC(ctx, bytecode.OP_MOV, dst, oldR, 0, ln)
+          }
+        } else if ctx.ast.kind[b] == parser.NK_MEMBER {
+          objR = allocReg(ctx)
+          oldR = allocReg(ctx)
+          newR = allocReg(ctx)
+          emitExpr(ctx, ctx.ast.a[b], objR)
+          if ctx.ast.c[b] == 1 {
+            keyR = allocReg(ctx)
+            emitExpr(ctx, ctx.ast.b[b], keyR)
+            emitABC(ctx, bytecode.OP_GET_ELEM, oldR, objR, keyR, ln)
+            emitABC(ctx, bytecode.OP_NEG, oldR, oldR, 1, ln)
+            emitABC(ctx, opCode, newR, oldR, oneR, ln)
+            emitABC(ctx, bytecode.OP_SET_ELEM, objR, keyR, newR, ln)
+          } else {
+            icGet = allocIc(ctx, ctx.ast.b[b])
+            icSet = allocIc(ctx, ctx.ast.b[b])
+            emitABC(ctx, bytecode.OP_GET_PROP_IC, oldR, objR, icGet, ln)
+            emitABC(ctx, bytecode.OP_NEG, oldR, oldR, 1, ln)
+            emitABC(ctx, opCode, newR, oldR, oneR, ln)
+            emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, newR, icSet, ln)
+          }
+          if isPre {
+            emitABC(ctx, bytecode.OP_MOV, dst, newR, 0, ln)
+          } else {
+            emitABC(ctx, bytecode.OP_MOV, dst, oldR, 0, ln)
+          }
+        }
+      }
+      42 => { // NK_BINARY
+        rL = allocReg(ctx)
+        rR = allocReg(ctx)
+        emitExpr(ctx, b, rL)
+        emitExpr(ctx, c, rR)
+        emitBinOp(ctx, a, dst, rL, rR, ln)
+      }
+      43 => { // NK_LOGICAL (&&, ||, ??)
+        emitExpr(ctx, b, dst)
+        if a == lexer.TK_AND {
+          endJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, dst, ln)
+          emitExpr(ctx, c, dst)
+          patchJump(ctx, endJ, curPc(ctx))
+        } else if a == lexer.TK_OR {
+          endJ = emitJump(ctx, bytecode.OP_JMP_IF_TRUE, dst, ln)
+          emitExpr(ctx, c, dst)
+          patchJump(ctx, endJ, curPc(ctx))
+        } else { // ??
+          evalRJ = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, dst, ln)
+          skipJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+          patchJump(ctx, evalRJ, curPc(ctx))
+          emitExpr(ctx, c, dst)
+          patchJump(ctx, skipJ, curPc(ctx))
+        }
+      }
+      44 => { // NK_COND (a ? b : c)
+        condR = allocReg(ctx)
+        emitExpr(ctx, a, condR)
+        elseJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
+        emitExpr(ctx, b, dst)
+        endJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+        patchJump(ctx, elseJ, curPc(ctx))
+        emitExpr(ctx, c, dst)
+        patchJump(ctx, endJ, curPc(ctx))
+      }
+      45 => { // NK_ASSIGN
+        emitAssignExpr(ctx, a, b, c, dst, ln)
+      }
+      46 => { // NK_MEMBER
+        if a != parser.NO_NODE && ctx.ast.kind[a] == parser.NK_SUPER && c == 0 {
+          ic = allocIc(ctx, b)
+          emitABC(ctx, bytecode.OP_SUPER_GET, dst, 0, ic, ln)
+        } else {
+          objR = allocReg(ctx)
+          emitExpr(ctx, a, objR)
+          if d == 1 {
+            // Optional chaining `obj?.prop` or `obj?.[idx]`
+            nullJ = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, objR, ln)
+            if c == 1 {
+              kR = allocReg(ctx)
+              emitExpr(ctx, b, kR)
+              emitABC(ctx, bytecode.OP_GET_ELEM, dst, objR, kR, ln)
+            } else {
+              ic = allocIc(ctx, b)
+              emitABC(ctx, bytecode.OP_GET_PROP_IC, dst, objR, ic, ln)
+            }
+            doneJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+            patchJump(ctx, nullJ, curPc(ctx))
+            emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_UNDEFINED, 0, ln)
+            patchJump(ctx, doneJ, curPc(ctx))
+          } else {
+            if c == 1 {
+              kR = allocReg(ctx)
+              emitExpr(ctx, b, kR)
+              emitABC(ctx, bytecode.OP_GET_ELEM, dst, objR, kR, ln)
+            } else {
+              ic = allocIc(ctx, b)
+              emitABC(ctx, bytecode.OP_GET_PROP_IC, dst, objR, ic, ln)
+            }
+          }
+        }
+      }
+      47 => { // NK_CALL
+        emitCallExpr(ctx, a, b, c, d, dst, ln)
+      }
+      48 => { // NK_NEW
+        if c == 2 && ctx.ast.kind[a] == parser.NK_IDENT && ctx.sc.resKind[a] == scope.RES_GLOBAL && ctx.sc.resSlot[a] == scope.GLOB_PROXY {
+          tR = allocReg(ctx)
+          hR = allocReg(ctx)
+          emitExpr(ctx, ctx.ast.children[b], tR)
+          emitExpr(ctx, ctx.ast.children[b + 1], hR)
+          emitABC(ctx, bytecode.OP_NEW_PROXY, dst, tR, hR, ln)
+        } else {
+          base = allocRegBlock(ctx, 1 + c)
+          emitExpr(ctx, a, base)
+          for i in 0..c {
+            emitExpr(ctx, ctx.ast.children[b + i], base + 1 + i)
+          }
+          emitABC(ctx, bytecode.OP_CONSTRUCT, base, c, 0, ln)
+          if base != dst { emitABC(ctx, bytecode.OP_MOV, dst, base, 0, ln) }
+        }
+      }
+      49 | 50 => { // NK_FUNC_EXPR / NK_ARROW_FN
+        fid = ctx.sc.nodeFnId[nodeId]
+        emitABx(ctx, bytecode.OP_NEW_CLOSURE, dst, fid, ln)
+      }
+      51 => { // NK_SEQ
+        for i in 0..b {
+          emitExpr(ctx, ctx.ast.children[a + i], dst)
+        }
+      }
+      56 => { // NK_REGEX_LIT
+        base = allocRegBlock(ctx, 3)
+        emitABx(ctx, bytecode.OP_GET_GLOBAL, base, scope.GLOB_REGEXP, ln)
+        emitLoadStrName(ctx, base + 1, a, ln)
+        emitLoadStrName(ctx, base + 2, b, ln)
+        emitABC(ctx, bytecode.OP_CONSTRUCT, base, 2, 0, ln)
+        if base != dst { emitABC(ctx, bytecode.OP_MOV, dst, base, 0, ln) }
+      }
+      57 => { // NK_AWAIT
+        srcR = allocReg(ctx)
+        emitExpr(ctx, a, srcR)
+        emitABC(ctx, bytecode.OP_AWAIT, srcR, dst, 0, ln)
+      }
+      58 => { // NK_YIELD
+        srcR = allocReg(ctx)
+        if a != parser.NO_NODE {
+          emitExpr(ctx, a, srcR)
+        } else {
+          emitABC(ctx, bytecode.OP_LOAD_PRIM, srcR, val.PRIM_UNDEFINED, 0, ln)
+        }
+        emitABC(ctx, bytecode.OP_YIELD, srcR, dst, b, ln)
+      }
+      _ => {
+        emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_UNDEFINED, 0, ln)
+      }
+    }
+
+    ctx.st[ST_REG_TOP] = savedTop
+  }
+
+  fn emitAssignExpr(ctx: CompCtx, op: int, lhs: int, rhs: int, dst: int, ln: int) {
+    lk = ctx.ast.kind[lhs]
+    if op == lexer.TK_ASSIGN {
+      if lk == parser.NK_IDENT {
+        emitExpr(ctx, rhs, dst)
+        emitStoreIdent(ctx, lhs, dst, ln)
+      } else if lk == parser.NK_MEMBER {
+        objR = allocReg(ctx)
+        emitExpr(ctx, ctx.ast.a[lhs], objR)
+        if ctx.ast.c[lhs] == 1 {
+          kR = allocReg(ctx)
+          emitExpr(ctx, ctx.ast.b[lhs], kR)
+          emitExpr(ctx, rhs, dst)
+          emitABC(ctx, bytecode.OP_SET_ELEM, objR, kR, dst, ln)
+        } else {
+          ic = allocIc(ctx, ctx.ast.b[lhs])
+          emitExpr(ctx, rhs, dst)
+          emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, dst, ic, ln)
+        }
+      }
+      return
+    }
+
+    // Logical assignments: &&=, ||=, ??=
+    if op == lexer.TK_ANDEQ || op == lexer.TK_OREQ || op == lexer.TK_QQEQ {
+      if lk == parser.NK_IDENT {
+        emitLoadIdent(ctx, lhs, dst, ln)
+        jmpOp = op == lexer.TK_ANDEQ ? bytecode.OP_JMP_IF_FALSE : (op == lexer.TK_OREQ ? bytecode.OP_JMP_IF_TRUE : bytecode.OP_JMP_IF_NULLISH)
+        if op == lexer.TK_QQEQ {
+          evalJ = emitJump(ctx, jmpOp, dst, ln)
+          skipJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+          patchJump(ctx, evalJ, curPc(ctx))
+          emitExpr(ctx, rhs, dst)
+          emitStoreIdent(ctx, lhs, dst, ln)
+          patchJump(ctx, skipJ, curPc(ctx))
+        } else {
+          skipJ = emitJump(ctx, jmpOp, dst, ln)
+          emitExpr(ctx, rhs, dst)
+          emitStoreIdent(ctx, lhs, dst, ln)
+          patchJump(ctx, skipJ, curPc(ctx))
+        }
+      } else if lk == parser.NK_MEMBER {
+        objR = allocReg(ctx)
+        emitExpr(ctx, ctx.ast.a[lhs], objR)
+        isComp = ctx.ast.c[lhs] == 1
+        kR = isComp ? allocReg(ctx) : 0
+        icGet = isComp ? 0 : allocIc(ctx, ctx.ast.b[lhs])
+        icSet = isComp ? 0 : allocIc(ctx, ctx.ast.b[lhs])
+        if isComp {
+          emitExpr(ctx, ctx.ast.b[lhs], kR)
+          emitABC(ctx, bytecode.OP_GET_ELEM, dst, objR, kR, ln)
+        } else {
+          emitABC(ctx, bytecode.OP_GET_PROP_IC, dst, objR, icGet, ln)
+        }
+        if op == lexer.TK_QQEQ {
+          evalJ = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, dst, ln)
+          skipJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+          patchJump(ctx, evalJ, curPc(ctx))
+          emitExpr(ctx, rhs, dst)
+          if isComp { emitABC(ctx, bytecode.OP_SET_ELEM, objR, kR, dst, ln) }
+          else { emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, dst, icSet, ln) }
+          patchJump(ctx, skipJ, curPc(ctx))
+        } else {
+          skipJ = emitJump(ctx, op == lexer.TK_ANDEQ ? bytecode.OP_JMP_IF_FALSE : bytecode.OP_JMP_IF_TRUE, dst, ln)
+          emitExpr(ctx, rhs, dst)
+          if isComp { emitABC(ctx, bytecode.OP_SET_ELEM, objR, kR, dst, ln) }
+          else { emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, dst, icSet, ln) }
+          patchJump(ctx, skipJ, curPc(ctx))
+        }
+      }
+      return
+    }
+
+    // Compound arithmetic/bitwise assignments (+=, -=, *=, etc.)
+    binTk = compoundToBinTk(op)
+    if lk == parser.NK_IDENT {
+      rL = allocReg(ctx)
+      rR = allocReg(ctx)
+      emitLoadIdent(ctx, lhs, rL, ln)
+      emitExpr(ctx, rhs, rR)
+      emitBinOp(ctx, binTk, dst, rL, rR, ln)
+      emitStoreIdent(ctx, lhs, dst, ln)
+    } else if lk == parser.NK_MEMBER {
+      objR = allocReg(ctx)
+      rL = allocReg(ctx)
+      rR = allocReg(ctx)
+      emitExpr(ctx, ctx.ast.a[lhs], objR)
+      if ctx.ast.c[lhs] == 1 {
+        kR = allocReg(ctx)
+        emitExpr(ctx, ctx.ast.b[lhs], kR)
+        emitABC(ctx, bytecode.OP_GET_ELEM, rL, objR, kR, ln)
+        emitExpr(ctx, rhs, rR)
+        emitBinOp(ctx, binTk, dst, rL, rR, ln)
+        emitABC(ctx, bytecode.OP_SET_ELEM, objR, kR, dst, ln)
+      } else {
+        icGet = allocIc(ctx, ctx.ast.b[lhs])
+        icSet = allocIc(ctx, ctx.ast.b[lhs])
+        emitABC(ctx, bytecode.OP_GET_PROP_IC, rL, objR, icGet, ln)
+        emitExpr(ctx, rhs, rR)
+        emitBinOp(ctx, binTk, dst, rL, rR, ln)
+        emitABC(ctx, bytecode.OP_SET_PROP_IC, objR, dst, icSet, ln)
+      }
+    }
+  }
+
+  /// Static pre-execution tool manifest extractor (SPEC Section 5.2).
+  /// Recognizes `tools.<ns>.<fn>(...)` or `tools.<fn>(...)` member chains rooted at GLOB_TOOLS.
+  fn recordStaticToolIfAny(ctx: CompCtx, callee: int) {
+    if ctx.ast.kind[callee] != parser.NK_MEMBER || ctx.ast.c[callee] != 0 { return }
+    parts = u32[](cap: 4)
+    cur = callee
+    while cur != parser.NO_NODE && ctx.ast.kind[cur] == parser.NK_MEMBER && ctx.ast.c[cur] == 0 {
+      parts.push(ctx.ast.b[cur])
+      cur = ctx.ast.a[cur]
+    }
+    if (cur == parser.NO_NODE || ctx.ast.kind[cur] != parser.NK_IDENT) { return }
+    if (ctx.sc.resKind[cur] != scope.RES_GLOBAL || ctx.sc.resSlot[cur] != scope.GLOB_TOOLS) { return }
+    if parts.len == 0 { return }
+    sb = str.builder(cap: 32)
+    i = parts.len - 1
+    while i >= 0 {
+      if i < parts.len - 1 { sb.push(".") }
+      sb.push(ctx.ast.getName(parts[i]))
+      i -= 1
+    }
+    tName = sb.str()
+    // Deduplicate against already recorded tool names
+    for j in 0..ctx.toolSynIds.len {
+      if getSynStr(ctx, ctx.toolSynIds[j] - SYN_STR_BIT) == tName { return }
+    }
+    ctx.toolSynIds.push(addSynStr(ctx, tName))
+  }
+
+  fn emitCallExpr(ctx: CompCtx, callee: int, argsOff: int, argsLen: int, isOpt: int, dst: int, ln: int) {
+    recordStaticToolIfAny(ctx, callee)
+    // Handle `super(...)` constructor invocation
+    if ctx.ast.kind[callee] == parser.NK_SUPER {
+      base = allocRegBlock(ctx, 2 + argsLen)
+      emitABx(ctx, bytecode.OP_NEW_CLASS, base, HELPER_GET_SUPER_CTOR, ln)
+      emitABC(ctx, bytecode.OP_MOV, base + 1, 0, 0, ln) // this = R[0]
+      for i in 0..argsLen {
+        emitExpr(ctx, ctx.ast.children[argsOff + i], base + 2 + i)
+      }
+      emitABC(ctx, bytecode.OP_CALL_METHOD, base, argsLen, 0, ln)
+      if base != dst { emitABC(ctx, bytecode.OP_MOV, dst, base, 0, ln) }
+      return
+    }
+    // Handle `super.method(...)`
+    if ctx.ast.kind[callee] == parser.NK_MEMBER && ctx.ast.a[callee] != parser.NO_NODE && ctx.ast.kind[ctx.ast.a[callee]] == parser.NK_SUPER && ctx.ast.c[callee] == 0 {
+      base = allocRegBlock(ctx, 2 + argsLen)
+      ic = allocIc(ctx, ctx.ast.b[callee])
+      emitABC(ctx, bytecode.OP_SUPER_GET, base, 0, ic, ln)
+      emitABC(ctx, bytecode.OP_MOV, base + 1, 0, 0, ln) // this = R[0]
+      for i in 0..argsLen {
+        emitExpr(ctx, ctx.ast.children[argsOff + i], base + 2 + i)
+      }
+      emitABC(ctx, bytecode.OP_CALL_METHOD, base, argsLen, 0, ln)
+      if base != dst { emitABC(ctx, bytecode.OP_MOV, dst, base, 0, ln) }
+      return
+    }
+    // Check for spread arguments
+    hasSpread = false
+    for i in 0..argsLen {
+      if ctx.ast.kind[ctx.ast.children[argsOff + i]] == parser.NK_SPREAD {
+        hasSpread = true
+        break
+      }
+    }
+
+    if hasSpread {
+      fnR = allocReg(ctx)
+      thisR = allocReg(ctx)
+      argArrR = allocReg(ctx)
+      if ctx.ast.kind[callee] == parser.NK_MEMBER {
+        emitExpr(ctx, ctx.ast.a[callee], thisR)
+        if ctx.ast.c[callee] == 1 {
+          kR = allocReg(ctx)
+          emitExpr(ctx, ctx.ast.b[callee], kR)
+          emitABC(ctx, bytecode.OP_GET_ELEM, fnR, thisR, kR, ln)
+        } else {
+          ic = allocIc(ctx, ctx.ast.b[callee])
+          emitABC(ctx, bytecode.OP_GET_PROP_IC, fnR, thisR, ic, ln)
+        }
+      } else {
+        emitExpr(ctx, callee, fnR)
+        emitABC(ctx, bytecode.OP_LOAD_PRIM, thisR, val.PRIM_UNDEFINED, 0, ln)
+      }
+      emitABC(ctx, bytecode.OP_NEW_ARRAY, argArrR, argsLen + 2, 0, ln)
+      for i in 0..argsLen {
+        an = ctx.ast.children[argsOff + i]
+        pBase = allocRegBlock(ctx, 2)
+        emitABC(ctx, bytecode.OP_MOV, pBase, argArrR, 0, ln)
+        if ctx.ast.kind[an] == parser.NK_SPREAD {
+          emitExpr(ctx, ctx.ast.a[an], pBase + 1)
+          emitABx(ctx, bytecode.OP_NEW_CLASS, pBase, HELPER_SPREAD_ARR, ln)
+        } else {
+          emitExpr(ctx, an, pBase + 1)
+          emitABx(ctx, bytecode.OP_NEW_CLASS, pBase, HELPER_ARR_PUSH, ln)
+        }
+        ctx.st[ST_REG_TOP] = argArrR + 1
+      }
+      emitABC(ctx, bytecode.OP_CALL_SPREAD, fnR, thisR, argArrR, ln)
+      if fnR != dst { emitABC(ctx, bytecode.OP_MOV, dst, fnR, 0, ln) }
+      return
+    }
+
+    if ctx.ast.kind[callee] == parser.NK_MEMBER {
+      // Method call: R[base] = fn, R[base+1] = this, R[base+2..base+1+argsLen] = args
+      base = allocRegBlock(ctx, 2 + argsLen)
+      emitExpr(ctx, ctx.ast.a[callee], base + 1)
+      isMemOpt = ctx.ast.d[callee] == 1
+      nullJ1 = NO_PATCH
+      nullJ2 = NO_PATCH
+      if isMemOpt {
+        nullJ1 = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, base + 1, ln)
+      }
+      if ctx.ast.c[callee] == 1 {
+        kR = allocReg(ctx)
+        emitExpr(ctx, ctx.ast.b[callee], kR)
+        emitABC(ctx, bytecode.OP_GET_ELEM, base, base + 1, kR, ln)
+      } else {
+        ic = allocIc(ctx, ctx.ast.b[callee])
+        emitABC(ctx, bytecode.OP_GET_PROP_IC, base, base + 1, ic, ln)
+      }
+      if isOpt == 1 {
+        nullJ2 = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, base, ln)
+      }
+      for i in 0..argsLen {
+        emitExpr(ctx, ctx.ast.children[argsOff + i], base + 2 + i)
+      }
+      emitABC(ctx, bytecode.OP_CALL_METHOD, base, argsLen, 0, ln)
+      if base != dst { emitABC(ctx, bytecode.OP_MOV, dst, base, 0, ln) }
+      if isMemOpt || isOpt == 1 {
+        doneJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+        if nullJ1 != NO_PATCH { patchJump(ctx, nullJ1, curPc(ctx)) }
+        if nullJ2 != NO_PATCH { patchJump(ctx, nullJ2, curPc(ctx)) }
+        emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_UNDEFINED, 0, ln)
+        patchJump(ctx, doneJ, curPc(ctx))
+      }
+    } else {
+      // Regular call: R[base] = fn, R[base+1..base+argsLen] = args
+      base = allocRegBlock(ctx, 1 + argsLen)
+      emitExpr(ctx, callee, base)
+      nullJ = NO_PATCH
+      if isOpt == 1 {
+        nullJ = emitJump(ctx, bytecode.OP_JMP_IF_NULLISH, base, ln)
+      }
+      for i in 0..argsLen {
+        emitExpr(ctx, ctx.ast.children[argsOff + i], base + 1 + i)
+      }
+      emitABC(ctx, bytecode.OP_CALL, base, argsLen, 0, ln)
+      if base != dst { emitABC(ctx, bytecode.OP_MOV, dst, base, 0, ln) }
+      if nullJ != NO_PATCH {
+        doneJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+        patchJump(ctx, nullJ, curPc(ctx))
+        emitABC(ctx, bytecode.OP_LOAD_PRIM, dst, val.PRIM_UNDEFINED, 0, ln)
+        patchJump(ctx, doneJ, curPc(ctx))
+      }
+    }
+  }
+
+  // ==========================================================================
+  // Statement Compiler
+  // ==========================================================================
+  fn emitHoistedFuncs(ctx: CompCtx, off: int, length: int) {
+    for i in 0..length {
+      st = ctx.ast.children[off + i]
+      if (st == parser.NO_NODE) { continue }
+      if ctx.ast.kind[st] == parser.NK_FUNC_DECL {
+        fid = ctx.sc.nodeFnId[st]
+        slot = ctx.sc.resSlot[st]
+        emitABx(ctx, bytecode.OP_NEW_CLOSURE, slot, fid, ctx.ast.line[st])
+      }
+    }
+  }
+
+  fn emitReturn(ctx: CompCtx, valReg: int, ln: int) {
+    // If inside a try/catch with a finally block, route return through the innermost finally!
+    fd = ctx.st[ST_FIN_DEPTH]
+    if fd > 0 {
+      idx = fd - 1
+      kReg = ctx.finKindReg[idx]
+      vReg = ctx.finValReg[idx]
+      emitAsBx(ctx, bytecode.OP_LOAD_SMI, kReg, 1, ln) // 1 = abrupt return
+      if vReg != valReg { emitABC(ctx, bytecode.OP_MOV, vReg, valReg, 0, ln) }
+      rj = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+      ctx.finRetHead[idx] = pushPatch(ctx, ctx.finRetHead[idx], rj)
+      return
+    }
+    if ctx.sc.fnHasCaptured[ctx.st[ST_CUR_FN]] == 1 {
+      emitABC(ctx, bytecode.OP_CLOSE_UPVAL, 0, 0, 0, ln)
+    }
+    emitABC(ctx, bytecode.OP_RETURN, valReg, 0, 0, ln)
+  }
+
+  fn emitStmt(ctx: CompCtx, nodeId: int) {
+    if (nodeId == parser.NO_NODE || ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { return }
+    k = ctx.ast.kind[nodeId]
+    a = ctx.ast.a[nodeId]
+    b = ctx.ast.b[nodeId]
+    c = ctx.ast.c[nodeId]
+    d = ctx.ast.d[nodeId]
+    ln = ctx.ast.line[nodeId]
+    savedTop = ctx.st[ST_REG_TOP]
+
+    match k {
+      2 => { // NK_BLOCK
+        emitHoistedFuncs(ctx, a, b)
+        for i in 0..b {
+          emitStmt(ctx, ctx.ast.children[a + i])
+        }
+      }
+      3 | 19 => {} // NK_EMPTY / NK_FUNC_DECL (already hoisted)
+      4 => { // NK_EXPR_STMT
+        tmp = allocReg(ctx)
+        emitExpr(ctx, a, tmp)
+      }
+      5 => { // NK_VAR_DECL
+        if d != parser.NO_NODE {
+          rhsR = allocReg(ctx)
+          emitExpr(ctx, c, rhsR)
+          emitDestructure(ctx, d, rhsR, ln)
+        } else {
+          slot = ctx.sc.resSlot[nodeId]
+          if c != parser.NO_NODE {
+            emitExpr(ctx, c, slot)
+          } else if a != parser.VAR_VAR {
+            emitABC(ctx, bytecode.OP_LOAD_PRIM, slot, val.PRIM_UNDEFINED, 0, ln)
+          }
+        }
+      }
+      6 => { // NK_IF
+        condR = allocReg(ctx)
+        emitExpr(ctx, a, condR)
+        elseJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
+        ctx.st[ST_REG_TOP] = savedTop
+        emitStmt(ctx, b)
+        if c != parser.NO_NODE {
+          endJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+          patchJump(ctx, elseJ, curPc(ctx))
+          emitStmt(ctx, c)
+          patchJump(ctx, endJ, curPc(ctx))
+        } else {
+          patchJump(ctx, elseJ, curPc(ctx))
+        }
+      }
+      7 => { // NK_WHILE
+        ld = pushLoop(ctx, 0)
+        startPc = curPc(ctx)
+        condR = allocReg(ctx)
+        emitExpr(ctx, a, condR)
+        exitJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
+        ctx.st[ST_REG_TOP] = savedTop
+        emitStmt(ctx, b)
+        patchList(ctx, ctx.loopContHead[ld], startPc)
+        backJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+        patchJump(ctx, backJ, startPc)
+        endPc = curPc(ctx)
+        patchJump(ctx, exitJ, endPc)
+        patchList(ctx, ctx.loopBreakHead[ld], endPc)
+        ctx.st[ST_LOOP_DEPTH] = ld
+      }
+      8 => { // NK_DO_WHILE
+        ld = pushLoop(ctx, 0)
+        startPc = curPc(ctx)
+        emitStmt(ctx, a)
+        contPc = curPc(ctx)
+        patchList(ctx, ctx.loopContHead[ld], contPc)
+        condR = allocReg(ctx)
+        emitExpr(ctx, b, condR)
+        backJ = emitJump(ctx, bytecode.OP_JMP_IF_TRUE, condR, ln)
+        patchJump(ctx, backJ, startPc)
+        endPc = curPc(ctx)
+        patchList(ctx, ctx.loopBreakHead[ld], endPc)
+        ctx.st[ST_LOOP_DEPTH] = ld
+      }
+      9 => { // NK_FOR
+        if a != parser.NO_NODE {
+          if ctx.ast.kind[a] == parser.NK_VAR_DECL || ctx.ast.kind[a] == parser.NK_BLOCK {
+            emitStmt(ctx, a)
+          } else {
+            tmp = allocReg(ctx)
+            emitExpr(ctx, a, tmp)
+            ctx.st[ST_REG_TOP] = savedTop
+          }
+        }
+        ld = pushLoop(ctx, 0)
+        condPc = curPc(ctx)
+        exitJ = NO_PATCH
+        if b != parser.NO_NODE {
+          condR = allocReg(ctx)
+          emitExpr(ctx, b, condR)
+          exitJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
+          ctx.st[ST_REG_TOP] = savedTop
+        }
+        emitStmt(ctx, d)
+        updPc = curPc(ctx)
+        patchList(ctx, ctx.loopContHead[ld], updPc)
+        if c != parser.NO_NODE {
+          tmp = allocReg(ctx)
+          emitExpr(ctx, c, tmp)
+          ctx.st[ST_REG_TOP] = savedTop
+        }
+        backJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+        patchJump(ctx, backJ, condPc)
+        endPc = curPc(ctx)
+        if exitJ != NO_PATCH { patchJump(ctx, exitJ, endPc) }
+        patchList(ctx, ctx.loopBreakHead[ld], endPc)
+        ctx.st[ST_LOOP_DEPTH] = ld
+      }
+      10 | 11 => { // NK_FOR_OF / NK_FOR_IN
+        isForIn = k == parser.NK_FOR_IN
+        iterSrcR = allocReg(ctx)
+        iterR = allocReg(ctx)
+        doneR = allocReg(ctx)
+        emitExpr(ctx, c, iterSrcR)
+        emitABC(ctx, bytecode.OP_ITER_INIT, iterR, iterSrcR, isForIn ? 1 : 0, ln)
+        ld = pushLoop(ctx, 0)
+        loopTop = curPc(ctx)
+        slot = ctx.sc.resSlot[nodeId]
+        emitABC(ctx, bytecode.OP_ITER_NEXT, slot, iterR, doneR, ln)
+        exitJ = emitJump(ctx, bytecode.OP_JMP_IF_TRUE, doneR, ln)
+        emitStmt(ctx, d)
+        patchList(ctx, ctx.loopContHead[ld], loopTop)
+        backJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+        patchJump(ctx, backJ, loopTop)
+        endPc = curPc(ctx)
+        patchJump(ctx, exitJ, endPc)
+        patchList(ctx, ctx.loopBreakHead[ld], endPc)
+        ctx.st[ST_LOOP_DEPTH] = ld
+      }
+      12 => { // NK_RETURN
+        retR = allocReg(ctx)
+        if a != parser.NO_NODE {
+          emitExpr(ctx, a, retR)
+        } else {
+          emitABC(ctx, bytecode.OP_LOAD_PRIM, retR, val.PRIM_UNDEFINED, 0, ln)
+        }
+        emitReturn(ctx, retR, ln)
+      }
+      13 => { // NK_BREAK
+        ld = ctx.st[ST_LOOP_DEPTH]
+        if ld == 0 {
+          failComp(ctx, parser.ERR_SYNTAX, "Illegal break statement", nodeId)
+        } else {
+          bj = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+          ctx.loopBreakHead[ld - 1] = pushPatch(ctx, ctx.loopBreakHead[ld - 1], bj)
+        }
+      }
+      14 => { // NK_CONTINUE
+        ld = ctx.st[ST_LOOP_DEPTH]
+        target = ld - 1
+        while target >= 0 && ctx.loopIsSwitch[target] == 1 {
+          target -= 1
+        }
+        if target < 0 {
+          failComp(ctx, parser.ERR_SYNTAX, "Illegal continue statement", nodeId)
+        } else {
+          cj = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+          ctx.loopContHead[target] = pushPatch(ctx, ctx.loopContHead[target], cj)
+        }
+      }
+      15 => { // NK_THROW
+        errR = allocReg(ctx)
+        emitExpr(ctx, a, errR)
+        emitABC(ctx, bytecode.OP_THROW, errR, 0, 0, ln)
+      }
+      16 => { // NK_TRY
+        emitTryStmt(ctx, nodeId, a, b, c, d, ln)
+      }
+      17 => { // NK_SWITCH
+        discR = allocReg(ctx)
+        testR = allocReg(ctx)
+        eqR = allocReg(ctx)
+        emitExpr(ctx, a, discR)
+        ld = pushLoop(ctx, 1)
+        caseJumps = u32[c]
+        defaultIdx = -1
+        for i in 0..c {
+          cn = ctx.ast.children[b + i]
+          te = ctx.ast.a[cn]
+          if te == parser.NO_NODE {
+            defaultIdx = i
+            caseJumps[i] = NO_PATCH
+          } else {
+            emitExpr(ctx, te, testR)
+            emitABC(ctx, bytecode.OP_EQ_STRICT, eqR, discR, testR, ln)
+            caseJumps[i] = emitJump(ctx, bytecode.OP_JMP_IF_TRUE, eqR, ln)
+          }
+        }
+        defJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+        for i in 0..c {
+          cn = ctx.ast.children[b + i]
+          bodyPc = curPc(ctx)
+          if i == defaultIdx {
+            patchJump(ctx, defJ, bodyPc)
+          } else {
+            patchJump(ctx, caseJumps[i], bodyPc)
+          }
+          sOff = ctx.ast.b[cn]
+          sLen = ctx.ast.c[cn]
+          for j in 0..sLen {
+            emitStmt(ctx, ctx.ast.children[sOff + j])
+          }
+        }
+        endPc = curPc(ctx)
+        if defaultIdx < 0 { patchJump(ctx, defJ, endPc) }
+        patchList(ctx, ctx.loopBreakHead[ld], endPc)
+        ctx.st[ST_LOOP_DEPTH] = ld
+      }
+      22 => { // NK_ENUM_DECL -> lowered to frozen constant object (SPEC Section 2.3.3)
+        slot = ctx.sc.resSlot[nodeId]
+        emitABx(ctx, bytecode.OP_NEW_OBJECT, slot, shape.SHAPE_ROOT, ln)
+        vR = allocReg(ctx)
+        for i in 0..c {
+          pr = ctx.ast.children[b + i]
+          emitExpr(ctx, ctx.ast.c[pr], vR)
+          ic = allocIc(ctx, ctx.ast.a[pr])
+          emitABC(ctx, bytecode.OP_SET_PROP_IC, slot, vR, ic, ln)
+        }
+        emitABx(ctx, bytecode.OP_NEW_CLASS, slot, HELPER_FREEZE_OBJ, ln)
+      }
+      21 => { // NK_CLASS_DECL -> constructor closure + prototype methods + optional extends
+        slot = ctx.sc.resSlot[nodeId]
+        // Find constructor method (marked d == 1 on NK_PROP_INIT)
+        ctorFnId = -1
+        for i in 0..d {
+          mp = ctx.ast.children[c + i]
+          if ctx.ast.d[mp] == 1 {
+            ctorFnId = ctx.sc.nodeFnId[ctx.ast.c[mp]]
+            break
+          }
+        }
+        protoR = allocReg(ctx)
+        emitABx(ctx, bytecode.OP_NEW_OBJECT, protoR, shape.SHAPE_ROOT, ln)
+        supR = allocReg(ctx)
+        if b != parser.NO_NODE {
+          supProtoR = allocReg(ctx)
+          emitExpr(ctx, b, supR)
+          pIc = allocIc(ctx, addSynStr(ctx, "prototype"))
+          emitABC(ctx, bytecode.OP_GET_PROP_IC, supProtoR, supR, pIc, ln)
+          iBase = allocRegBlock(ctx, 2)
+          emitABC(ctx, bytecode.OP_MOV, iBase, protoR, 0, ln)
+          emitABC(ctx, bytecode.OP_MOV, iBase + 1, supProtoR, 0, ln)
+          emitABx(ctx, bytecode.OP_NEW_CLASS, iBase, HELPER_OBJ_INHERIT, ln)
+          if ctorFnId < 0 {
+            // Derived class without explicit constructor clones superclass constructor closure
+            dBase = allocRegBlock(ctx, 2)
+            emitABC(ctx, bytecode.OP_MOV, dBase + 1, supR, 0, ln)
+            emitABx(ctx, bytecode.OP_NEW_CLASS, dBase, HELPER_DERIVED_CTOR, ln)
+            emitABC(ctx, bytecode.OP_MOV, slot, dBase, 0, ln)
+          }
+        }
+        if ctorFnId >= 0 {
+          emitABx(ctx, bytecode.OP_NEW_CLOSURE, slot, ctorFnId, ln)
+        }
+        if b != parser.NO_NODE {
+          scBase = allocRegBlock(ctx, 2)
+          emitABC(ctx, bytecode.OP_MOV, scBase, slot, 0, ln)
+          emitABC(ctx, bytecode.OP_MOV, scBase + 1, supR, 0, ln)
+          emitABx(ctx, bytecode.OP_NEW_CLASS, scBase, HELPER_SET_SUPER_CTOR, ln)
+        }
+        // Attach methods, static members, and getters/setters
+        mR = allocReg(ctx)
+        for i in 0..d {
+          mp = ctx.ast.children[c + i]
+          if ctx.ast.d[mp] == 0 {
+            mFl = ctx.ast.flags[mp]
+            isStat = mFl.and(parser.NF_STATIC) != 0
+            targetR = isStat ? slot : protoR
+            valN = ctx.ast.c[mp]
+            if ctx.ast.kind[valN] == parser.NK_FUNC_EXPR {
+              mFnId = ctx.sc.nodeFnId[valN]
+              emitABx(ctx, bytecode.OP_NEW_CLOSURE, mR, mFnId, ln)
+            } else {
+              emitExpr(ctx, valN, mR)
+            }
+            if mFl.and(parser.NF_GETTER) != 0 || mFl.and(parser.NF_SETTER) != 0 {
+              aBase = allocRegBlock(ctx, 3)
+              emitABC(ctx, bytecode.OP_MOV, aBase, targetR, 0, ln)
+              emitLoadStrName(ctx, aBase + 1, ctx.ast.a[mp], ln)
+              emitABC(ctx, bytecode.OP_MOV, aBase + 2, mR, 0, ln)
+              hOp = mFl.and(parser.NF_GETTER) != 0 ? HELPER_DEFINE_GETTER : HELPER_DEFINE_SETTER
+              emitABx(ctx, bytecode.OP_NEW_CLASS, aBase, hOp, ln)
+            } else {
+              ic = allocIc(ctx, ctx.ast.a[mp])
+              emitABC(ctx, bytecode.OP_SET_PROP_IC, targetR, mR, ic, ln)
+            }
+          }
+        }
+        // Attach protoR as constructor's .prototype via HELPER_SET_FN_PROTO
+        fBase = allocRegBlock(ctx, 2)
+        emitABC(ctx, bytecode.OP_MOV, fBase, slot, 0, ln)
+        emitABC(ctx, bytecode.OP_MOV, fBase + 1, protoR, 0, ln)
+        emitABx(ctx, bytecode.OP_NEW_CLASS, fBase, HELPER_SET_FN_PROTO, ln)
+      }
+      _ => {}
+    }
+
+    ctx.st[ST_REG_TOP] = savedTop
+  }
+
+  fn emitTryStmt(ctx: CompCtx, nodeId: int, tryBlk: int, catchName: int, catchBlk: int, finBlk: int, ln: int) {
+    hasCatch = catchBlk != parser.NO_NODE
+    hasFin = finBlk != parser.NO_NODE
+
+    if !hasFin {
+      // Simple try { ... } catch (e) { ... }
+      tryStart = curPc(ctx)
+      emitStmt(ctx, tryBlk)
+      tryEnd = curPc(ctx)
+      skipCatchJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+      catchPc = curPc(ctx)
+      catchReg = catchName != parser.NO_NODE ? ctx.sc.resSlot[nodeId] : allocReg(ctx)
+      if tryEnd > tryStart {
+        ctx.exTryStart.push(tryStart)
+        ctx.exTryEnd.push(tryEnd)
+        ctx.exCatchPc.push(catchPc)
+        ctx.exCatchReg.push(catchReg)
+      }
+      emitStmt(ctx, catchBlk)
+      patchJump(ctx, skipCatchJ, curPc(ctx))
+      return
+    }
+
+    // Full try [catch] finally with abrupt completion registers (abruptKind: 0=norm, 1=return, 2=throw)
+    kReg = allocReg(ctx)
+    vReg = allocReg(ctx)
+    emitAsBx(ctx, bytecode.OP_LOAD_SMI, kReg, 0, ln)
+    emitABC(ctx, bytecode.OP_LOAD_PRIM, vReg, val.PRIM_UNDEFINED, 0, ln)
+
+    fd = ctx.st[ST_FIN_DEPTH]
+    if fd < ctx.finKindReg.len {
+      ctx.finKindReg[fd] = kReg
+      ctx.finValReg[fd] = vReg
+      ctx.finRetHead[fd] = NO_PATCH
+    } else {
+      ctx.finKindReg.push(kReg)
+      ctx.finValReg.push(vReg)
+      ctx.finRetHead.push(NO_PATCH)
+    }
+    ctx.st[ST_FIN_DEPTH] = fd + 1
+
+    outerStart = curPc(ctx)
+    if hasCatch {
+      tryStart = curPc(ctx)
+      emitStmt(ctx, tryBlk)
+      tryEnd = curPc(ctx)
+      toFinFromTry = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+      catchPc = curPc(ctx)
+      catchReg = catchName != parser.NO_NODE ? ctx.sc.resSlot[nodeId] : allocReg(ctx)
+      if tryEnd > tryStart {
+        ctx.exTryStart.push(tryStart)
+        ctx.exTryEnd.push(tryEnd)
+        ctx.exCatchPc.push(catchPc)
+        ctx.exCatchReg.push(catchReg)
+      }
+      emitStmt(ctx, catchBlk)
+      patchJump(ctx, toFinFromTry, curPc(ctx))
+    } else {
+      emitStmt(ctx, tryBlk)
+    }
+    outerEnd = curPc(ctx)
+    normalToFinJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+
+    // Uncaught exception handler feeding finally with abruptKind = 2
+    throwCatchPc = curPc(ctx)
+    if outerEnd > outerStart {
+      ctx.exTryStart.push(outerStart)
+      ctx.exTryEnd.push(outerEnd)
+      ctx.exCatchPc.push(throwCatchPc)
+      ctx.exCatchReg.push(vReg)
+    }
+    emitAsBx(ctx, bytecode.OP_LOAD_SMI, kReg, 2, ln)
+
+    // Pop finally depth BEFORE emitting finally body so return/throw inside finally overrides!
+    ctx.st[ST_FIN_DEPTH] = fd
+    finPc = curPc(ctx)
+    patchJump(ctx, normalToFinJ, finPc)
+    patchList(ctx, ctx.finRetHead[fd], finPc)
+
+    emitStmt(ctx, finBlk)
+
+    // Resume pending abrupt completion if finally fell through normally
+    c1 = allocReg(ctx)
+    eq1 = allocReg(ctx)
+    emitAsBx(ctx, bytecode.OP_LOAD_SMI, c1, 1, ln)
+    emitABC(ctx, bytecode.OP_EQ_STRICT, eq1, kReg, c1, ln)
+    notRetJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, eq1, ln)
+    emitReturn(ctx, vReg, ln)
+    patchJump(ctx, notRetJ, curPc(ctx))
+
+    emitAsBx(ctx, bytecode.OP_LOAD_SMI, c1, 2, ln)
+    emitABC(ctx, bytecode.OP_EQ_STRICT, eq1, kReg, c1, ln)
+    notThrowJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, eq1, ln)
+    emitABC(ctx, bytecode.OP_THROW, vReg, 0, 0, ln)
+    patchJump(ctx, notThrowJ, curPc(ctx))
+  }
+
+  fn compileFunction(ctx: CompCtx, fid: int) {
+    astNode = ctx.sc.fnAstNode[fid]
+    fnLocals = ctx.sc.fnLocalCount[fid]
+    isArrow = ctx.sc.fnIsArrow[fid]
+    ctx.st[ST_CUR_FN] = fid
+    ctx.st[ST_REG_TOP] = fnLocals > 0 ? fnLocals : 1
+    ctx.st[ST_MAX_REGS] = ctx.st[ST_REG_TOP]
+    ctx.st[ST_FN_CODE_OFF] = ctx.code.len
+    ctx.st[ST_FN_EX_OFF] = ctx.exTryStart.len
+    ctx.st[ST_LOOP_DEPTH] = 0
+    ctx.st[ST_FIN_DEPTH] = 0
+
+    k = ctx.ast.kind[astNode]
+    ln = ctx.ast.line[astNode]
+    hasRest = 0
+    restSlot = 0
+    numFixedParams = ctx.sc.fnParamCount[fid]
+
+    // Emit default parameter initializers and detect rest param
+    pOff = 0
+    pLen = 0
+    bodyNode = parser.NO_NODE
+    isExprBody = 0
+
+    if k == parser.NK_PROGRAM {
+      // Top-level script
+      pLen = 0
+    } else if k == parser.NK_FUNC_DECL || k == parser.NK_FUNC_EXPR {
+      pOff = ctx.ast.b[astNode]
+      pLen = ctx.ast.c[astNode]
+      bodyNode = ctx.ast.d[astNode]
+    } else if k == parser.NK_ARROW_FN {
+      pOff = ctx.ast.a[astNode]
+      pLen = ctx.ast.b[astNode]
+      bodyNode = ctx.ast.c[astNode]
+      isExprBody = ctx.ast.d[astNode]
+    }
+
+    for i in 0..pLen {
+      pNode = ctx.ast.children[pOff + i]
+      pSlot = ctx.sc.resSlot[pNode]
+      if ctx.ast.c[pNode] == 1 {
+        hasRest = 1
+        restSlot = pSlot
+        numFixedParams = i
+      } else {
+        defE = ctx.ast.b[pNode]
+        if defE != parser.NO_NODE {
+          savedTop = ctx.st[ST_REG_TOP]
+          uR = allocReg(ctx)
+          eqR = allocReg(ctx)
+          emitABC(ctx, bytecode.OP_LOAD_PRIM, uR, val.PRIM_UNDEFINED, 0, ln)
+          emitABC(ctx, bytecode.OP_EQ_STRICT, eqR, pSlot, uR, ln)
+          skipJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, eqR, ln)
+          emitExpr(ctx, defE, pSlot)
+          patchJump(ctx, skipJ, curPc(ctx))
+          ctx.st[ST_REG_TOP] = savedTop
+        }
+      }
+    }
+
+    // Named function expression self-binding
+    if k == parser.NK_FUNC_EXPR && ctx.ast.a[astNode] != parser.NO_NODE {
+      selfSlot = ctx.sc.resSlot[astNode]
+      emitABx(ctx, bytecode.OP_NEW_CLOSURE, selfSlot, fid, ln)
+    }
+
+    // Emit body
+    if k == parser.NK_PROGRAM {
+      pOffProg = ctx.ast.a[astNode]
+      pLenProg = ctx.ast.b[astNode]
+      emitHoistedFuncs(ctx, pOffProg, pLenProg)
+      for i in 0..pLenProg {
+        emitStmt(ctx, ctx.ast.children[pOffProg + i])
+      }
+      // Implicit `return undefined` at end of program
+      retR = allocReg(ctx)
+      emitABC(ctx, bytecode.OP_LOAD_PRIM, retR, val.PRIM_UNDEFINED, 0, ln)
+      emitReturn(ctx, retR, ln)
+    } else if isExprBody == 1 {
+      retR = allocReg(ctx)
+      emitExpr(ctx, bodyNode, retR)
+      emitReturn(ctx, retR, ln)
+    } else {
+      bOff = ctx.ast.a[bodyNode]
+      bLen = ctx.ast.b[bodyNode]
+      emitHoistedFuncs(ctx, bOff, bLen)
+      for i in 0..bLen {
+        emitStmt(ctx, ctx.ast.children[bOff + i])
+      }
+      retR = allocReg(ctx)
+      emitABC(ctx, bytecode.OP_LOAD_PRIM, retR, val.PRIM_UNDEFINED, 0, ln)
+      emitReturn(ctx, retR, ln)
+    }
+
+    ctx.fnCodeOff.push(ctx.st[ST_FN_CODE_OFF])
+    ctx.fnCodeLen.push(ctx.code.len - ctx.st[ST_FN_CODE_OFF])
+    ctx.fnNumRegs.push(ctx.st[ST_MAX_REGS])
+    ctx.fnNumParams.push(numFixedParams)
+    ctx.fnIsArrow.push(isArrow)
+    ctx.fnIsAsync.push(ctx.sc.fnIsAsync[fid])
+    ctx.fnIsGen.push(ctx.sc.fnIsGen[fid])
+    ctx.fnHasRest.push(hasRest)
+    ctx.fnRestSlot.push(restSlot)
+    ctx.fnUpvalOff.push(ctx.sc.fnUpvalOff[fid])
+    ctx.fnUpvalCount.push(ctx.sc.fnUpvalCount[fid])
+    ctx.fnExOff.push(ctx.st[ST_FN_EX_OFF])
+    ctx.fnExLen.push(ctx.exTryStart.len - ctx.st[ST_FN_EX_OFF])
+  }
+
+  pure fn getSynStr(ctx: CompCtx, synIdx: int): str {
+    off = ctx.synStrOff[synIdx]
+    ln = ctx.synStrLen[synIdx]
+    if ln == 0 { return "" }
+    sb = str.builder(cap: ln)
+    for i in 0..ln { sb.push.byte(ctx.synStrBytes[off + i]) }
+    return sb.str()
+  }
+
+  pure fn bytesToStr(buf: u8[]): str {
+    if buf.len == 0 { return "" }
+    sb = str.builder(cap: buf.len)
+    for i in 0..buf.len { sb.push.byte(buf[i]) }
+    return sb.str()
+  }
+
+  fn compile {
+    if sc.errKind != parser.ERR_NONE {
+      return bytecode.BytecodeModule.makeErr(sc.errKind, sc.errMsg, sc.errLine, sc.errCol)
+    }
+
+    ctx = CompCtx {
+      ast: ast,
+      sc: sc,
+      st: i32[12],
+      errBytes: u8[](cap: 64),
+      code: u32[](cap: 256),
+      codeLine: u32[](cap: 256),
+      constHi: u32[](cap: 64),
+      constLo: u32[](cap: 64),
+      icNameIds: u32[](cap: 64),
+      synStrBytes: u8[](cap: 128),
+      synStrOff: u32[](cap: 16),
+      synStrLen: u32[](cap: 16),
+      fnCodeOff: u32[](cap: 16),
+      fnCodeLen: u32[](cap: 16),
+      fnNumRegs: u32[](cap: 16),
+      fnNumParams: u32[](cap: 16),
+      fnIsArrow: u8[](cap: 16),
+      fnIsAsync: u8[](cap: 16),
+      fnIsGen: u8[](cap: 16),
+      fnHasRest: u8[](cap: 16),
+      fnRestSlot: u32[](cap: 16),
+      fnUpvalOff: u32[](cap: 16),
+      fnUpvalCount: u32[](cap: 16),
+      fnExOff: u32[](cap: 16),
+      fnExLen: u32[](cap: 16),
+      exTryStart: u32[](cap: 16),
+      exTryEnd: u32[](cap: 16),
+      exCatchPc: u32[](cap: 16),
+      exCatchReg: u32[](cap: 16),
+      loopIsSwitch: u8[](cap: 8),
+      loopBreakHead: u32[](cap: 8),
+      loopContHead: u32[](cap: 8),
+      patchPc: u32[](cap: 32),
+      patchNext: u32[](cap: 32),
+      finKindReg: u32[](cap: 4),
+      finValReg: u32[](cap: 4),
+      finRetHead: u32[](cap: 4),
+      toolSynIds: u32[](cap: 8),
+    }
+
+    for fid in 0..sc.fnCount {
+      compileFunction(ctx, fid)
+      if (ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { break }
+    }
+
+    // Materialize all string constants and IC slots into `a` in a single flat pass (100% 3-engine safe!)
+    for i in 0..ctx.constHi.len {
+      if ctx.constHi[i] == val.HI_STR {
+        rawId = ctx.constLo[i]
+        s = rawId >= SYN_STR_BIT ? getSynStr(ctx, rawId - SYN_STR_BIT) : ast.getName(rawId)
+        ctx.constLo[i] = a.internStr(s)
+      }
+    }
+    icBase = a.ics.count
+    for i in 0..ctx.icNameIds.len {
+      rawId = ctx.icNameIds[i]
+      s = rawId >= SYN_STR_BIT ? getSynStr(ctx, rawId - SYN_STR_BIT) : ast.getName(rawId)
+      kh = a.internStr(s)
+      a.allocIcSlot(kh)
+    }
+    // If icBase > 0, no-op for fresh isolate (icBase == 0)
+
+    staticTools = u32[](cap: ctx.toolSynIds.len + 1)
+    for i in 0..ctx.toolSynIds.len {
+      s = getSynStr(ctx, ctx.toolSynIds[i] - SYN_STR_BIT)
+      staticTools.push(a.internStr(s))
+    }
+
+    return bytecode.BytecodeModule.makeFull(
+      ctx.code, ctx.codeLine, ctx.constHi, ctx.constLo,
+      ctx.fnCodeOff, ctx.fnCodeLen, ctx.fnNumRegs, ctx.fnNumParams,
+      ctx.fnIsArrow, ctx.fnIsAsync, ctx.fnIsGen, ctx.fnHasRest, ctx.fnRestSlot,
+      ctx.fnUpvalOff, ctx.fnUpvalCount, ctx.fnExOff, ctx.fnExLen,
+      sc.upvalIsLocal, sc.upvalIndex,
+      ctx.exTryStart, ctx.exTryEnd, ctx.exCatchPc, ctx.exCatchReg,
+      a.ics.count, staticTools, ctx.st[ST_ERR_KIND], bytesToStr(ctx.errBytes), ctx.st[ST_ERR_LINE], ctx.st[ST_ERR_COL]
+    )
+  }
+}

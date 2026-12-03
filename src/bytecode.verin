@@ -1,0 +1,453 @@
+/// Fixed-width 32-bit Register Bytecode ISA (0x00..0x39) and Mandatory Static Bytecode Verifier
+/// implementing SPEC Sections 4.2, 4.3, and 10.
+unit bytecode
+
+interface {
+  // Core Opcode Table (SPEC Section 10.1, 0x00..0x39)
+  const OP_NOP: int = 0            // 0x00 ABC
+  const OP_LOAD_CONST: int = 1     // 0x01 ABx: R[a] = constPool[bx]
+  const OP_LOAD_PRIM: int = 2      // 0x02 ABC: R[a] = prim(b) (0=undef,1=null,2=false,3=true,4=uninit)
+  const OP_LOAD_SMI: int = 3       // 0x03 AsBx: R[a] = mkSmi(sbx)
+  const OP_MOV: int = 4            // 0x04 ABC: R[a] = R[b]
+  const OP_GET_UPVAL: int = 5      // 0x05 ABx: R[a] = upvals[bx].get()
+  const OP_SET_UPVAL: int = 6      // 0x06 ABx: upvals[bx].set(R[a])
+  const OP_CLOSE_UPVAL: int = 7    // 0x07 ABC: close open upvalues >= R[a]
+  const OP_GET_GLOBAL: int = 8     // 0x08 ABx: R[a] = global[bx]
+  const OP_ADD: int = 9            // 0x09 ABC: R[a] = R[b] + R[c]
+  const OP_SUB: int = 10           // 0x0A ABC: R[a] = R[b] - R[c]
+  const OP_MUL: int = 11           // 0x0B ABC: R[a] = R[b] * R[c]
+  const OP_DIV: int = 12           // 0x0C ABC: R[a] = R[b] / R[c]
+  const OP_MOD: int = 13           // 0x0D ABC: R[a] = R[b] % R[c]
+  const OP_POW: int = 14           // 0x0E ABC: R[a] = R[b] ** R[c]
+  const OP_NEG: int = 15           // 0x0F ABC: R[a] = -R[b] (c=0: neg, c=1: unary +, c=2: bnot ~)
+  const OP_BAND: int = 16          // 0x10 ABC: R[a] = R[b] & R[c]
+  const OP_BOR: int = 17           // 0x11 ABC: R[a] = R[b] | R[c]
+  const OP_BXOR: int = 18          // 0x12 ABC: R[a] = R[b] ^ R[c]
+  const OP_SHL: int = 19           // 0x13 ABC: R[a] = R[b] << R[c]
+  const OP_SHR: int = 20           // 0x14 ABC: R[a] = R[b] >> R[c]
+  const OP_USHR: int = 21          // 0x15 ABC: R[a] = R[b] >>> R[c]
+  const OP_NOT: int = 22           // 0x16 ABC: R[a] = !R[b]
+  const OP_TYPEOF: int = 23        // 0x17 ABC: R[a] = typeof R[b] (if c==1, b is global id -> never throws ReferenceError)
+  const OP_EQ_STRICT: int = 24     // 0x18 ABC: R[a] = R[b] === R[c]
+  const OP_EQ_LOOSE: int = 25      // 0x19 ABC: R[a] = R[b] == R[c]
+  const OP_LT: int = 26            // 0x1A ABC: R[a] = R[b] < R[c]
+  const OP_LE: int = 27            // 0x1B ABC: R[a] = R[b] <= R[c]
+  const OP_IN_OP: int = 28         // 0x1C ABC: R[a] = R[b] in R[c]
+  const OP_INSTANCEOF: int = 29    // 0x1D ABC: R[a] = R[b] instanceof R[c]
+  const OP_JMP: int = 30           // 0x1E AsBx: pc += sbx
+  const OP_JMP_IF_FALSE: int = 31  // 0x1F AsBx: if !truthy(R[a]) pc += sbx
+  const OP_JMP_IF_TRUE: int = 32   // 0x20 AsBx: if truthy(R[a]) pc += sbx
+  const OP_JMP_IF_NULLISH: int = 33 // 0x21 AsBx: if nullish(R[a]) pc += sbx
+  const OP_NEW_OBJECT: int = 34    // 0x22 ABx: R[a] = allocObject(shapeHint=bx)
+  const OP_NEW_ARRAY: int = 35     // 0x23 ABC: R[a] = allocArray(cap=b), init c elems from R[a+1..a+c]
+  const OP_NEW_CLOSURE: int = 36   // 0x24 ABx: R[a] = allocClosure(fnId=bx)
+  const OP_GET_PROP_IC: int = 37   // 0x25 ABC: R[a] = getPropIC(R[b], icSlot=c)
+  const OP_SET_PROP_IC: int = 38   // 0x26 ABC: setPropIC(R[a], icSlot=c, R[b])
+  const OP_GET_ELEM: int = 39      // 0x27 ABC: R[a] = getElem(R[b], R[c])
+  const OP_SET_ELEM: int = 40      // 0x28 ABC: setElem(R[a], R[b], R[c])
+  const OP_DEL_PROP: int = 41      // 0x29 ABC: R[a] = delProp(R[b], R[c])
+  const OP_CALL: int = 42          // 0x2A ABC: R[a] = call(R[a], undef, R[a+1..a+b])
+  const OP_CALL_METHOD: int = 43   // 0x2B ABC: R[a] = call(R[a], this=R[a+1], args=R[a+2..a+1+b])
+  const OP_CONSTRUCT: int = 44     // 0x2C ABC: R[a] = construct(R[a], args=R[a+1..a+b])
+  const OP_CALL_SPREAD: int = 45   // 0x2D ABC: R[a] = callWithSpread(R[a], this=R[b], argArr=R[c])
+  const OP_RETURN: int = 46        // 0x2E ABC: return R[a]
+  const OP_THROW: int = 47         // 0x2F ABC: throw R[a]
+  const OP_AWAIT: int = 48         // 0x30 ABC: suspend on R[a], resume into R[b]
+  const OP_YIELD: int = 49         // 0x31 ABC: yield R[a], next into R[b]
+  const OP_ITER_INIT: int = 50     // 0x32 ABC: R[a] = iterInit(R[b], mode=c: 0=of, 1=in)
+  const OP_ITER_NEXT: int = 51     // 0x33 ABC: advance iter R[b] -> val in R[a], done bool in R[c]
+  const OP_NEW_CLASS: int = 52     // 0x34 ABx: R[a] = buildClass(desc=bx) (or freeze/proto helper)
+  const OP_SUPER_GET: int = 53     // 0x35 ABC: R[a] = getSuperProp(R[b], icSlot=c)
+  const OP_NEW_PROXY: int = 54     // 0x36 ABC: R[a] = allocProxy(target=R[b], handler=R[c])
+  const OP_TOOL_CALL: int = 55     // 0x37 ABx: host tool call bx with args R[a]
+  const OP_ENTER_FINALLY: int = 56 // 0x38 ABx: push finally handler
+  const OP_EXIT_FINALLY: int = 57  // 0x39 ABC: resume pending abrupt completion (a=reg)
+
+  const MAX_OPCODE: int = 57
+  const MAX_REGS_PER_FN: int = 250
+
+  /// Compiled register bytecode module (flat typed slabs, zero pointers).
+  struct BytecodeModule {
+    code: u32[]
+    codeLine: u32[]
+    codeCount: int
+
+    // Constant pool (64-bit NaN-boxed JSVal halves)
+    constHi: u32[]
+    constLo: u32[]
+    constCount: int
+
+    // Function descriptors
+    fnCodeOff: u32[]
+    fnCodeLen: u32[]
+    fnNumRegs: u32[]
+    fnNumParams: u32[]
+    fnIsArrow: u8[]
+    fnIsAsync: u8[]
+    fnIsGen: u8[]
+    fnHasRest: u8[]
+    fnRestSlot: u32[]
+    fnUpvalOff: u32[]
+    fnUpvalCount: u32[]
+    fnExOff: u32[]
+    fnExLen: u32[]
+    fnCount: int
+
+    // Upvalue capture specs
+    uvIsLocal: u8[]
+    uvIndex: u32[]
+    uvCount: int
+
+    // Exception handler table (PCs are relative to fnCodeOff!)
+    exTryStart: u32[]
+    exTryEnd: u32[]
+    exCatchPc: u32[]
+    exCatchReg: u32[]
+    exCount: int
+
+    // IC slot count allocated in Arena
+    icCount: int
+
+    // Static pre-execution tool manifest (SPEC Section 5.2: interned string handles)
+    staticTools: u32[]
+    staticToolCount: int
+
+    errKind: int
+    errMsg: str
+    errLine: int
+    errCol: int
+
+    invariant self.codeCount >= 0
+    invariant self.constCount >= 0
+    invariant self.fnCount >= 0
+
+    /// Construct a compiled BytecodeModule.
+    pure fn make(
+      code: u32[], codeLine: u32[], constHi: u32[], constLo: u32[],
+      fnCodeOff: u32[], fnCodeLen: u32[], fnNumRegs: u32[], fnNumParams: u32[],
+      fnIsArrow: u8[], fnHasRest: u8[], fnRestSlot: u32[],
+      fnUpvalOff: u32[], fnUpvalCount: u32[], fnExOff: u32[], fnExLen: u32[],
+      uvIsLocal: u8[], uvIndex: u32[],
+      exTryStart: u32[], exTryEnd: u32[], exCatchPc: u32[], exCatchReg: u32[],
+      icCount: int, errKind: int, errMsg: str, errLine: int, errCol: int
+    ): BytecodeModule
+    /// Construct a compiled BytecodeModule with async/gen flags and static tool manifest.
+    pure fn makeFull(
+      code: u32[], codeLine: u32[], constHi: u32[], constLo: u32[],
+      fnCodeOff: u32[], fnCodeLen: u32[], fnNumRegs: u32[], fnNumParams: u32[],
+      fnIsArrow: u8[], fnIsAsync: u8[], fnIsGen: u8[], fnHasRest: u8[], fnRestSlot: u32[],
+      fnUpvalOff: u32[], fnUpvalCount: u32[], fnExOff: u32[], fnExLen: u32[],
+      uvIsLocal: u8[], uvIndex: u32[],
+      exTryStart: u32[], exTryEnd: u32[], exCatchPc: u32[], exCatchReg: u32[],
+      icCount: int, staticTools: u32[],
+      errKind: int, errMsg: str, errLine: int, errCol: int
+    ): BytecodeModule
+    /// Construct an error-only BytecodeModule.
+    pure fn makeErr(errKind: int, errMsg: str, errLine: int, errCol: int): BytecodeModule
+  }
+
+  /// Result of mandatory static pre-execution Bytecode Verification.
+  struct VerifyResult {
+    ok: bool
+    message: str
+    fnId: int
+    pc: int
+  }
+
+  // Fixed-width 32-bit instruction encoders & decoders (SPEC Section 10)
+  pure fn encABC(op: int, a: int, b: int, c: int): int
+  pure fn encABx(op: int, a: int, bx: int): int
+  pure fn encAsBx(op: int, a: int, sbx: int): int
+  pure fn decOp(word: int): int
+  pure fn decA(word: int): int
+  pure fn decB(word: int): int
+  pure fn decC(word: int): int
+  pure fn decBx(word: int): int
+  pure fn decSBx(word: int): int
+
+  /// Mandatory static Bytecode Verifier (SPEC Section 4.3).
+  /// Validates opcodes, register bounds, jump targets, table bounds, and exception handlers.
+  pure fn verify(mod: BytecodeModule, globalCount: int): VerifyResult
+}
+
+impl {
+  fn BytecodeModule.make {
+    fc = fnCodeOff.len
+    return BytecodeModule {
+      code: code,
+      codeLine: codeLine,
+      codeCount: code.len,
+      constHi: constHi,
+      constLo: constLo,
+      constCount: constHi.len,
+      fnCodeOff: fnCodeOff,
+      fnCodeLen: fnCodeLen,
+      fnNumRegs: fnNumRegs,
+      fnNumParams: fnNumParams,
+      fnIsArrow: fnIsArrow,
+      fnIsAsync: u8[fc > 0 ? fc : 1],
+      fnIsGen: u8[fc > 0 ? fc : 1],
+      fnHasRest: fnHasRest,
+      fnRestSlot: fnRestSlot,
+      fnUpvalOff: fnUpvalOff,
+      fnUpvalCount: fnUpvalCount,
+      fnExOff: fnExOff,
+      fnExLen: fnExLen,
+      fnCount: fc,
+      uvIsLocal: uvIsLocal,
+      uvIndex: uvIndex,
+      uvCount: uvIsLocal.len,
+      exTryStart: exTryStart,
+      exTryEnd: exTryEnd,
+      exCatchPc: exCatchPc,
+      exCatchReg: exCatchReg,
+      exCount: exTryStart.len,
+      icCount: icCount,
+      staticTools: u32[](cap: 1),
+      staticToolCount: 0,
+      errKind: errKind,
+      errMsg: errMsg,
+      errLine: errLine,
+      errCol: errCol,
+    }
+  }
+
+  fn BytecodeModule.makeFull {
+    return BytecodeModule {
+      code: code,
+      codeLine: codeLine,
+      codeCount: code.len,
+      constHi: constHi,
+      constLo: constLo,
+      constCount: constHi.len,
+      fnCodeOff: fnCodeOff,
+      fnCodeLen: fnCodeLen,
+      fnNumRegs: fnNumRegs,
+      fnNumParams: fnNumParams,
+      fnIsArrow: fnIsArrow,
+      fnIsAsync: fnIsAsync,
+      fnIsGen: fnIsGen,
+      fnHasRest: fnHasRest,
+      fnRestSlot: fnRestSlot,
+      fnUpvalOff: fnUpvalOff,
+      fnUpvalCount: fnUpvalCount,
+      fnExOff: fnExOff,
+      fnExLen: fnExLen,
+      fnCount: fnCodeOff.len,
+      uvIsLocal: uvIsLocal,
+      uvIndex: uvIndex,
+      uvCount: uvIsLocal.len,
+      exTryStart: exTryStart,
+      exTryEnd: exTryEnd,
+      exCatchPc: exCatchPc,
+      exCatchReg: exCatchReg,
+      exCount: exTryStart.len,
+      icCount: icCount,
+      staticTools: staticTools,
+      staticToolCount: staticTools.len,
+      errKind: errKind,
+      errMsg: errMsg,
+      errLine: errLine,
+      errCol: errCol,
+    }
+  }
+
+  fn BytecodeModule.makeErr {
+    return BytecodeModule {
+      code: u32[](cap: 1), codeLine: u32[](cap: 1), codeCount: 0,
+      constHi: u32[](cap: 1), constLo: u32[](cap: 1), constCount: 0,
+      fnCodeOff: u32[](cap: 1), fnCodeLen: u32[](cap: 1), fnNumRegs: u32[](cap: 1),
+      fnNumParams: u32[](cap: 1), fnIsArrow: u8[](cap: 1), fnIsAsync: u8[](cap: 1), fnIsGen: u8[](cap: 1), fnHasRest: u8[](cap: 1),
+      fnRestSlot: u32[](cap: 1), fnUpvalOff: u32[](cap: 1), fnUpvalCount: u32[](cap: 1),
+      fnExOff: u32[](cap: 1), fnExLen: u32[](cap: 1), fnCount: 0,
+      uvIsLocal: u8[](cap: 1), uvIndex: u32[](cap: 1), uvCount: 0,
+      exTryStart: u32[](cap: 1), exTryEnd: u32[](cap: 1), exCatchPc: u32[](cap: 1), exCatchReg: u32[](cap: 1), exCount: 0,
+      icCount: 0, staticTools: u32[](cap: 1), staticToolCount: 0, errKind: errKind, errMsg: errMsg, errLine: errLine, errCol: errCol,
+    }
+  }
+
+  fn encABC {
+    // [31:24]=c, [23:16]=b, [15:8]=a, [7:0]=op (computed in exact unsigned u32 arithmetic!)
+    return op.and(255) + a.and(255) * 256 + b.and(255) * 65536 + c.and(255) * 16777216
+  }
+
+  fn encABx {
+    return op.and(255) + a.and(255) * 256 + bx.and(65535) * 65536
+  }
+
+  fn encAsBx {
+    u16 = sbx < 0 ? (sbx + 65536) : sbx
+    return op.and(255) + a.and(255) * 256 + u16.and(65535) * 65536
+  }
+
+  fn decOp {
+    return word.and(255)
+  }
+
+  fn decA {
+    return word.shr.u(8).and(255)
+  }
+
+  fn decB {
+    return word.shr.u(16).and(255)
+  }
+
+  fn decC {
+    return word.shr.u(24).and(255)
+  }
+
+  fn decBx {
+    return word.shr.u(16).and(65535)
+  }
+
+  fn decSBx {
+    u16 = word.shr.u(16).and(65535)
+    if u16 >= 32768 { return u16 - 65536 }
+    return u16
+  }
+
+  pure fn failVerify(msg: str, fid: int, pc: int): VerifyResult {
+    return VerifyResult { ok: false, message: msg, fnId: fid, pc: pc }
+  }
+
+  fn verify {
+    if mod.fnCount <= 0 {
+      return failVerify("Empty bytecode module", 0, 0)
+    }
+
+    for f in 0..mod.fnCount {
+      cOff = mod.fnCodeOff[f]
+      cLen = mod.fnCodeLen[f]
+      nRegs = mod.fnNumRegs[f]
+      uOff = mod.fnUpvalOff[f]
+      uCnt = mod.fnUpvalCount[f]
+      eOff = mod.fnExOff[f]
+      eLen = mod.fnExLen[f]
+
+      if cOff + cLen > mod.codeCount {
+        return failVerify("Function code slice out of bounds", f, 0)
+      }
+      if nRegs <= 0 || nRegs > MAX_REGS_PER_FN {
+        return failVerify("Function register count out of bounds", f, 0)
+      }
+      if uOff + uCnt > mod.uvCount {
+        return failVerify("Function upvalue table out of bounds", f, 0)
+      }
+      if eOff + eLen > mod.exCount {
+        return failVerify("Function exception table out of bounds", f, 0)
+      }
+
+      // Rule 5: Exception handler ranges [tryStart, tryEnd) and catchPc/catchReg
+      for ei in 0..eLen {
+        idx = eOff + ei
+        ts = mod.exTryStart[idx]
+        te = mod.exTryEnd[idx]
+        cp = mod.exCatchPc[idx]
+        cr = mod.exCatchReg[idx]
+        if ts >= te || te > cLen || cp >= cLen || cr >= nRegs {
+          return failVerify("Invalid exception handler bounds", f, ts)
+        }
+      }
+
+      // Rules 1, 2, 3, 4, 6: Validate every instruction in function f
+      for pc in 0..cLen {
+        w = mod.code[cOff + pc]
+        op = decOp(w)
+        a = decA(w)
+        b = decB(w)
+        c = decC(w)
+        bx = decBx(w)
+        sbx = decSBx(w)
+
+        // Rule 1: Defined opcode
+        if op < 0 || op > MAX_OPCODE {
+          return failVerify("Undefined opcode", f, pc)
+        }
+
+        // Rule 2 & 3 & 4: Opcode-specific register, jump, and table bounds checks
+        match op {
+          0 => {} // NOP
+          1 => { // LOAD_CONST ABx
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+            if bx >= mod.constCount { return failVerify("Constant pool index out of bounds", f, pc) }
+          }
+          2 => { // LOAD_PRIM ABC
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+            if b > 4 { return failVerify("Invalid primitive id", f, pc) }
+          }
+          3 => { // LOAD_SMI AsBx
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+          }
+          4 | 15 | 22 => { // MOV / NEG / NOT
+            if a >= nRegs || b >= nRegs { return failVerify("Register out of bounds", f, pc) }
+          }
+          23 => { // TYPEOF
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+            if c == 0 && b >= nRegs { return failVerify("Register B out of bounds", f, pc) }
+            if c == 1 && b >= globalCount { return failVerify("Global index out of bounds", f, pc) }
+          }
+          5 | 6 => { // GET_UPVAL / SET_UPVAL ABx
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+            if bx >= uCnt { return failVerify("Upvalue index out of bounds", f, pc) }
+          }
+          7 | 46 | 47 | 57 => { // CLOSE_UPVAL / RETURN / THROW / EXIT_FINALLY
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+          }
+          8 => { // GET_GLOBAL ABx
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+            if bx >= globalCount { return failVerify("Global index out of bounds", f, pc) }
+          }
+          9..=14 | 16..=21 | 24..=29 | 39 | 40 | 41 | 45 | 54 => {
+            // 3-register ABC arithmetic / bitwise / compare / elem / del / call_spread / proxy
+            if a >= nRegs || b >= nRegs || c >= nRegs {
+              return failVerify("Register A/B/C out of bounds", f, pc)
+            }
+          }
+          30 => { // JMP AsBx
+            target = pc + 1 + sbx
+            if target < 0 || target >= cLen { return failVerify("Jump target out of bounds", f, pc) }
+          }
+          31 | 32 | 33 => { // JMP_IF_FALSE / JMP_IF_TRUE / JMP_IF_NULLISH AsBx
+            if a >= nRegs { return failVerify("Branch register out of bounds", f, pc) }
+            target = pc + 1 + sbx
+            if target < 0 || target >= cLen { return failVerify("Branch target out of bounds", f, pc) }
+          }
+          34 | 52 => { // NEW_OBJECT / NEW_CLASS ABx
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+          }
+          35 => { // NEW_ARRAY ABC (elems in R[a+1..a+c])
+            if a >= nRegs || a + c >= nRegs { return failVerify("Array init register range out of bounds", f, pc) }
+          }
+          36 => { // NEW_CLOSURE ABx
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+            if bx >= mod.fnCount { return failVerify("Closure fnId out of bounds", f, pc) }
+          }
+          37 | 38 | 53 => { // GET_PROP_IC / SET_PROP_IC / SUPER_GET ABC
+            if a >= nRegs || b >= nRegs { return failVerify("Property IC register out of bounds", f, pc) }
+            if c >= mod.icCount { return failVerify("IC slot out of bounds", f, pc) }
+          }
+          42 | 44 => { // CALL / CONSTRUCT ABC (fn=R[a], args=R[a+1..a+b])
+            if a >= nRegs || a + b >= nRegs { return failVerify("Call argument register range out of bounds", f, pc) }
+          }
+          43 => { // CALL_METHOD ABC (fn=R[a], this=R[a+1], args=R[a+2..a+1+b])
+            if a >= nRegs || a + 1 + b >= nRegs { return failVerify("Method call register range out of bounds", f, pc) }
+          }
+          48 | 49 | 50 => { // AWAIT / YIELD / ITER_INIT
+            if a >= nRegs || b >= nRegs { return failVerify("Register out of bounds", f, pc) }
+          }
+          51 => { // ITER_NEXT ABC
+            if a >= nRegs || b >= nRegs || c >= nRegs { return failVerify("Iterator register out of bounds", f, pc) }
+          }
+          55 | 56 => { // TOOL_CALL / ENTER_FINALLY ABx
+            if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
+          }
+          _ => {
+            return failVerify("Unhandled opcode", f, pc)
+          }
+        }
+      }
+    }
+
+    return VerifyResult { ok: true, message: "", fnId: 0, pc: 0 }
+  }
+}

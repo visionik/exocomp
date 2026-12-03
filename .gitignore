@@ -7,3 +7,6 @@ build/
 *.a
 *.ll
 .DS_Store
+.accretive/*.db-wal
+.accretive/*.db-shm
+.accretive/runs/

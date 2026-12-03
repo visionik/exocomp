@@ -1,0 +1,18 @@
+{
+  "name": "exocomp",
+  "version": "0.1.0",
+  "description": "A safer, native-TypeScript JavaScript runtime built for AI Agent Code Mode, written in Verin",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "test:unit": "node --test test/val.test.ts test/arena-shape.test.ts test/frontend.test.ts",
+    "test:diff": "node --test test/diff.test.ts",
+    "bench": "node experiments/bench.ts",
+    "accretive:check": "node /home/visionik/projects/deftco/accretive/dist/cli.js check ./experiments/accretive.ts --src ./src --base main",
+    "accretive:ledger": "node /home/visionik/projects/deftco/accretive/dist/cli.js ledger ./experiments/accretive.ts --title 'Exocomp Accretive Ledger' --env EXOCOMP_BETS --out ./LEDGER.md"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

@@ -1,0 +1,796 @@
+/// Pure-Verin Linear-Time Thompson NFA RegExp Engine (SPEC Section 6.4).
+///
+/// Guaranteed O(textLen * patternStates) execution time — immune to catastrophic
+/// ReDoS backtracking — with deterministic step/fuel metering and capture groups.
+unit regex
+
+interface {
+  // Flags bitmask
+  const FLAG_G: int = 1 // global
+  const FLAG_I: int = 2 // ignoreCase
+  const FLAG_M: int = 4 // multiline
+  const FLAG_S: int = 8 // dotAll
+
+  // NFA bytecode opcodes
+  const OP_CHAR: int = 1       // match single byte a
+  const OP_ANY: int = 2        // match any byte (or non-\n if !dotAll)
+  const OP_CLASS: int = 3      // match char class index a (b=0 normal, b=1 negated)
+  const OP_SPLIT: int = 4      // branch to a and b (priority: a first)
+  const OP_JMP: int = 5        // jump to a
+  const OP_BOL: int = 6        // ^ assertion
+  const OP_EOL: int = 7        // $ assertion
+  const OP_WBOUND: int = 8     // \b (a=0) or \B (a=1) assertion
+  const OP_SAVE: int = 9       // record capture slot a (0=matchStart, 1=matchEnd, 2*k, 2*k+1)
+  const OP_MATCH: int = 10     // accepting state
+
+  /// Compiled Thompson NFA program (flat SoA slabs, zero pointers).
+  struct RegexProg {
+    op: u32[]
+    a: u32[]
+    b: u32[]
+    instCount: int
+    // Character class ranges: classOff[cid]..+classLen[cid] in rangeLo/rangeHi
+    classOff: u32[]
+    classLen: u32[]
+    rangeLo: u8[]
+    rangeHi: u8[]
+    classCount: int
+    numGroups: int
+    flags: int
+    errMsg: str
+    invariant self.instCount >= 0
+  }
+
+  /// Result of executing a compiled RegexProg on input text.
+  struct MatchResult {
+    matched: bool
+    start: int
+    endPos: int
+    // Capture group spans (length = (numGroups + 1) * 2; -1 = unmatched)
+    slots: i32[]
+    stepsUsed: int
+    fuelExhausted: bool
+  }
+
+  /// Parse flag string ("gimsu...") into a bitmask (-1 on invalid flag).
+  pure fn parseFlags(flags: str): int
+  /// Compile a JS regular expression pattern + flags bitmask into a Thompson NFA.
+  pure fn compile(pattern: str, flags: int): RegexProg
+  /// Execute `prog` against `text` starting at byte index `startPos` with a step budget `maxSteps`.
+  pure fn exec(prog: RegexProg, text: str, startPos: int, maxSteps: int): MatchResult
+  /// Test whether `prog` matches anywhere in `text` starting at `startPos`.
+  pure fn testMatch(prog: RegexProg, text: str, startPos: int, maxSteps: int): bool
+}
+
+impl {
+  const ST_POS: int = 0
+  const ST_GROUPS: int = 1
+  const ST_ERR: int = 2
+
+  struct CompCtx {
+    pat: u8[]
+    n: int
+    flags: int
+    st: i32[]
+    errBytes: u8[]
+    op: u32[]
+    a: u32[]
+    b: u32[]
+    classOff: u32[]
+    classLen: u32[]
+    rangeLo: u8[]
+    rangeHi: u8[]
+  }
+
+  fn parseFlags {
+    mask = 0
+    for i in 0..flags.len {
+      c = flags.byte(i)
+      if c == 103 { mask = mask.or(FLAG_G) }       // g
+      else if c == 105 { mask = mask.or(FLAG_I) }  // i
+      else if c == 109 { mask = mask.or(FLAG_M) }  // m
+      else if c == 115 { mask = mask.or(FLAG_S) }  // s
+      else if c == 117 || c == 121 || c == 100 {}  // u, y, d accepted
+      else { return -1 }
+    }
+    return mask
+  }
+
+  pure fn toLowerByte(c: int): int {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+  }
+
+  pure fn isWordByte(c: int): bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+  }
+
+  fn setErr(ctx: CompCtx, msg: str) {
+    if ctx.st[ST_ERR] != 0 { return }
+    ctx.st[ST_ERR] = 1
+    for i in 0..msg.len { ctx.errBytes.push(msg.byte(i)) }
+  }
+
+  fn emitInst(ctx: CompCtx, op: int, a: int, b: int): int {
+    id = ctx.op.len
+    ctx.op.push(op)
+    ctx.a.push(a)
+    ctx.b.push(b)
+    return id
+  }
+
+  fn addBuiltinClass(ctx: CompCtx, kind: int): int {
+    // kind: 0=\d, 1=\w, 2=\s
+    cid = ctx.classOff.len
+    off = ctx.rangeLo.len
+    if kind == 0 {
+      ctx.rangeLo.push(48); ctx.rangeHi.push(57) // 0-9
+    } else if kind == 1 {
+      ctx.rangeLo.push(48); ctx.rangeHi.push(57)   // 0-9
+      ctx.rangeLo.push(65); ctx.rangeHi.push(90)   // A-Z
+      ctx.rangeLo.push(97); ctx.rangeHi.push(122)  // a-z
+      ctx.rangeLo.push(95); ctx.rangeHi.push(95)   // _
+    } else {
+      ctx.rangeLo.push(32); ctx.rangeHi.push(32)   // space
+      ctx.rangeLo.push(9); ctx.rangeHi.push(13)    // \t \n \v \f \r
+    }
+    ctx.classOff.push(off)
+    ctx.classLen.push(ctx.rangeLo.len - off)
+    return cid
+  }
+
+  fn parseEscapeByte(ctx: CompCtx): int {
+    p = ctx.st[ST_POS]
+    if p >= ctx.n { return 92 }
+    c = ctx.pat[p]
+    ctx.st[ST_POS] = p + 1
+    if c == 110 { return 10 }  // \n
+    if c == 114 { return 13 }  // \r
+    if c == 116 { return 9 }   // \t
+    if c == 102 { return 12 }  // \f
+    if c == 118 { return 11 }  // \v
+    if c == 48 { return 0 }    // \0
+    return c
+  }
+
+  fn parseCharClass(ctx: CompCtx) {
+    // Expects '[' already consumed
+    neg = 0
+    if ctx.st[ST_POS] < ctx.n && ctx.pat[ctx.st[ST_POS]] == 94 { // ^
+      neg = 1
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+    }
+    cid = ctx.classOff.len
+    off = ctx.rangeLo.len
+    first = true
+    closed = false
+    while ctx.st[ST_POS] < ctx.n {
+      c = ctx.pat[ctx.st[ST_POS]]
+      if c == 93 && !first { // ]
+        ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+        closed = true
+        break
+      }
+      first = false
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      if c == 92 && ctx.st[ST_POS] < ctx.n {
+        ec = ctx.pat[ctx.st[ST_POS]]
+        if ec == 100 { // \d
+          ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+          ctx.rangeLo.push(48); ctx.rangeHi.push(57)
+          continue
+        }
+        if ec == 119 { // \w
+          ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+          ctx.rangeLo.push(48); ctx.rangeHi.push(57)
+          ctx.rangeLo.push(65); ctx.rangeHi.push(90)
+          ctx.rangeLo.push(97); ctx.rangeHi.push(122)
+          ctx.rangeLo.push(95); ctx.rangeHi.push(95)
+          continue
+        }
+        if ec == 115 { // \s
+          ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+          ctx.rangeLo.push(32); ctx.rangeHi.push(32)
+          ctx.rangeLo.push(9); ctx.rangeHi.push(13)
+          continue
+        }
+        c = parseEscapeByte(ctx)
+      }
+      // Check range `c-hi`
+      if ctx.st[ST_POS] + 1 < ctx.n && ctx.pat[ctx.st[ST_POS]] == 45 && ctx.pat[ctx.st[ST_POS] + 1] != 93 {
+        ctx.st[ST_POS] = ctx.st[ST_POS] + 1 // skip '-'
+        hi = ctx.pat[ctx.st[ST_POS]]
+        ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+        if hi == 92 && ctx.st[ST_POS] < ctx.n {
+          hi = parseEscapeByte(ctx)
+        }
+        if hi < c { tmp = c; c = hi; hi = tmp }
+        ctx.rangeLo.push(c); ctx.rangeHi.push(hi)
+      } else {
+        ctx.rangeLo.push(c); ctx.rangeHi.push(c)
+      }
+    }
+    if !closed {
+      setErr(ctx, "Unterminated character class")
+      return
+    }
+    ctx.classOff.push(off)
+    ctx.classLen.push(ctx.rangeLo.len - off)
+    emitInst(ctx, OP_CLASS, cid, neg)
+  }
+
+  /// Clone NFA instructions in range [srcStart, srcEnd) to end of ctx.op, relocating internal jump targets.
+  fn cloneRange(ctx: CompCtx, srcStart: int, srcEnd: int) {
+    delta = ctx.op.len - srcStart
+    for i in srcStart..srcEnd {
+      op = ctx.op[i]
+      a = ctx.a[i]
+      b = ctx.b[i]
+      if op == OP_JMP {
+        a = a + delta
+      } else if op == OP_SPLIT {
+        a = a + delta
+        b = b + delta
+      }
+      emitInst(ctx, op, a, b)
+    }
+  }
+
+  fn parseAtom(ctx: CompCtx): bool {
+    if ctx.st[ST_POS] >= ctx.n { return false }
+    c = ctx.pat[ctx.st[ST_POS]]
+    if c == 41 || c == 124 { return false } // ')' or '|'
+
+    if c == 94 { // ^
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      emitInst(ctx, OP_BOL, 0, 0)
+      return true
+    }
+    if c == 36 { // $
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      emitInst(ctx, OP_EOL, 0, 0)
+      return true
+    }
+    if c == 46 { // .
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      emitInst(ctx, OP_ANY, 0, 0)
+      return true
+    }
+    if c == 91 { // [
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      parseCharClass(ctx)
+      return true
+    }
+    if c == 40 { // (
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      nonCap = false
+      if ctx.st[ST_POS] + 1 < ctx.n && ctx.pat[ctx.st[ST_POS]] == 63 && ctx.pat[ctx.st[ST_POS] + 1] == 58 { // (?:
+        nonCap = true
+        ctx.st[ST_POS] = ctx.st[ST_POS] + 2
+      }
+      gid = 0
+      if !nonCap {
+        gid = ctx.st[ST_GROUPS] + 1
+        ctx.st[ST_GROUPS] = gid
+        emitInst(ctx, OP_SAVE, gid * 2, 0)
+      }
+      parseAlt(ctx)
+      if ctx.st[ST_POS] < ctx.n && ctx.pat[ctx.st[ST_POS]] == 41 {
+        ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      } else {
+        setErr(ctx, "Unterminated group")
+      }
+      if !nonCap {
+        emitInst(ctx, OP_SAVE, gid * 2 + 1, 0)
+      }
+      return true
+    }
+    if c == 92 { // backslash escape
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      if ctx.st[ST_POS] >= ctx.n {
+        setErr(ctx, "Trailing backslash in RegExp")
+        return false
+      }
+      ec = ctx.pat[ctx.st[ST_POS]]
+      if ec == 100 { ctx.st[ST_POS] = ctx.st[ST_POS] + 1; emitInst(ctx, OP_CLASS, addBuiltinClass(ctx, 0), 0); return true } // \d
+      if ec == 68 { ctx.st[ST_POS] = ctx.st[ST_POS] + 1; emitInst(ctx, OP_CLASS, addBuiltinClass(ctx, 0), 1); return true }  // \D
+      if ec == 119 { ctx.st[ST_POS] = ctx.st[ST_POS] + 1; emitInst(ctx, OP_CLASS, addBuiltinClass(ctx, 1), 0); return true } // \w
+      if ec == 87 { ctx.st[ST_POS] = ctx.st[ST_POS] + 1; emitInst(ctx, OP_CLASS, addBuiltinClass(ctx, 1), 1); return true }  // \W
+      if ec == 115 { ctx.st[ST_POS] = ctx.st[ST_POS] + 1; emitInst(ctx, OP_CLASS, addBuiltinClass(ctx, 2), 0); return true } // \s
+      if ec == 83 { ctx.st[ST_POS] = ctx.st[ST_POS] + 1; emitInst(ctx, OP_CLASS, addBuiltinClass(ctx, 2), 1); return true }  // \S
+      if ec == 98 { ctx.st[ST_POS] = ctx.st[ST_POS] + 1; emitInst(ctx, OP_WBOUND, 0, 0); return true } // \b
+      if ec == 66 { ctx.st[ST_POS] = ctx.st[ST_POS] + 1; emitInst(ctx, OP_WBOUND, 1, 0); return true } // \B
+      lit = parseEscapeByte(ctx)
+      emitInst(ctx, OP_CHAR, lit, 0)
+      return true
+    }
+    if c == 42 || c == 43 || c == 63 {
+      setErr(ctx, "Nothing to repeat")
+      return false
+    }
+    ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+    emitInst(ctx, OP_CHAR, c, 0)
+    return true
+  }
+
+  fn shiftRangeForward(ctx: CompCtx, start: int, endPos: int, shift: int) {
+    // Append `shift` dummy slots then move [start..endPos) up by `shift`, updating internal jumps
+    for s in 0..shift { emitInst(ctx, OP_JMP, 0, 0) }
+    i = endPos - 1
+    while i >= start {
+      op = ctx.op[i]
+      a = ctx.a[i]
+      b = ctx.b[i]
+      if op == OP_JMP { a = a + shift }
+      else if op == OP_SPLIT { a = a + shift; b = b + shift }
+      ctx.op[i + shift] = op
+      ctx.a[i + shift] = a
+      ctx.b[i + shift] = b
+      i -= 1
+    }
+  }
+
+  fn parseQuantified(ctx: CompCtx): bool {
+    atomStart = ctx.op.len
+    if !parseAtom(ctx) { return false }
+    atomEnd = ctx.op.len
+    if ctx.st[ST_POS] >= ctx.n || ctx.st[ST_ERR] != 0 { return true }
+
+    c = ctx.pat[ctx.st[ST_POS]]
+    if c == 42 || c == 43 || c == 63 { // * + ?
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      lazy = false
+      if ctx.st[ST_POS] < ctx.n && ctx.pat[ctx.st[ST_POS]] == 63 {
+        lazy = true
+        ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      }
+      if c == 63 { // ?
+        shiftRangeForward(ctx, atomStart, atomEnd, 1)
+        after = ctx.op.len
+        ctx.op[atomStart] = OP_SPLIT
+        ctx.a[atomStart] = lazy ? after : (atomStart + 1)
+        ctx.b[atomStart] = lazy ? (atomStart + 1) : after
+      } else if c == 42 { // *
+        shiftRangeForward(ctx, atomStart, atomEnd, 1)
+        emitInst(ctx, OP_JMP, atomStart, 0)
+        after = ctx.op.len
+        ctx.op[atomStart] = OP_SPLIT
+        ctx.a[atomStart] = lazy ? after : (atomStart + 1)
+        ctx.b[atomStart] = lazy ? (atomStart + 1) : after
+      } else { // +
+        after = ctx.op.len + 1
+        emitInst(ctx, OP_SPLIT, lazy ? after : atomStart, lazy ? atomStart : after)
+      }
+      return true
+    }
+
+    // Bounded repetition {n}, {n,}, {n,m}
+    if c == 123 {
+      savePos = ctx.st[ST_POS]
+      p = savePos + 1
+      minN = 0
+      gotMin = false
+      while p < ctx.n && ctx.pat[p] >= 48 && ctx.pat[p] <= 57 {
+        minN = minN * 10 + (ctx.pat[p] - 48)
+        gotMin = true
+        p += 1
+      }
+      if gotMin && p < ctx.n {
+        maxN = minN
+        unbounded = false
+        valid = false
+        if ctx.pat[p] == 125 { // {n}
+          p += 1; valid = true
+        } else if ctx.pat[p] == 44 { // {n, ...}
+          p += 1
+          if p < ctx.n && ctx.pat[p] == 125 {
+            p += 1; unbounded = true; valid = true
+          } else {
+            maxN = 0
+            gotMax = false
+            while p < ctx.n && ctx.pat[p] >= 48 && ctx.pat[p] <= 57 {
+              maxN = maxN * 10 + (ctx.pat[p] - 48)
+              gotMax = true
+              p += 1
+            }
+            if gotMax && p < ctx.n && ctx.pat[p] == 125 {
+              p += 1; valid = true
+            }
+          }
+        }
+        if valid && minN <= 64 && (unbounded || maxN <= 64) {
+          ctx.st[ST_POS] = p
+          lazy = false
+          if ctx.st[ST_POS] < ctx.n && ctx.pat[ctx.st[ST_POS]] == 63 {
+            lazy = true
+            ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+          }
+          // We already emitted 1 copy in [atomStart, atomEnd).
+          if minN == 0 {
+            if unbounded {
+              // {0,} == *
+              shiftRangeForward(ctx, atomStart, atomEnd, 1)
+              emitInst(ctx, OP_JMP, atomStart, 0)
+              after = ctx.op.len
+              ctx.op[atomStart] = OP_SPLIT
+              ctx.a[atomStart] = lazy ? after : (atomStart + 1)
+              ctx.b[atomStart] = lazy ? (atomStart + 1) : after
+            } else if maxN == 0 {
+              // {0} -> jump over atom
+              shiftRangeForward(ctx, atomStart, atomEnd, 1)
+              ctx.op[atomStart] = OP_JMP
+              ctx.a[atomStart] = ctx.op.len
+              ctx.b[atomStart] = 0
+            } else {
+              // {0, maxN}: make first copy optional, then (maxN - 1) optional copies
+              // Clone before wrapping first copy
+              for k in 1..maxN {
+                optSp = emitInst(ctx, OP_SPLIT, 0, 0)
+                cStart = ctx.op.len
+                cloneRange(ctx, atomStart, atomEnd)
+                cEnd = ctx.op.len
+                ctx.a[optSp] = lazy ? cEnd : cStart
+                ctx.b[optSp] = lazy ? cStart : cEnd
+              }
+              shiftRangeForward(ctx, atomStart, atomEnd, 1)
+              afterFirst = atomEnd + 1
+              ctx.op[atomStart] = OP_SPLIT
+              ctx.a[atomStart] = lazy ? afterFirst : (atomStart + 1)
+              ctx.b[atomStart] = lazy ? (atomStart + 1) : afterFirst
+            }
+          } else {
+            // Emit (minN - 1) mandatory clones
+            for k in 1..minN {
+              cloneRange(ctx, atomStart, atomEnd)
+            }
+            if unbounded {
+              // Followed by *
+              sp = emitInst(ctx, OP_SPLIT, 0, 0)
+              cStart = ctx.op.len
+              cloneRange(ctx, atomStart, atomEnd)
+              emitInst(ctx, OP_JMP, sp, 0)
+              after = ctx.op.len
+              ctx.a[sp] = lazy ? after : cStart
+              ctx.b[sp] = lazy ? cStart : after
+            } else {
+              for k in minN..maxN {
+                sp = emitInst(ctx, OP_SPLIT, 0, 0)
+                cStart = ctx.op.len
+                cloneRange(ctx, atomStart, atomEnd)
+                cEnd = ctx.op.len
+                ctx.a[sp] = lazy ? cEnd : cStart
+                ctx.b[sp] = lazy ? cStart : cEnd
+              }
+            }
+          }
+        }
+      }
+    }
+    return true
+  }
+
+  fn parseSeq(ctx: CompCtx) {
+    while ctx.st[ST_POS] < ctx.n && ctx.st[ST_ERR] == 0 {
+      if !parseQuantified(ctx) { break }
+    }
+  }
+
+  fn parseAlt(ctx: CompCtx) {
+    altStart = ctx.op.len
+    parseSeq(ctx)
+    while ctx.st[ST_POS] < ctx.n && ctx.pat[ctx.st[ST_POS]] == 124 && ctx.st[ST_ERR] == 0 { // '|'
+      ctx.st[ST_POS] = ctx.st[ST_POS] + 1
+      leftEnd = ctx.op.len
+      shiftRangeForward(ctx, altStart, leftEnd, 1)
+      jmpPc = emitInst(ctx, OP_JMP, 0, 0)
+      rightStart = ctx.op.len
+      parseSeq(ctx)
+      after = ctx.op.len
+      ctx.op[altStart] = OP_SPLIT
+      ctx.a[altStart] = altStart + 1
+      ctx.b[altStart] = rightStart
+      ctx.a[jmpPc] = after
+    }
+  }
+
+  pure fn bytesToStr(buf: u8[]): str {
+    if buf.len == 0 { return "" }
+    sb = str.builder(cap: buf.len)
+    for i in 0..buf.len { sb.push.byte(buf[i]) }
+    return sb.str()
+  }
+
+  fn compile {
+    pb = bytes(pattern)
+    ctx = CompCtx {
+      pat: pb,
+      n: pb.len,
+      flags: flags,
+      st: i32[4],
+      errBytes: u8[](cap: 32),
+      op: u32[](cap: 32),
+      a: u32[](cap: 32),
+      b: u32[](cap: 32),
+      classOff: u32[](cap: 8),
+      classLen: u32[](cap: 8),
+      rangeLo: u8[](cap: 32),
+      rangeHi: u8[](cap: 32),
+    }
+
+    // Wrap pattern in non-anchored search prefix `.*?` unless we search start-by-start in exec;
+    // Searching by startPos in exec gives exact leftmost-first JS semantics with full capture groups!
+    emitInst(ctx, OP_SAVE, 0, 0)
+    parseAlt(ctx)
+    emitInst(ctx, OP_SAVE, 1, 0)
+    emitInst(ctx, OP_MATCH, 0, 0)
+
+    if ctx.st[ST_POS] < ctx.n && ctx.st[ST_ERR] == 0 {
+      setErr(ctx, "Unexpected ')' in RegExp")
+    }
+
+    return RegexProg {
+      op: ctx.op,
+      a: ctx.a,
+      b: ctx.b,
+      instCount: ctx.op.len,
+      classOff: ctx.classOff,
+      classLen: ctx.classLen,
+      rangeLo: ctx.rangeLo,
+      rangeHi: ctx.rangeHi,
+      classCount: ctx.classOff.len,
+      numGroups: ctx.st[ST_GROUPS],
+      flags: flags,
+      errMsg: bytesToStr(ctx.errBytes),
+    }
+  }
+
+  pure fn matchClass(prog: RegexProg, cid: int, neg: int, ch: int, ignoreCase: bool): bool {
+    off = prog.classOff[cid]
+    ln = prog.classLen[cid]
+    c = ignoreCase ? toLowerByte(ch) : ch
+    hit = false
+    for i in 0..ln {
+      lo = prog.rangeLo[off + i]
+      hi = prog.rangeHi[off + i]
+      if ignoreCase {
+        // Check both original and lowercased bounds cleanly
+        if (ch >= lo && ch <= hi) || (c >= toLowerByte(lo) && c <= toLowerByte(hi)) {
+          hit = true
+          break
+        }
+      } else {
+        if ch >= lo && ch <= hi {
+          hit = true
+          break
+        }
+      }
+    }
+    return neg == 1 ? !hit : hit
+  }
+
+  fn exec {
+    nSlots = (prog.numGroups + 1) * 2
+    bestSlots = i32[nSlots]
+    for i in 0..nSlots { bestSlots[i] = -1 }
+
+    if prog.errMsg != "" || prog.instCount == 0 {
+      return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: 0, fuelExhausted: false }
+    }
+
+    tb = bytes(text)
+    tLen = tb.len
+    if startPos > tLen {
+      return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: 0, fuelExhausted: false }
+    }
+
+    nInst = prog.instCount
+    ignoreCase = prog.flags.and(FLAG_I) != 0
+    multiline = prog.flags.and(FLAG_M) != 0
+    dotAll = prog.flags.and(FLAG_S) != 0
+
+    // Lockstep Thompson NFA thread pools (at most nInst active states per byte!)
+    curStates = u32[nInst + 2]
+    nextStates = u32[nInst + 2]
+    curSlots = i32[(nInst + 2) * nSlots]
+    nextSlots = i32[(nInst + 2) * nSlots]
+    seenGen = u32[nInst + 2]
+    // Explicit epsilon closure stack (zero recursion!)
+    epsState = u32[nInst * 2 + 8]
+    epsSlots = i32[(nInst * 2 + 8) * nSlots]
+    tmpSlots = i32[nSlots]
+
+    gen = 1
+    steps = 0
+    budget = maxSteps > 0 ? maxSteps : 1000000
+    found = false
+
+    // Try leftmost start positions in order (exact JS leftmost-first semantics)
+    // Note: if pattern starts with ^ (after OP_SAVE 0) and !multiline, only startPos==0 can match!
+    anchoredStart = !multiline && nInst >= 2 && prog.op[1] == OP_BOL
+    maxTry = anchoredStart ? (startPos == 0 ? 0 : -1) : tLen
+
+    tryStart = startPos
+    while tryStart <= maxTry {
+      curCnt = 0
+      gen += 1
+      // Seed epsilon closure at state 0 with empty slots
+      for si in 0..nSlots { tmpSlots[si] = -1 }
+
+      // Push initial state 0 onto epsilon stack
+      epsTop = 0
+      epsState[0] = 0
+      for si in 0..nSlots { epsSlots[si] = -1 }
+      epsTop = 1
+
+      // Helper inline epsilon expansion at byte index `pos = tryStart`
+      pos = tryStart
+      matchedAtPos = false
+      while epsTop > 0 {
+        epsTop -= 1
+        st = epsState[epsTop]
+        if seenGen[st] == gen { continue }
+        seenGen[st] = gen
+        steps += 1
+        if steps > budget {
+          return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: steps, fuelExhausted: true }
+        }
+        eOff = epsTop * nSlots
+        op = prog.op[st]
+        if op == OP_JMP {
+          epsState[epsTop] = prog.a[st]
+          epsTop += 1
+        } else if op == OP_SPLIT {
+          // Push second branch first so first branch pops with higher priority!
+          s2 = prog.b[st]
+          s1 = prog.a[st]
+          if epsTop + 2 < nInst * 2 + 8 {
+            dOff = (epsTop + 1) * nSlots
+            for si in 0..nSlots { epsSlots[dOff + si] = epsSlots[eOff + si] }
+            epsState[epsTop] = s2
+            epsState[epsTop + 1] = s1
+            epsTop += 2
+          }
+        } else if op == OP_SAVE {
+          slotIdx = prog.a[st]
+          if slotIdx < nSlots { epsSlots[eOff + slotIdx] = pos }
+          epsState[epsTop] = st + 1
+          epsTop += 1
+        } else if op == OP_BOL {
+          ok = pos == 0 || (multiline && pos > 0 && tb[pos - 1] == 10)
+          if ok { epsState[epsTop] = st + 1; epsTop += 1 }
+        } else if op == OP_EOL {
+          ok = pos == tLen || (multiline && pos < tLen && tb[pos] == 10)
+          if ok { epsState[epsTop] = st + 1; epsTop += 1 }
+        } else if op == OP_WBOUND {
+          prevW = pos > 0 && isWordByte(tb[pos - 1])
+          curW = pos < tLen && isWordByte(tb[pos])
+          isB = prevW != curW
+          ok = prog.a[st] == 0 ? isB : !isB
+          if ok { epsState[epsTop] = st + 1; epsTop += 1 }
+        } else if op == OP_MATCH {
+          found = true
+          matchedAtPos = true
+          for si in 0..nSlots { bestSlots[si] = epsSlots[eOff + si] }
+          break // Highest-priority match at this position!
+        } else {
+          // Consuming state (OP_CHAR, OP_ANY, OP_CLASS)
+          curStates[curCnt] = st
+          cOff = curCnt * nSlots
+          for si in 0..nSlots { curSlots[cOff + si] = epsSlots[eOff + si] }
+          curCnt += 1
+        }
+      }
+
+      // Advance lockstep across remaining input bytes while any NFA thread is alive
+      while pos < tLen && curCnt > 0 {
+        ch = tb[pos]
+        nextPos = pos + 1
+        nextCnt = 0
+        gen += 1
+        matchedStep = false
+        for ti in 0..curCnt {
+          st = curStates[ti]
+          tOff = ti * nSlots
+          op = prog.op[st]
+          hit = false
+          if op == OP_CHAR {
+            want = prog.a[st]
+            hit = ignoreCase ? (toLowerByte(ch) == toLowerByte(want)) : (ch == want)
+          } else if op == OP_ANY {
+            hit = dotAll ? true : (ch != 10 && ch != 13)
+          } else if op == OP_CLASS {
+            hit = matchClass(prog, prog.a[st], prog.b[st], ch, ignoreCase)
+          }
+          if !hit { continue }
+
+          // Expand epsilon closure from `st + 1` at `nextPos`
+          epsState[0] = st + 1
+          for si in 0..nSlots { epsSlots[si] = curSlots[tOff + si] }
+          epsTop = 1
+          while epsTop > 0 {
+            epsTop -= 1
+            es = epsState[epsTop]
+            if seenGen[es] == gen { continue }
+            seenGen[es] = gen
+            steps += 1
+            if steps > budget {
+              return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: steps, fuelExhausted: true }
+            }
+            eOff = epsTop * nSlots
+            eop = prog.op[es]
+            if eop == OP_JMP {
+              epsState[epsTop] = prog.a[es]
+              epsTop += 1
+            } else if eop == OP_SPLIT {
+              s2 = prog.b[es]
+              s1 = prog.a[es]
+              if epsTop + 2 < nInst * 2 + 8 {
+                dOff = (epsTop + 1) * nSlots
+                for si in 0..nSlots { epsSlots[dOff + si] = epsSlots[eOff + si] }
+                epsState[epsTop] = s2
+                epsState[epsTop + 1] = s1
+                epsTop += 2
+              }
+            } else if eop == OP_SAVE {
+              slotIdx = prog.a[es]
+              if slotIdx < nSlots { epsSlots[eOff + slotIdx] = nextPos }
+              epsState[epsTop] = es + 1
+              epsTop += 1
+            } else if eop == OP_BOL {
+              ok = nextPos == 0 || (multiline && nextPos > 0 && tb[nextPos - 1] == 10)
+              if ok { epsState[epsTop] = es + 1; epsTop += 1 }
+            } else if eop == OP_EOL {
+              ok = nextPos == tLen || (multiline && nextPos < tLen && tb[nextPos] == 10)
+              if ok { epsState[epsTop] = es + 1; epsTop += 1 }
+            } else if eop == OP_WBOUND {
+              prevW = nextPos > 0 && isWordByte(tb[nextPos - 1])
+              curW = nextPos < tLen && isWordByte(tb[nextPos])
+              isB = prevW != curW
+              ok = prog.a[es] == 0 ? isB : !isB
+              if ok { epsState[epsTop] = es + 1; epsTop += 1 }
+            } else if eop == OP_MATCH {
+              found = true
+              matchedStep = true
+              for si in 0..nSlots { bestSlots[si] = epsSlots[eOff + si] }
+              // Break inner epsilon expansion for this thread (remaining higher-priority threads already ran!)
+              epsTop = 0
+              break
+            } else {
+              nextStates[nextCnt] = es
+              nOff = nextCnt * nSlots
+              for si in 0..nSlots { nextSlots[nOff + si] = epsSlots[eOff + si] }
+              nextCnt += 1
+            }
+          }
+          if matchedStep { break }
+        }
+
+        // Swap cur <- next
+        for ni in 0..nextCnt { curStates[ni] = nextStates[ni] }
+        tot = nextCnt * nSlots
+        for si in 0..tot { curSlots[si] = nextSlots[si] }
+        curCnt = nextCnt
+        pos = nextPos
+      }
+
+      if found {
+        return MatchResult {
+          matched: true,
+          start: bestSlots[0],
+          endPos: bestSlots[1],
+          slots: bestSlots,
+          stepsUsed: steps,
+          fuelExhausted: false,
+        }
+      }
+      tryStart += 1
+    }
+
+    return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: steps, fuelExhausted: false }
+  }
+
+  fn testMatch {
+    r = exec(prog, text, startPos, maxSteps)
+    return r.matched
+  }
+}

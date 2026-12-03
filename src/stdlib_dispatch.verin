@@ -1,0 +1,1676 @@
+/// Phase 2 Standard Library runtime dispatch (RegExp, Map/Set, ArrayBuffer/TypedArray/DataView,
+/// TextEncoder/TextDecoder, URL/URLSearchParams, Symbol, Date, and extended String/Array/Object/Math).
+unit stdlib_dispatch
+
+use ./val
+use ./shape
+use ./arena
+use ./builtins
+use ./stdlib/regex
+use ./stdlib/collections
+use ./stdlib/typed_array
+use ./stdlib/url
+
+interface {
+  const ERR_NONE: int = 0
+  const ERR_TYPE: int = 1
+  const ERR_RANGE: int = 2
+  const ERR_SYNTAX: int = 3
+  const ERR_FUEL: int = 4
+
+  struct StdResult {
+    hi: int
+    lo: int
+    stepsUsed: int
+    errKind: int
+    errMsg: str
+  }
+
+  /// Resolve property lookup on Map, Set, RegExp, ArrayBuffer, TypedArray/DataView,
+  /// TextEncoder/TextDecoder, URL, URLSearchParams, Symbol, Date, Promise, Generator, Number, Function.
+  fn lookupValueProp(var a: arena.Arena, objHi: int, objLo: int, keyHandle: int): val.JSVal
+
+  /// Execute a synchronous Phase 2 native function call (`nfId >= 100`).
+  fn callNative(
+    var a: arena.Arena,
+    nfId: int,
+    thisHi: int,
+    thisLo: int,
+    argHi: u32[],
+    argLo: u32[],
+    argOff: int,
+    nArgs: int,
+    fuelRem: int
+  ): StdResult
+
+  /// Convert a Map, Set, TypedArray, URLSearchParams, or String into a dense Array for `for..of`.
+  fn iterableToArray(var a: arena.Arena, vHi: int, vLo: int): int
+}
+
+impl {
+  pure fn okRes(v: val.JSVal, steps: int): StdResult {
+    return StdResult { hi: v.hi, lo: v.lo, stepsUsed: steps, errKind: ERR_NONE, errMsg: "" }
+  }
+
+  pure fn errRes(kind: int, msg: str, steps: int): StdResult {
+    return StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: steps, errKind: kind, errMsg: msg }
+  }
+
+  pure fn sameValZero(h1: int, l1: int, h2: int, l2: int): bool {
+    if h1 == h2 && l1 == l2 { return true }
+    if val.isNum(h1) && val.isNum(h2) {
+      f1: float = val.toFloat(h1, l1)
+      f2: float = val.toFloat(h2, l2)
+      if f1 != f1 && f2 != f2 { return true }
+      return f1 == f2
+    }
+    return false
+  }
+
+  pure fn rngToFloat(u: int): float {
+    // Divide u32 by 2^32 (4294967296.0)
+    return (u + 0.0) / 4294967296.0
+  }
+
+  pure fn isDigitByte(c: int): bool { return c >= 48 && c <= 57 }
+
+  pure fn parse2Digits(s: str, off: int): int {
+    if off + 2 > s.len { return -1 }
+    a = s.byte(off); b = s.byte(off + 1)
+    if !isDigitByte(a) || !isDigitByte(b) { return -1 }
+    return (a - 48) * 10 + (b - 48)
+  }
+
+  pure fn parse4Digits(s: str, off: int): int {
+    if off + 4 > s.len { return -1 }
+    r = 0
+    for i in 0..4 {
+      c = s.byte(off + i)
+      if !isDigitByte(c) { return -1 }
+      r = r * 10 + (c - 48)
+    }
+    return r
+  }
+
+  pure fn isLeapYear(y: int): bool {
+    if y % 400 == 0 { return true }
+    if y % 100 == 0 { return false }
+    return y % 4 == 0
+  }
+
+  pure fn daysInMonth(y: int, m: int): int {
+    if m == 1 { return isLeapYear(y) ? 29 : 28 }
+    if m == 3 || m == 5 || m == 8 || m == 10 { return 30 }
+    return 31
+  }
+
+  /// Convert UTC (year, month 0..11, day 1..31, hour, min, sec, ms) to epoch milliseconds.
+  pure fn utcToEpochMs(y: int, m: int, d: int, hh: int, mm: int, ss: int, ms: int): float {
+    days = 0
+    if y >= 1970 {
+      for yr in 1970..y { days += isLeapYear(yr) ? 366 : 365 }
+    } else {
+      yr = y
+      while yr < 1970 { days -= isLeapYear(yr) ? 366 : 365; yr += 1 }
+    }
+    for mo in 0..m { days += daysInMonth(y, mo) }
+    days += (d - 1)
+    totalSec: float = (days + 0.0) * 86400.0 + ((hh * 3600 + mm * 60 + ss) + 0.0)
+    return totalSec * 1000.0 + (ms + 0.0)
+  }
+
+  /// Parse ISO-8601 date string ("YYYY-MM-DD" or "YYYY-MM-DDTHH:mm:ss(.sss)?Z") -> epoch ms (or NaN).
+  pure fn parseIsoDate(s: str): float {
+    if s.len < 10 || s.byte(4) != 45 || s.byte(7) != 45 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    yr = parse4Digits(s, 0)
+    mo = parse2Digits(s, 5)
+    dy = parse2Digits(s, 8)
+    if yr < 0 || mo < 1 || mo > 12 || dy < 1 || dy > 31 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    hh = 0; mm = 0; ss = 0; ms = 0
+    if s.len >= 19 && (s.byte(10) == 84 || s.byte(10) == 32) {
+      hh = parse2Digits(s, 11)
+      mm = parse2Digits(s, 14)
+      ss = parse2Digits(s, 17)
+      if hh < 0 || mm < 0 || ss < 0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+      if s.len >= 23 && s.byte(19) == 46 {
+        d1 = s.byte(20) - 48; d2 = s.byte(21) - 48; d3 = s.byte(22) - 48
+        if d1 >= 0 && d1 <= 9 && d2 >= 0 && d2 <= 9 && d3 >= 0 && d3 <= 9 {
+          ms = d1 * 100 + d2 * 10 + d3
+        }
+      }
+    }
+    return utcToEpochMs(yr, mo - 1, dy, hh, mm, ss, ms)
+  }
+
+  /// Decompose epoch ms into UTC fields [year, month(0..11), day(1..31), hh, mm, ss, ms].
+  pure fn epochMsToUtc(msF: float): i32[] {
+    out = i32[7]
+    totalDays = int(math.floor(msF / 86400000.0))
+    remMsF: float = msF - (totalDays + 0.0) * 86400000.0
+    remMs = int(remMsF)
+    if remMs < 0 { remMs += 86400000; totalDays -= 1 }
+    ms = remMs % 1000
+    remSec = int(remMs / 1000)
+    ss = remSec % 60
+    remMin = int(remSec / 60)
+    mm = remMin % 60
+    hh = int(remMin / 60)
+
+    yr = 1970
+    if totalDays >= 0 {
+      while true {
+        diy = isLeapYear(yr) ? 366 : 365
+        if totalDays < diy { break }
+        totalDays -= diy
+        yr += 1
+      }
+    } else {
+      while totalDays < 0 {
+        yr -= 1
+        diy = isLeapYear(yr) ? 366 : 365
+        totalDays += diy
+      }
+    }
+    mo = 0
+    while mo < 11 {
+      dim = daysInMonth(yr, mo)
+      if totalDays < dim { break }
+      totalDays -= dim
+      mo += 1
+    }
+    out[0] = yr
+    out[1] = mo
+    out[2] = totalDays + 1
+    out[3] = hh
+    out[4] = mm
+    out[5] = ss
+    out[6] = ms
+    return out
+  }
+
+  pure fn padInt(n: int, width: int): str {
+    sb = str.builder(cap: 8)
+    s = builtins.formatNum(n + 0.0)
+    while s.len + sb.len < width { sb.push.byte(48) }
+    sb.push(s)
+    return sb.str()
+  }
+
+  pure fn formatIsoDate(msF: float): str {
+    if msF != msF || !val.isFiniteNum(f64.bitsHi(msF), f64.bitsLo(msF)) { return "Invalid Date" }
+    u = epochMsToUtc(msF)
+    return padInt(u[0], 4) + "-" + padInt(u[1] + 1, 2) + "-" + padInt(u[2], 2) + "T" + padInt(u[3], 2) + ":" + padInt(u[4], 2) + ":" + padInt(u[5], 2) + "." + padInt(u[6], 3) + "Z"
+  }
+
+  /// Build query string for a URLSearchParams slab ID.
+  pure fn serializeSp(a: arena.Arena, spId: int): str {
+    sb = str.builder(cap: 32)
+    first = true
+    for i in 0..a.spEntryCount {
+      if a.spEntryOwner[i] == spId && a.spEntryDel[i] == 0 {
+        if !first { sb.push.byte(38) }
+        first = false
+        sb.push(url.encodeUriComponent(a.strToVerin(a.spEntryKey[i])))
+        sb.push.byte(61)
+        sb.push(url.encodeUriComponent(a.strToVerin(a.spEntryVal[i])))
+      }
+    }
+    return sb.str()
+  }
+
+  fn populateSpFromQuery(var a: arena.Arena, spId: int, qIn: str) {
+    q = qIn
+    if q.len > 0 && q.byte(0) == 63 { q = q.slice(1, q.len) }
+    if q.len == 0 { return }
+    pos = 0
+    n = q.len
+    while pos < n {
+      amp = pos
+      while amp < n && q.byte(amp) != 38 { amp += 1 }
+      eq = pos
+      while eq < amp && q.byte(eq) != 61 { eq += 1 }
+      rawK = q.slice(pos, eq)
+      rawV = eq < amp ? q.slice(eq + 1, amp) : ""
+      // Replace '+' with space in query params
+      kStr = url.decodeUriComponent(rawK)
+      vStr = url.decodeUriComponent(rawV)
+      kh = a.internStr(kStr)
+      vh = a.internStr(vStr)
+      a.spAppend(spId, kh, vh)
+      pos = amp + 1
+    }
+  }
+
+  /// Construct a RegExp match result array (with `.index` and `.input` properties? Wait: arrays in our Arena are dense, so return standard Array of captured strings/undefined!).
+  fn buildMatchArr(var a: arena.Arena, text: str, r: regex.MatchResult, numGroups: int): val.JSVal {
+    arr = a.allocArr(numGroups + 1)
+    if arr == arena.NULL_HANDLE { return val.mkUndefined() }
+    for g in 0..(numGroups + 1) {
+      sPos = r.slots[g * 2]
+      ePos = r.slots[g * 2 + 1]
+      if sPos >= 0 && ePos >= sPos && ePos <= text.len {
+        sh = a.internStr(text.slice(sPos, ePos))
+        a.arrPush(arr, val.HI_STR, sh)
+      } else {
+        a.arrPush(arr, val.HI_PRIM, val.PRIM_UNDEFINED)
+      }
+    }
+    return val.mkArr(arr)
+  }
+
+  /// Expand replacement string (`$&`, `$1..$9`, `$$`) for String.prototype.replace.
+  pure fn expandRepl(repl: str, text: str, r: regex.MatchResult, numGroups: int): str {
+    sb = str.builder(cap: repl.len + 16)
+    i = 0
+    n = repl.len
+    while i < n {
+      c = repl.byte(i)
+      if c == 36 && i + 1 < n {
+        nx = repl.byte(i + 1)
+        if nx == 36 { sb.push.byte(36); i += 2; continue }
+        if nx == 38 {
+          if r.start >= 0 && r.endPos >= r.start { sb.push(text.slice(r.start, r.endPos)) }
+          i += 2; continue
+        }
+        if nx >= 49 && nx <= 57 {
+          g = nx - 48
+          if g <= numGroups {
+            sPos = r.slots[g * 2]
+            ePos = r.slots[g * 2 + 1]
+            if sPos >= 0 && ePos >= sPos { sb.push(text.slice(sPos, ePos)) }
+            i += 2; continue
+          }
+        }
+      }
+      sb.push.byte(c)
+      i += 1
+    }
+    return sb.str()
+  }
+
+  fn formatNumRadix(f: float, radix: int): str {
+    if f != f { return "NaN" }
+    if !val.isFiniteNum(f64.bitsHi(f), f64.bitsLo(f)) { return f < 0.0 ? "-Infinity" : "Infinity" }
+    if radix == 10 { return builtins.formatNum(f) }
+    if radix < 2 || radix > 36 { return builtins.formatNum(f) }
+    neg = f < 0.0
+    n = int(neg ? -f : f)
+    if n == 0 { return "0" }
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    buf = u8[](cap: 32)
+    while n > 0 {
+      d = n % radix
+      buf.push(digits.byte(d))
+      n = int(n / radix)
+    }
+    sb = str.builder(cap: buf.len + 2)
+    if neg { sb.push.byte(45) }
+    i = buf.len - 1
+    while i >= 0 { sb.push.byte(buf[i]); i -= 1 }
+    return sb.str()
+  }
+
+  fn formatNumFixed(f: float, digits: int): str {
+    if f != f { return "NaN" }
+    if !val.isFiniteNum(f64.bitsHi(f), f64.bitsLo(f)) { return f < 0.0 ? "-Infinity" : "Infinity" }
+    d = digits
+    if d < 0 { d = 0 }
+    if d > 12 { d = 12 }
+    neg = f < 0.0
+    x: float = neg ? -f : f
+    scale: float = 1.0
+    for i in 0..d { scale = scale * 10.0 }
+    rounded = int(math.floor(x * scale + 0.5))
+    intPart = int(rounded / int(scale))
+    fracPart = rounded - intPart * int(scale)
+    sb = str.builder(cap: 24)
+    if neg && rounded > 0 { sb.push.byte(45) }
+    sb.push(builtins.formatNum(intPart + 0.0))
+    if d > 0 {
+      sb.push.byte(46)
+      sb.push(padInt(fracPart, d))
+    }
+    return sb.str()
+  }
+
+  fn lookupValueProp {
+    k = a.strToVerin(keyHandle)
+    if objHi == val.HI_MAP {
+      if k == "size" { return val.mkSmi(a.cols.mapSize[objLo]) }
+      if k == "set" { return val.mkNativeFn(builtins.NF_MAP_SET) }
+      if k == "get" { return val.mkNativeFn(builtins.NF_MAP_GET) }
+      if k == "has" { return val.mkNativeFn(builtins.NF_MAP_HAS) }
+      if k == "delete" { return val.mkNativeFn(builtins.NF_MAP_DELETE) }
+      if k == "clear" { return val.mkNativeFn(builtins.NF_MAP_CLEAR) }
+      if k == "keys" { return val.mkNativeFn(builtins.NF_MAP_KEYS) }
+      if k == "values" { return val.mkNativeFn(builtins.NF_MAP_VALUES) }
+      if k == "entries" { return val.mkNativeFn(builtins.NF_MAP_ENTRIES) }
+      if k == "forEach" { return val.mkNativeFn(builtins.NF_MAP_FOR_EACH) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_SET {
+      if k == "size" { return val.mkSmi(a.cols.setSize[objLo]) }
+      if k == "add" { return val.mkNativeFn(builtins.NF_SET_ADD) }
+      if k == "has" { return val.mkNativeFn(builtins.NF_SET_HAS) }
+      if k == "delete" { return val.mkNativeFn(builtins.NF_SET_DELETE) }
+      if k == "clear" { return val.mkNativeFn(builtins.NF_SET_CLEAR) }
+      if k == "keys" || k == "values" { return val.mkNativeFn(builtins.NF_SET_VALUES) }
+      if k == "entries" { return val.mkNativeFn(builtins.NF_SET_ENTRIES) }
+      if k == "forEach" { return val.mkNativeFn(builtins.NF_SET_FOR_EACH) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_REGEX {
+      if k == "test" { return val.mkNativeFn(builtins.NF_REGEXP_TEST) }
+      if k == "exec" { return val.mkNativeFn(builtins.NF_REGEXP_EXEC) }
+      if k == "source" { return val.mkStr(a.rePatHandle[objLo]) }
+      if k == "flags" { return val.mkStr(a.reFlagsHandle[objLo]) }
+      if k == "global" { return val.mkBool(a.reFlagsBits[objLo].and(regex.FLAG_G) != 0) }
+      if k == "ignoreCase" { return val.mkBool(a.reFlagsBits[objLo].and(regex.FLAG_I) != 0) }
+      if k == "multiline" { return val.mkBool(a.reFlagsBits[objLo].and(regex.FLAG_M) != 0) }
+      if k == "dotAll" { return val.mkBool(a.reFlagsBits[objLo].and(regex.FLAG_S) != 0) }
+      if k == "lastIndex" { return val.mkSmi(a.reLastIndex[objLo]) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_BUF {
+      if k == "byteLength" { return val.mkSmi(a.bufs.bufLen[objLo]) }
+      if k == "slice" { return val.mkNativeFn(builtins.NF_AB_SLICE) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_VIEW {
+      vk = a.bufs.viewKind[objLo]
+      if k == "byteLength" { return val.mkSmi(a.bufs.viewByteLen[objLo]) }
+      if k == "byteOffset" { return val.mkSmi(a.bufs.viewByteOff[objLo]) }
+      if k == "buffer" { return val.mkTagged(val.HI_BUF, a.bufs.viewBufId[objLo]) }
+      if vk == typed_array.KIND_DATAVIEW {
+        if k == "getUint8" { return val.mkNativeFn(builtins.NF_DV_GET_U8) }
+        if k == "getInt8" { return val.mkNativeFn(builtins.NF_DV_GET_I8) }
+        if k == "getUint16" { return val.mkNativeFn(builtins.NF_DV_GET_U16) }
+        if k == "getInt16" { return val.mkNativeFn(builtins.NF_DV_GET_I16) }
+        if k == "getUint32" { return val.mkNativeFn(builtins.NF_DV_GET_U32) }
+        if k == "getInt32" { return val.mkNativeFn(builtins.NF_DV_GET_I32) }
+        if k == "getFloat32" { return val.mkNativeFn(builtins.NF_DV_GET_F32) }
+        if k == "getFloat64" { return val.mkNativeFn(builtins.NF_DV_GET_F64) }
+        if k == "setUint8" { return val.mkNativeFn(builtins.NF_DV_SET_U8) }
+        if k == "setInt8" { return val.mkNativeFn(builtins.NF_DV_SET_I8) }
+        if k == "setUint16" { return val.mkNativeFn(builtins.NF_DV_SET_U16) }
+        if k == "setInt16" { return val.mkNativeFn(builtins.NF_DV_SET_I16) }
+        if k == "setUint32" { return val.mkNativeFn(builtins.NF_DV_SET_U32) }
+        if k == "setInt32" { return val.mkNativeFn(builtins.NF_DV_SET_I32) }
+        if k == "setFloat32" { return val.mkNativeFn(builtins.NF_DV_SET_F32) }
+        if k == "setFloat64" { return val.mkNativeFn(builtins.NF_DV_SET_F64) }
+        return val.mkUndefined()
+      }
+      if k == "length" { return val.mkSmi(a.bufs.viewElemLen[objLo]) }
+      if k == "BYTES_PER_ELEMENT" { return val.mkSmi(typed_array.elemBytes(vk)) }
+      if k == "subarray" { return val.mkNativeFn(builtins.NF_TA_SUBARRAY) }
+      if k == "slice" { return val.mkNativeFn(builtins.NF_TA_SLICE) }
+      if k == "set" { return val.mkNativeFn(builtins.NF_TA_SET) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_TEXT_ENC {
+      if k == "encode" { return val.mkNativeFn(builtins.NF_TEXT_ENC_ENCODE) }
+      if k == "encoding" {
+        eh = a.internStr("utf-8")
+        return val.mkStr(eh)
+      }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_TEXT_DEC {
+      if k == "decode" { return val.mkNativeFn(builtins.NF_TEXT_DEC_DECODE) }
+      if k == "encoding" {
+        eh = a.internStr("utf-8")
+        return val.mkStr(eh)
+      }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_URL {
+      if k == "href" { return val.mkStr(a.urlHref[objLo]) }
+      if k == "protocol" { return val.mkStr(a.urlProto[objLo]) }
+      if k == "host" { return val.mkStr(a.urlHost[objLo]) }
+      if k == "hostname" { return val.mkStr(a.urlHostname[objLo]) }
+      if k == "port" { return val.mkStr(a.urlPort[objLo]) }
+      if k == "pathname" { return val.mkStr(a.urlPathname[objLo]) }
+      if k == "search" { return val.mkStr(a.urlSearch[objLo]) }
+      if k == "hash" { return val.mkStr(a.urlHash[objLo]) }
+      if k == "origin" { return val.mkStr(a.urlOrigin[objLo]) }
+      if k == "searchParams" { return val.mkTagged(val.HI_URL_PARAMS, a.urlParamsId[objLo]) }
+      if k == "toString" { return val.mkNativeFn(builtins.NF_URL_TO_STRING) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_URL_PARAMS {
+      if k == "get" { return val.mkNativeFn(builtins.NF_SP_GET) }
+      if k == "getAll" { return val.mkNativeFn(builtins.NF_SP_GET_ALL) }
+      if k == "set" { return val.mkNativeFn(builtins.NF_SP_SET) }
+      if k == "append" { return val.mkNativeFn(builtins.NF_SP_APPEND) }
+      if k == "delete" { return val.mkNativeFn(builtins.NF_SP_DELETE) }
+      if k == "has" { return val.mkNativeFn(builtins.NF_SP_HAS) }
+      if k == "toString" { return val.mkNativeFn(builtins.NF_SP_TO_STRING) }
+      if k == "entries" { return val.mkNativeFn(builtins.NF_SP_ENTRIES) }
+      if k == "keys" { return val.mkNativeFn(builtins.NF_SP_KEYS) }
+      if k == "values" { return val.mkNativeFn(builtins.NF_SP_VALUES) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_SYM {
+      if k == "description" {
+        dh = a.symDesc[objLo]
+        if dh == arena.NULL_HANDLE { return val.mkUndefined() }
+        return val.mkStr(dh)
+      }
+      if k == "toString" { return val.mkNativeFn(builtins.NF_SYMBOL_TO_STRING) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_DATE {
+      if k == "getTime" || k == "valueOf" { return val.mkNativeFn(builtins.NF_DATE_GET_TIME) }
+      if k == "toISOString" || k == "toJSON" { return val.mkNativeFn(builtins.NF_DATE_TO_ISO) }
+      if k == "getUTCFullYear" { return val.mkNativeFn(builtins.NF_DATE_GET_UTC_YEAR) }
+      if k == "getUTCMonth" { return val.mkNativeFn(builtins.NF_DATE_GET_UTC_MONTH) }
+      if k == "getUTCDate" { return val.mkNativeFn(builtins.NF_DATE_GET_UTC_DATE) }
+      if k == "getUTCHours" { return val.mkNativeFn(builtins.NF_DATE_GET_UTC_HOURS) }
+      if k == "getUTCMinutes" { return val.mkNativeFn(builtins.NF_DATE_GET_UTC_MINS) }
+      if k == "getUTCSeconds" { return val.mkNativeFn(builtins.NF_DATE_GET_UTC_SECS) }
+      if k == "getUTCMilliseconds" { return val.mkNativeFn(builtins.NF_DATE_GET_UTC_MS) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_PROMISE {
+      if k == "then" { return val.mkNativeFn(builtins.NF_PROMISE_THEN) }
+      if k == "catch" { return val.mkNativeFn(builtins.NF_PROMISE_CATCH) }
+      if k == "finally" { return val.mkNativeFn(builtins.NF_PROMISE_FINALLY) }
+      return val.mkUndefined()
+    }
+    if objHi == val.HI_GEN {
+      if k == "next" { return val.mkNativeFn(builtins.NF_GEN_NEXT) }
+      if k == "return" { return val.mkNativeFn(builtins.NF_GEN_RETURN) }
+      return val.mkUndefined()
+    }
+    if val.isNum(objHi) {
+      if k == "toFixed" { return val.mkNativeFn(builtins.NF_NUM_TO_FIXED) }
+      if k == "toString" { return val.mkNativeFn(builtins.NF_NUM_TO_STRING) }
+      return val.mkUndefined()
+    }
+    if val.isFn(objHi) {
+      if k == "call" { return val.mkNativeFn(builtins.NF_FN_CALL) }
+      if k == "apply" { return val.mkNativeFn(builtins.NF_FN_APPLY) }
+      if k == "bind" { return val.mkNativeFn(builtins.NF_FN_BIND) }
+      return val.mkUndefined()
+    }
+    return val.mkUndefined()
+  }
+
+  fn iterableToArray {
+    if vHi == val.HI_ARR { return vLo }
+    if vHi == val.HI_STR {
+      s = a.strToVerin(vLo)
+      arr = a.allocArr(s.len)
+      for i in 0..s.len {
+        sh = a.internStr(s.slice(i, i + 1))
+        a.arrPush(arr, val.HI_STR, sh)
+      }
+      return arr
+    }
+    if vHi == val.HI_MAP {
+      arr = a.allocArr(a.cols.mapSize[vLo])
+      e = a.cols.mapHead[vLo]
+      while e != collections.NO_ENTRY {
+        if a.cols.entDeleted[e] == 0 {
+          pair = a.allocArr(2)
+          a.arrPush(pair, a.cols.entKeyHi[e], a.cols.entKeyLo[e])
+          a.arrPush(pair, a.cols.entValHi[e], a.cols.entValLo[e])
+          a.arrPush(arr, val.HI_ARR, pair)
+        }
+        e = a.cols.entNext[e]
+      }
+      return arr
+    }
+    if vHi == val.HI_SET {
+      arr = a.allocArr(a.cols.setSize[vLo])
+      e = a.cols.setHead[vLo]
+      while e != collections.NO_ENTRY {
+        if a.cols.entDeleted[e] == 0 {
+          a.arrPush(arr, a.cols.entKeyHi[e], a.cols.entKeyLo[e])
+        }
+        e = a.cols.entNext[e]
+      }
+      return arr
+    }
+    if vHi == val.HI_VIEW && a.bufs.viewKind[vLo] != typed_array.KIND_DATAVIEW {
+      n = a.bufs.viewElemLen[vLo]
+      arr = a.allocArr(n)
+      for i in 0..n {
+        ev = a.bufs.taGet(vLo, i)
+        a.arrPush(arr, ev.hi, ev.lo)
+      }
+      return arr
+    }
+    if vHi == val.HI_URL_PARAMS {
+      arr = a.allocArr(4)
+      for i in 0..a.spEntryCount {
+        if a.spEntryOwner[i] == vLo && a.spEntryDel[i] == 0 {
+          pair = a.allocArr(2)
+          a.arrPush(pair, val.HI_STR, a.spEntryKey[i])
+          a.arrPush(pair, val.HI_STR, a.spEntryVal[i])
+          a.arrPush(arr, val.HI_ARR, pair)
+        }
+      }
+      return arr
+    }
+    return a.allocArr(0)
+  }
+
+  fn callTypedArrayCtor(var a: arena.Arena, kind: int, argHi: u32[], argLo: u32[], argOff: int, nArgs: int): StdResult {
+    eb = typed_array.elemBytes(kind)
+    if nArgs == 0 {
+      bs = a.bufs
+      bid = bs.allocBuf(0)
+      vid = bs.allocView(kind, bid, 0, 0)
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_VIEW, vid), 1)
+    }
+    a0H = argHi[argOff]; a0L = argLo[argOff]
+    if a0H == val.HI_BUF {
+      bOff = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : 0
+      totB = a.bufs.bufLen[a0L]
+      bLen = nArgs >= 3 ? int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2])) * eb : (totB - bOff)
+      if bOff < 0 || bLen < 0 || bOff + bLen > totB { return errRes(ERR_RANGE, "TypedArray range out of bounds", 1) }
+      bs = a.bufs
+      vid = bs.allocView(kind, a0L, bOff, bLen)
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_VIEW, vid), 1)
+    }
+    if a0H == val.HI_ARR || a0H == val.HI_VIEW {
+      srcArr = a0H == val.HI_ARR ? a0L : iterableToArray(a, a0H, a0L)
+      n = a.arrLength(srcArr)
+      if !a.chargeMem(n * eb + 16) { return errRes(ERR_RANGE, "Out of memory allocating TypedArray", 1) }
+      bs = a.bufs
+      bid = bs.allocBuf(n * eb)
+      vid = bs.allocView(kind, bid, 0, n * eb)
+      for i in 0..n {
+        el = a.getArrElem(srcArr, i)
+        bs.taSet(vid, i, builtins.valToFloat(a, el.hi, el.lo))
+      }
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_VIEW, vid), n + 1)
+    }
+    cnt = int(builtins.valToFloat(a, a0H, a0L))
+    if cnt < 0 || cnt > 1048576 { return errRes(ERR_RANGE, "Invalid typed array length", 1) }
+    if !a.chargeMem(cnt * eb + 16) { return errRes(ERR_RANGE, "Out of memory allocating TypedArray", 1) }
+    bs = a.bufs
+    bid = bs.allocBuf(cnt * eb)
+    vid = bs.allocView(kind, bid, 0, cnt * eb)
+    a.bufs = bs
+    return okRes(val.mkTagged(val.HI_VIEW, vid), 1)
+  }
+
+  fn callNative {
+    // -------------------------------------------------------------------------
+    // Math extended
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_MATH_RANDOM {
+      u = a.nextRngU32()
+      return okRes(val.mkFloat(rngToFloat(u)), 1)
+    }
+    if nfId >= builtins.NF_MATH_LOG && nfId <= builtins.NF_MATH_TAN {
+      h0 = nArgs > 0 ? argHi[argOff] : val.HI_PRIM
+      l0 = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      return okRes(builtins.jsMathUnary(nfId, a, h0, l0), 1)
+    }
+    if nfId == builtins.NF_MATH_CBRT {
+      h0 = nArgs > 0 ? argHi[argOff] : val.HI_PRIM
+      l0 = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      return okRes(builtins.jsMathUnary(nfId, a, h0, l0), 1)
+    }
+    if (nfId == builtins.NF_MATH_HYPOT) {
+      sumSq: float = 0.0
+      for i in 0..nArgs {
+        v: float = builtins.valToFloat(a, argHi[argOff + i], argLo[argOff + i])
+        sumSq = sumSq + v * v
+      }
+      return okRes(val.mkNum(builtins.jsSqrt(sumSq)), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Object extended
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_OBJ_FROM_ENTRIES {
+      obj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+      if nArgs > 0 {
+        arr = iterableToArray(a, argHi[argOff], argLo[argOff])
+        n = a.arrLength(arr)
+        for i in 0..n {
+          pair = a.getArrElem(arr, i)
+          if pair.hi == val.HI_ARR {
+            kVal = a.getArrElem(pair.lo, 0)
+            vVal = a.getArrElem(pair.lo, 1)
+            kStr = builtins.valToStr(a, kVal.hi, kVal.lo)
+            if kStr != "__proto__" {
+              kh = a.internStr(kStr)
+              a.setObjProp(obj, kh, vVal.hi, vVal.lo)
+            }
+          }
+        }
+      }
+      return okRes(val.mkObj(obj), 1)
+    }
+    if nfId == builtins.NF_OBJ_SEAL {
+      if nArgs > 0 && argHi[argOff] == val.HI_OBJ { a.sealObj(argLo[argOff]) }
+      return okRes(nArgs > 0 ? val.mkTagged(argHi[argOff], argLo[argOff]) : val.mkUndefined(), 1)
+    }
+    if nfId == builtins.NF_OBJ_IS_SEALED {
+      if nArgs == 0 || argHi[argOff] != val.HI_OBJ { return okRes(val.mkBool(true), 1) }
+      return okRes(val.mkBool(a.isObjSealed(argLo[argOff])), 1)
+    }
+    if nfId == builtins.NF_OBJ_PREVENT_EXT || nfId == builtins.NF_REFLECT_PREVENT_EXT {
+      if nArgs > 0 && argHi[argOff] == val.HI_OBJ { a.preventExtObj(argLo[argOff]) }
+      if nfId == builtins.NF_REFLECT_PREVENT_EXT { return okRes(val.mkBool(true), 1) }
+      return okRes(nArgs > 0 ? val.mkTagged(argHi[argOff], argLo[argOff]) : val.mkUndefined(), 1)
+    }
+    if nfId == builtins.NF_OBJ_IS_EXTENSIBLE || nfId == builtins.NF_REFLECT_IS_EXT {
+      if nArgs == 0 || argHi[argOff] != val.HI_OBJ { return okRes(val.mkBool(false), 1) }
+      return okRes(val.mkBool(a.isObjExtensible(argLo[argOff])), 1)
+    }
+    if nfId == builtins.NF_OBJ_GET_PROTO || nfId == builtins.NF_REFLECT_GET_PROTO {
+      if nArgs == 0 { return errRes(ERR_TYPE, "Cannot convert undefined to object", 1) }
+      th = argHi[argOff]; tl = argLo[argOff]
+      if th == val.HI_OBJ || th == val.HI_ERROR {
+        if val.isRomHandle(tl) {
+          ri = val.handleIndex(tl)
+          pr = a.romObjProto[ri]
+          return okRes(pr == arena.NULL_HANDLE ? val.mkNull() : val.mkObj(pr), 1)
+        }
+        pr = a.objProto[tl]
+        return okRes(pr == arena.NULL_HANDLE ? val.mkNull() : val.mkObj(pr), 1)
+      }
+      if th == val.HI_ARR { return okRes(val.mkRomObj(arena.ROM_OBJ_ARRAY_PROTO), 1) }
+      return okRes(val.mkNull(), 1)
+    }
+    if nfId == builtins.NF_OBJ_SET_PROTO || nfId == builtins.NF_REFLECT_SET_PROTO {
+      if nArgs < 2 || argHi[argOff] != val.HI_OBJ {
+        if nfId == builtins.NF_REFLECT_SET_PROTO { return okRes(val.mkBool(false), 1) }
+        return errRes(ERR_TYPE, "Object.setPrototypeOf target must be an object", 1)
+      }
+      prH = arena.NULL_HANDLE
+      if argHi[argOff + 1] == val.HI_OBJ { prH = argLo[argOff + 1] }
+      else if !val.isNull(argHi[argOff + 1], argLo[argOff + 1]) {
+        return errRes(ERR_TYPE, "Prototype must be an object or null", 1)
+      }
+      rc = a.setObjProto(argLo[argOff], prH)
+      if rc != arena.OK {
+        if nfId == builtins.NF_REFLECT_SET_PROTO { return okRes(val.mkBool(false), 1) }
+        return errRes(ERR_TYPE, "Cannot set prototype of non-extensible or frozen object", 1)
+      }
+      if nfId == builtins.NF_REFLECT_SET_PROTO { return okRes(val.mkBool(true), 1) }
+      return okRes(val.mkObj(argLo[argOff]), 1)
+    }
+    if nfId == builtins.NF_OBJ_GET_OWN_NAMES {
+      out = a.allocArr(4)
+      if nArgs > 0 && (argHi[argOff] == val.HI_OBJ || argHi[argOff] == val.HI_ERROR) && !val.isRomHandle(argLo[argOff]) && argLo[argOff] < builtins.NS_BASE {
+        sh = a.objShape[argLo[argOff]]
+        cnt = a.shapes.getPropCount(sh)
+        if cnt > 0 {
+          ks = u32[cnt]
+          a.shapes.collectKeys(sh, ks)
+          for i in 0..cnt { a.arrPush(out, val.HI_STR, ks[i]) }
+        }
+      } else if nArgs > 0 && argHi[argOff] == val.HI_ARR {
+        n = a.arrLength(argLo[argOff])
+        for i in 0..n {
+          sh = a.internStr(builtins.formatNum(i + 0.0))
+          a.arrPush(out, val.HI_STR, sh)
+        }
+        lh = a.internStr("length")
+        a.arrPush(out, val.HI_STR, lh)
+      }
+      return okRes(val.mkArr(out), 1)
+    }
+    if nfId == builtins.NF_OBJ_DEFINE_PROP {
+      if nArgs < 3 || argHi[argOff] != val.HI_OBJ || argHi[argOff + 2] != val.HI_OBJ {
+        return errRes(ERR_TYPE, "Invalid arguments to Object.defineProperty", 1)
+      }
+      o = argLo[argOff]
+      kStr = builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1])
+      if kStr == "__proto__" { return errRes(ERR_TYPE, "'__proto__' mutation is forbidden", 1) }
+      kh = a.internStr(kStr)
+      desc = argLo[argOff + 2]
+      getKh = a.internStr("get")
+      setKh = a.internStr("set")
+      valKh = a.internStr("value")
+      hasG = a.hasOwnProp(desc, getKh)
+      hasS = a.hasOwnProp(desc, setKh)
+      if hasG || hasS {
+        gv = hasG ? a.getObjPropByKey(desc, getKh) : val.mkUndefined()
+        sv = hasS ? a.getObjPropByKey(desc, setKh) : val.mkUndefined()
+        rc = a.defineAccessor(o, kh, gv.hi, gv.lo, sv.hi, sv.lo)
+        if rc != arena.OK { return errRes(ERR_TYPE, "Cannot define property on frozen/ROM object", 1) }
+      } else {
+        vv = a.getObjPropByKey(desc, valKh)
+        rc = a.setObjProp(o, kh, vv.hi, vv.lo)
+        if rc != arena.OK { return errRes(ERR_TYPE, "Cannot define property on frozen/ROM object", 1) }
+      }
+      return okRes(val.mkObj(o), 1)
+    }
+    if nfId == builtins.NF_OBJ_TO_STRING {
+      tag = "[object Object]"
+      if thisHi == val.HI_ARR { tag = "[object Array]" }
+      else if thisHi == val.HI_STR { tag = "[object String]" }
+      else if val.isNum(thisHi) { tag = "[object Number]" }
+      else if val.isBool(thisHi, thisLo) { tag = "[object Boolean]" }
+      else if val.isNull(thisHi, thisLo) { tag = "[object Null]" }
+      else if val.isUndefined(thisHi, thisLo) { tag = "[object Undefined]" }
+      else if thisHi == val.HI_MAP { tag = "[object Map]" }
+      else if thisHi == val.HI_SET { tag = "[object Set]" }
+      else if thisHi == val.HI_REGEX { tag = "[object RegExp]" }
+      else if thisHi == val.HI_DATE { tag = "[object Date]" }
+      else if thisHi == val.HI_PROMISE { tag = "[object Promise]" }
+      else if val.isFn(thisHi) { tag = "[object Function]" }
+      sh = a.internStr(tag)
+      return okRes(val.mkStr(sh), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Array extended
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_ARR_FROM {
+      if nArgs == 0 { return errRes(ERR_TYPE, "Array.from requires an iterable", 1) }
+      a0H = argHi[argOff]; a0L = argLo[argOff]
+      if a0H == val.HI_ARR {
+        n = a.arrLength(a0L)
+        out = a.allocArr(n)
+        for i in 0..n {
+          el = a.getArrElem(a0L, i)
+          a.arrPush(out, el.hi, el.lo)
+        }
+        return okRes(val.mkArr(out), n + 1)
+      }
+      if a0H == val.HI_OBJ {
+        lKh = a.internStr("length")
+        lv = a.getObjPropByKey(a0L, lKh)
+        ln = int(builtins.valToFloat(a, lv.hi, lv.lo))
+        if ln < 0 { ln = 0 }
+        out = a.allocArr(ln)
+        for i in 0..ln {
+          ikh = a.internStr(builtins.formatNum(i + 0.0))
+          el = a.getObjPropByKey(a0L, ikh)
+          a.arrPush(out, el.hi, el.lo)
+        }
+        return okRes(val.mkArr(out), ln + 1)
+      }
+      out = iterableToArray(a, a0H, a0L)
+      return okRes(val.mkArr(out), 1)
+    }
+    if nfId == builtins.NF_ARR_OF {
+      out = a.allocArr(nArgs)
+      for i in 0..nArgs { a.arrPush(out, argHi[argOff + i], argLo[argOff + i]) }
+      return okRes(val.mkArr(out), 1)
+    }
+    if nfId == builtins.NF_ARR_FLAT {
+      depth = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 1
+      out = a.allocArr(8)
+      if thisHi == val.HI_ARR {
+        // Iterative depth-limited flatten
+        cur = thisLo
+        rem = depth
+        if rem <= 0 {
+          n = a.arrLength(cur)
+          for i in 0..n { el = a.getArrElem(cur, i); a.arrPush(out, el.hi, el.lo) }
+        } else {
+          // Up to 8 levels cleanly without recursion
+          if rem > 8 { rem = 8 }
+          src = cur
+          for step in 0..rem {
+            nxt = a.allocArr(a.arrLength(src) * 2)
+            n = a.arrLength(src)
+            for i in 0..n {
+              el = a.getArrElem(src, i)
+              if el.hi == val.HI_ARR {
+                m = a.arrLength(el.lo)
+                for j in 0..m {
+                  sub = a.getArrElem(el.lo, j)
+                  a.arrPush(nxt, sub.hi, sub.lo)
+                }
+              } else {
+                a.arrPush(nxt, el.hi, el.lo)
+              }
+            }
+            src = nxt
+          }
+          out = src
+        }
+      }
+      return okRes(val.mkArr(out), 1)
+    }
+    if nfId == builtins.NF_ARR_AT {
+      if thisHi != val.HI_ARR { return okRes(val.mkUndefined(), 1) }
+      n = a.arrLength(thisLo)
+      idx = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      if idx < 0 { idx = n + idx }
+      if idx < 0 || idx >= n { return okRes(val.mkUndefined(), 1) }
+      return okRes(a.getArrElem(thisLo, idx), 1)
+    }
+    if nfId == builtins.NF_ARR_FILL {
+      if thisHi != val.HI_ARR { return okRes(val.mkTagged(thisHi, thisLo), 1) }
+      n = a.arrLength(thisLo)
+      vHi = nArgs > 0 ? argHi[argOff] : val.HI_PRIM
+      vLo = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      st = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : 0
+      en = nArgs >= 3 ? int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2])) : n
+      if st < 0 { st = n + st; if st < 0 { st = 0 } }
+      if en < 0 { en = n + en; if en < 0 { en = 0 } }
+      if en > n { en = n }
+      for i in st..en { a.setArrElem(thisLo, i, vHi, vLo) }
+      return okRes(val.mkArr(thisLo), 1)
+    }
+    if nfId == builtins.NF_ARR_SPLICE {
+      if thisHi != val.HI_ARR { return okRes(val.mkArr(a.allocArr(0)), 1) }
+      n = a.arrLength(thisLo)
+      st = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      if st < 0 { st = n + st; if st < 0 { st = 0 } }
+      if st > n { st = n }
+      delCnt = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : (n - st)
+      if delCnt < 0 { delCnt = 0 }
+      if delCnt > n - st { delCnt = n - st }
+      removed = a.allocArr(delCnt)
+      for i in 0..delCnt {
+        el = a.getArrElem(thisLo, st + i)
+        a.arrPush(removed, el.hi, el.lo)
+      }
+      insCnt = nArgs > 2 ? (nArgs - 2) : 0
+      tailCnt = n - (st + delCnt)
+      tailHi = u32[tailCnt > 0 ? tailCnt : 1]
+      tailLo = u32[tailCnt > 0 ? tailCnt : 1]
+      for i in 0..tailCnt {
+        el = a.getArrElem(thisLo, st + delCnt + i)
+        tailHi[i] = el.hi; tailLo[i] = el.lo
+      }
+      a.arrLen[thisLo] = st
+      for i in 0..insCnt { a.arrPush(thisLo, argHi[argOff + 2 + i], argLo[argOff + 2 + i]) }
+      for i in 0..tailCnt { a.arrPush(thisLo, tailHi[i], tailLo[i]) }
+      return okRes(val.mkArr(removed), n + 1)
+    }
+    if nfId == builtins.NF_ARR_KEYS {
+      n = thisHi == val.HI_ARR ? a.arrLength(thisLo) : 0
+      out = a.allocArr(n)
+      for i in 0..n { a.arrPush(out, val.HI_SMI, val.encodeSmiLo(i)) }
+      return okRes(val.mkArr(out), 1)
+    }
+    if nfId == builtins.NF_ARR_VALUES {
+      n = thisHi == val.HI_ARR ? a.arrLength(thisLo) : 0
+      out = a.allocArr(n)
+      for i in 0..n { el = a.getArrElem(thisLo, i); a.arrPush(out, el.hi, el.lo) }
+      return okRes(val.mkArr(out), 1)
+    }
+    if nfId == builtins.NF_ARR_ENTRIES {
+      n = thisHi == val.HI_ARR ? a.arrLength(thisLo) : 0
+      out = a.allocArr(n)
+      for i in 0..n {
+        pair = a.allocArr(2)
+        el = a.getArrElem(thisLo, i)
+        a.arrPush(pair, val.HI_SMI, val.encodeSmiLo(i))
+        a.arrPush(pair, el.hi, el.lo)
+        a.arrPush(out, val.HI_ARR, pair)
+      }
+      return okRes(val.mkArr(out), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // String extended & RegExp integration
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_STR_FROM_CHAR_CODE {
+      sb = str.builder(cap: nArgs + 4)
+      for i in 0..nArgs {
+        cp = int(builtins.valToFloat(a, argHi[argOff + i], argLo[argOff + i])).and(65535)
+        if cp < 128 { sb.push.byte(cp) }
+        else if cp < 2048 {
+          sb.push.byte(192.or(cp.shr.u(6)))
+          sb.push.byte(128.or(cp.and(63)))
+        } else {
+          sb.push.byte(224.or(cp.shr.u(12)))
+          sb.push.byte(128.or(cp.shr.u(6).and(63)))
+          sb.push.byte(128.or(cp.and(63)))
+        }
+      }
+      sh = a.internStr(sb.str())
+      return okRes(val.mkStr(sh), 1)
+    }
+    if nfId == builtins.NF_STR_PAD_START || nfId == builtins.NF_STR_PAD_END {
+      s = builtins.valToStr(a, thisHi, thisLo)
+      tLen = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      if tLen <= s.len { sh = a.internStr(s); return okRes(val.mkStr(sh), 1) }
+      pad = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1]) : " "
+      if pad.len == 0 { sh = a.internStr(s); return okRes(val.mkStr(sh), 1) }
+      need = tLen - s.len
+      if need > 65536 { return errRes(ERR_RANGE, "Invalid pad length", 1) }
+      pb = str.builder(cap: tLen + 4)
+      if nfId == builtins.NF_STR_PAD_END { pb.push(s) }
+      for i in 0..need { pb.push.byte(pad.byte(i % pad.len)) }
+      if nfId == builtins.NF_STR_PAD_START { pb.push(s) }
+      sh = a.internStr(pb.str())
+      return okRes(val.mkStr(sh), 1)
+    }
+    if nfId == builtins.NF_STR_AT {
+      s = builtins.valToStr(a, thisHi, thisLo)
+      idx = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      if idx < 0 { idx = s.len + idx }
+      if idx < 0 || idx >= s.len { return okRes(val.mkUndefined(), 1) }
+      sh = a.internStr(s.slice(idx, idx + 1))
+      return okRes(val.mkStr(sh), 1)
+    }
+    if nfId == builtins.NF_STR_LAST_INDEX_OF {
+      s = builtins.valToStr(a, thisHi, thisLo)
+      sub = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
+      maxStart = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : s.len
+      if maxStart > s.len - sub.len { maxStart = s.len - sub.len }
+      found = -1
+      i = maxStart
+      while i >= 0 {
+        if s.slice(i, i + sub.len) == sub { found = i; break }
+        i -= 1
+      }
+      return okRes(val.mkSmi(found), 1)
+    }
+    if nfId == builtins.NF_STR_TRIM_START || nfId == builtins.NF_STR_TRIM_END {
+      s = builtins.valToStr(a, thisHi, thisLo)
+      st = 0; en = s.len
+      if nfId == builtins.NF_STR_TRIM_START {
+        while st < en && (s.byte(st) == 32 || s.byte(st) == 9 || s.byte(st) == 10 || s.byte(st) == 13) { st += 1 }
+      } else {
+        while en > st && (s.byte(en - 1) == 32 || s.byte(en - 1) == 9 || s.byte(en - 1) == 10 || s.byte(en - 1) == 13) { en -= 1 }
+      }
+      sh = a.internStr(s.slice(st, en))
+      return okRes(val.mkStr(sh), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // RegExp constructor, test, exec, and String.match/search/replace/replaceAll
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_REGEXP_CTOR {
+      patStr = ""
+      flgStr = ""
+      if nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) {
+        if argHi[argOff] == val.HI_REGEX {
+          patStr = a.strToVerin(a.rePatHandle[argLo[argOff]])
+          flgStr = a.strToVerin(a.reFlagsHandle[argLo[argOff]])
+        } else {
+          patStr = builtins.valToStr(a, argHi[argOff], argLo[argOff])
+        }
+      }
+      if nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) {
+        flgStr = builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1])
+      }
+      fb = regex.parseFlags(flgStr)
+      prog = regex.compile(patStr, fb)
+      if prog.errMsg != "" { return errRes(ERR_SYNTAX, prog.errMsg, 1) }
+      pH = a.internStr(patStr)
+      fH = a.internStr(flgStr)
+      rid = a.allocRegex(pH, fH, fb)
+      return okRes(val.mkTagged(val.HI_REGEX, rid), 1)
+    }
+    if nfId == builtins.NF_REGEXP_TEST || nfId == builtins.NF_REGEXP_EXEC {
+      if thisHi != val.HI_REGEX { return errRes(ERR_TYPE, "RegExp method called on non-RegExp", 1) }
+      text = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
+      pat = a.strToVerin(a.rePatHandle[thisLo])
+      fb = a.reFlagsBits[thisLo]
+      isGlobal = fb.and(regex.FLAG_G) != 0
+      startPos = isGlobal ? a.reLastIndex[thisLo] : 0
+      if startPos < 0 { startPos = 0 }
+      prog = regex.compile(pat, fb)
+      r = regex.exec(prog, text, startPos, fuelRem)
+      if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in RegExp", r.stepsUsed) }
+      if isGlobal {
+        a.reLastIndex[thisLo] = r.matched ? r.endPos : 0
+      }
+      if nfId == builtins.NF_REGEXP_TEST { return okRes(val.mkBool(r.matched), r.stepsUsed + 1) }
+      if !r.matched { return okRes(val.mkNull(), r.stepsUsed + 1) }
+      return okRes(buildMatchArr(a, text, r, prog.numGroups), r.stepsUsed + 1)
+    }
+    if nfId == builtins.NF_STR_MATCH {
+      text = builtins.valToStr(a, thisHi, thisLo)
+      pat = ""
+      fb = 0
+      if nArgs > 0 && argHi[argOff] == val.HI_REGEX {
+        pat = a.strToVerin(a.rePatHandle[argLo[argOff]])
+        fb = a.reFlagsBits[argLo[argOff]]
+      } else if nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) {
+        pat = builtins.valToStr(a, argHi[argOff], argLo[argOff])
+      }
+      prog = regex.compile(pat, fb)
+      if prog.errMsg != "" { return errRes(ERR_SYNTAX, prog.errMsg, 1) }
+      if fb.and(regex.FLAG_G) != 0 {
+        out = a.allocArr(4)
+        pos = 0
+        steps = 0
+        while pos <= text.len {
+          r = regex.exec(prog, text, pos, fuelRem - steps)
+          steps += r.stepsUsed
+          if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in String.match", steps) }
+          if !r.matched { break }
+          sh = a.internStr(text.slice(r.start, r.endPos))
+          a.arrPush(out, val.HI_STR, sh)
+          pos = r.endPos > pos ? r.endPos : (pos + 1)
+        }
+        if a.arrLength(out) == 0 { return okRes(val.mkNull(), steps + 1) }
+        return okRes(val.mkArr(out), steps + 1)
+      }
+      r = regex.exec(prog, text, 0, fuelRem)
+      if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in String.match", r.stepsUsed) }
+      if !r.matched { return okRes(val.mkNull(), r.stepsUsed + 1) }
+      return okRes(buildMatchArr(a, text, r, prog.numGroups), r.stepsUsed + 1)
+    }
+    if nfId == builtins.NF_STR_SEARCH {
+      text = builtins.valToStr(a, thisHi, thisLo)
+      pat = ""
+      fb = 0
+      if nArgs > 0 && argHi[argOff] == val.HI_REGEX {
+        pat = a.strToVerin(a.rePatHandle[argLo[argOff]])
+        fb = a.reFlagsBits[argLo[argOff]]
+      } else if nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) {
+        pat = builtins.valToStr(a, argHi[argOff], argLo[argOff])
+      }
+      prog = regex.compile(pat, fb)
+      if prog.errMsg != "" { return errRes(ERR_SYNTAX, prog.errMsg, 1) }
+      r = regex.exec(prog, text, 0, fuelRem)
+      if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in String.search", r.stepsUsed) }
+      return okRes(val.mkSmi(r.matched ? r.start : -1), r.stepsUsed + 1)
+    }
+    if nfId == builtins.NF_STR_REPLACE || nfId == builtins.NF_STR_REPLACE_ALL {
+      text = builtins.valToStr(a, thisHi, thisLo)
+      if nArgs < 1 { sh = a.internStr(text); return okRes(val.mkStr(sh), 1) }
+      repl = nArgs >= 2 ? builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1]) : "undefined"
+      if argHi[argOff] == val.HI_REGEX {
+        pat = a.strToVerin(a.rePatHandle[argLo[argOff]])
+        fb = a.reFlagsBits[argLo[argOff]]
+        isG = nfId == builtins.NF_STR_REPLACE_ALL || fb.and(regex.FLAG_G) != 0
+        if nfId == builtins.NF_STR_REPLACE_ALL && fb.and(regex.FLAG_G) == 0 {
+          return errRes(ERR_TYPE, "String.prototype.replaceAll called with a non-global RegExp", 1)
+        }
+        prog = regex.compile(pat, fb)
+        sb = str.builder(cap: text.len + 16)
+        pos = 0
+        steps = 0
+        while pos <= text.len {
+          r = regex.exec(prog, text, pos, fuelRem - steps)
+          steps += r.stepsUsed
+          if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in String.replace", steps) }
+          if !r.matched { break }
+          if r.start > pos { sb.push(text.slice(pos, r.start)) }
+          sb.push(expandRepl(repl, text, r, prog.numGroups))
+          if !isG {
+            pos = r.endPos
+            break
+          }
+          if r.endPos == pos {
+            if pos < text.len { sb.push.byte(text.byte(pos)) }
+            pos += 1
+          } else {
+            pos = r.endPos
+          }
+        }
+        if pos < text.len { sb.push(text.slice(pos, text.len)) }
+        sh = a.internStr(sb.str())
+        return okRes(val.mkStr(sh), steps + 1)
+      }
+      // Literal string replace / replaceAll
+      needle = builtins.valToStr(a, argHi[argOff], argLo[argOff])
+      if needle.len == 0 {
+        if nfId == builtins.NF_STR_REPLACE {
+          sh = a.internStr(repl + text)
+          return okRes(val.mkStr(sh), 1)
+        }
+        sb = str.builder(cap: text.len * 2 + 4)
+        sb.push(repl)
+        for i in 0..text.len { sb.push.byte(text.byte(i)); sb.push(repl) }
+        sh = a.internStr(sb.str())
+        return okRes(val.mkStr(sh), 1)
+      }
+      sb = str.builder(cap: text.len + 16)
+      pos = 0
+      nLen = needle.len
+      while pos <= text.len - nLen {
+        if text.slice(pos, pos + nLen) == needle {
+          sb.push(repl)
+          pos += nLen
+          if (nfId == builtins.NF_STR_REPLACE) { break }
+        } else {
+          sb.push.byte(text.byte(pos))
+          pos += 1
+        }
+      }
+      if pos < text.len { sb.push(text.slice(pos, text.len)) }
+      sh = a.internStr(sb.str())
+      return okRes(val.mkStr(sh), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Map & Set
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_MAP_CTOR {
+      cs = a.cols
+      mid = cs.allocMap()
+      a.cols = cs
+      if nArgs > 0 && !val.isNullish(argHi[argOff], argLo[argOff]) {
+        arr = iterableToArray(a, argHi[argOff], argLo[argOff])
+        n = a.arrLength(arr)
+        cs2 = a.cols
+        for i in 0..n {
+          pair = a.getArrElem(arr, i)
+          if pair.hi == val.HI_ARR {
+            kv = a.getArrElem(pair.lo, 0)
+            vv = a.getArrElem(pair.lo, 1)
+            cs2.mapSet(mid, kv.hi, kv.lo, vv.hi, vv.lo)
+          }
+        }
+        a.cols = cs2
+      }
+      return okRes(val.mkTagged(val.HI_MAP, mid), 1)
+    }
+    if nfId == builtins.NF_MAP_SET {
+      if thisHi != val.HI_MAP { return errRes(ERR_TYPE, "Map.set called on non-Map", 1) }
+      kH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; kL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      vH = nArgs >= 2 ? argHi[argOff + 1] : val.HI_PRIM; vL = nArgs >= 2 ? argLo[argOff + 1] : val.PRIM_UNDEFINED
+      cs = a.cols
+      cs.mapSet(thisLo, kH, kL, vH, vL)
+      a.cols = cs
+      return okRes(val.mkTagged(val.HI_MAP, thisLo), 1)
+    }
+    if nfId == builtins.NF_MAP_GET {
+      if thisHi != val.HI_MAP { return errRes(ERR_TYPE, "Map.get called on non-Map", 1) }
+      kH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; kL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      return okRes(a.cols.mapGet(thisLo, kH, kL), 1)
+    }
+    if nfId == builtins.NF_MAP_HAS {
+      if thisHi != val.HI_MAP { return errRes(ERR_TYPE, "Map.has called on non-Map", 1) }
+      kH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; kL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      return okRes(val.mkBool(a.cols.mapHas(thisLo, kH, kL)), 1)
+    }
+    if nfId == builtins.NF_MAP_DELETE {
+      if thisHi != val.HI_MAP { return errRes(ERR_TYPE, "Map.delete called on non-Map", 1) }
+      kH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; kL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      cs = a.cols
+      ok = cs.mapDelete(thisLo, kH, kL)
+      a.cols = cs
+      return okRes(val.mkBool(ok), 1)
+    }
+    if nfId == builtins.NF_MAP_CLEAR {
+      if thisHi == val.HI_MAP { cs = a.cols; cs.mapClear(thisLo); a.cols = cs }
+      return okRes(val.mkUndefined(), 1)
+    }
+    if nfId == builtins.NF_MAP_KEYS || nfId == builtins.NF_MAP_VALUES || nfId == builtins.NF_MAP_ENTRIES {
+      if thisHi != val.HI_MAP { return errRes(ERR_TYPE, "Map method called on non-Map", 1) }
+      if nfId == builtins.NF_MAP_ENTRIES { return okRes(val.mkArr(iterableToArray(a, thisHi, thisLo)), 1) }
+      out = a.allocArr(a.cols.mapSize[thisLo])
+      e = a.cols.mapHead[thisLo]
+      while e != collections.NO_ENTRY {
+        if a.cols.entDeleted[e] == 0 {
+          if nfId == builtins.NF_MAP_KEYS { a.arrPush(out, a.cols.entKeyHi[e], a.cols.entKeyLo[e]) }
+          else { a.arrPush(out, a.cols.entValHi[e], a.cols.entValLo[e]) }
+        }
+        e = a.cols.entNext[e]
+      }
+      return okRes(val.mkArr(out), 1)
+    }
+
+    if nfId == builtins.NF_SET_CTOR {
+      cs = a.cols
+      sid = cs.allocSet()
+      a.cols = cs
+      if nArgs > 0 && !val.isNullish(argHi[argOff], argLo[argOff]) {
+        arr = iterableToArray(a, argHi[argOff], argLo[argOff])
+        n = a.arrLength(arr)
+        cs2 = a.cols
+        for i in 0..n {
+          el = a.getArrElem(arr, i)
+          cs2.setAdd(sid, el.hi, el.lo)
+        }
+        a.cols = cs2
+      }
+      return okRes(val.mkTagged(val.HI_SET, sid), 1)
+    }
+    if nfId == builtins.NF_SET_ADD {
+      if thisHi != val.HI_SET { return errRes(ERR_TYPE, "Set.add called on non-Set", 1) }
+      vH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; vL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      cs = a.cols
+      cs.setAdd(thisLo, vH, vL)
+      a.cols = cs
+      return okRes(val.mkTagged(val.HI_SET, thisLo), 1)
+    }
+    if nfId == builtins.NF_SET_HAS {
+      if thisHi != val.HI_SET { return errRes(ERR_TYPE, "Set.has called on non-Set", 1) }
+      vH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; vL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      return okRes(val.mkBool(a.cols.setHas(thisLo, vH, vL)), 1)
+    }
+    if nfId == builtins.NF_SET_DELETE {
+      if thisHi != val.HI_SET { return errRes(ERR_TYPE, "Set.delete called on non-Set", 1) }
+      vH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; vL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      cs = a.cols
+      ok = cs.setDelete(thisLo, vH, vL)
+      a.cols = cs
+      return okRes(val.mkBool(ok), 1)
+    }
+    if nfId == builtins.NF_SET_CLEAR {
+      if thisHi == val.HI_SET { cs = a.cols; cs.setClear(thisLo); a.cols = cs }
+      return okRes(val.mkUndefined(), 1)
+    }
+    if nfId == builtins.NF_SET_VALUES {
+      return okRes(val.mkArr(iterableToArray(a, thisHi, thisLo)), 1)
+    }
+    if nfId == builtins.NF_SET_ENTRIES {
+      arr = iterableToArray(a, thisHi, thisLo)
+      n = a.arrLength(arr)
+      out = a.allocArr(n)
+      for i in 0..n {
+        el = a.getArrElem(arr, i)
+        pair = a.allocArr(2)
+        a.arrPush(pair, el.hi, el.lo)
+        a.arrPush(pair, el.hi, el.lo)
+        a.arrPush(out, val.HI_ARR, pair)
+      }
+      return okRes(val.mkArr(out), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // ArrayBuffer / TypedArrays / DataView / TextEncoder / TextDecoder
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_AB_CTOR {
+      n = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      if n < 0 || n > 4194304 { return errRes(ERR_RANGE, "Invalid ArrayBuffer length", 1) }
+      if !a.chargeMem(n + 16) { return errRes(ERR_RANGE, "Out of memory allocating ArrayBuffer", 1) }
+      bs = a.bufs
+      bid = bs.allocBuf(n)
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_BUF, bid), 1)
+    }
+    if nfId == builtins.NF_AB_SLICE {
+      if thisHi != val.HI_BUF { return errRes(ERR_TYPE, "ArrayBuffer.slice called on non-ArrayBuffer", 1) }
+      tot = a.bufs.bufLen[thisLo]
+      st = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      en = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : tot
+      if st < 0 { st = tot + st; if st < 0 { st = 0 } }
+      if en < 0 { en = tot + en; if en < 0 { en = 0 } }
+      if st > tot { st = tot }
+      if en > tot { en = tot }
+      ln = en > st ? (en - st) : 0
+      bs = a.bufs
+      nid = bs.allocBuf(ln)
+      srcOff = bs.bufOff[thisLo] + st
+      dstOff = bs.bufOff[nid]
+      for i in 0..ln { bs.rawBytes[dstOff + i] = bs.rawBytes[srcOff + i] }
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_BUF, nid), 1)
+    }
+    if nfId == builtins.NF_TA_UINT8_CTOR { return callTypedArrayCtor(a, typed_array.KIND_UINT8, argHi, argLo, argOff, nArgs) }
+    if nfId == builtins.NF_TA_INT8_CTOR { return callTypedArrayCtor(a, typed_array.KIND_INT8, argHi, argLo, argOff, nArgs) }
+    if nfId == builtins.NF_TA_UINT16_CTOR { return callTypedArrayCtor(a, typed_array.KIND_UINT16, argHi, argLo, argOff, nArgs) }
+    if nfId == builtins.NF_TA_INT16_CTOR { return callTypedArrayCtor(a, typed_array.KIND_INT16, argHi, argLo, argOff, nArgs) }
+    if nfId == builtins.NF_TA_UINT32_CTOR { return callTypedArrayCtor(a, typed_array.KIND_UINT32, argHi, argLo, argOff, nArgs) }
+    if nfId == builtins.NF_TA_INT32_CTOR { return callTypedArrayCtor(a, typed_array.KIND_INT32, argHi, argLo, argOff, nArgs) }
+    if nfId == builtins.NF_TA_FLOAT32_CTOR { return callTypedArrayCtor(a, typed_array.KIND_FLOAT32, argHi, argLo, argOff, nArgs) }
+    if nfId == builtins.NF_TA_FLOAT64_CTOR { return callTypedArrayCtor(a, typed_array.KIND_FLOAT64, argHi, argLo, argOff, nArgs) }
+    if nfId == builtins.NF_TA_SUBARRAY || nfId == builtins.NF_TA_SLICE {
+      if thisHi != val.HI_VIEW { return errRes(ERR_TYPE, "TypedArray method called on non-TypedArray", 1) }
+      vk = a.bufs.viewKind[thisLo]
+      eb = typed_array.elemBytes(vk)
+      n = a.bufs.viewElemLen[thisLo]
+      st = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      en = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : n
+      if st < 0 { st = n + st; if st < 0 { st = 0 } }
+      if en < 0 { en = n + en; if en < 0 { en = 0 } }
+      if st > n { st = n }
+      if en > n { en = n }
+      cnt = en > st ? (en - st) : 0
+      bs = a.bufs
+      if nfId == builtins.NF_TA_SUBARRAY {
+        vid = bs.allocView(vk, bs.viewBufId[thisLo], bs.viewByteOff[thisLo] + st * eb, cnt * eb)
+        a.bufs = bs
+        return okRes(val.mkTagged(val.HI_VIEW, vid), 1)
+      }
+      nid = bs.allocBuf(cnt * eb)
+      srcOff = bs.bufOff[bs.viewBufId[thisLo]] + bs.viewByteOff[thisLo] + st * eb
+      dstOff = bs.bufOff[nid]
+      for i in 0..(cnt * eb) { bs.rawBytes[dstOff + i] = bs.rawBytes[srcOff + i] }
+      vid = bs.allocView(vk, nid, 0, cnt * eb)
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_VIEW, vid), 1)
+    }
+    if nfId == builtins.NF_TA_SET {
+      if thisHi != val.HI_VIEW || nArgs < 1 { return okRes(val.mkUndefined(), 1) }
+      off = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : 0
+      srcArr = iterableToArray(a, argHi[argOff], argLo[argOff])
+      n = a.arrLength(srcArr)
+      if off < 0 || off + n > a.bufs.viewElemLen[thisLo] { return errRes(ERR_RANGE, "TypedArray.set offset out of bounds", 1) }
+      bs = a.bufs
+      for i in 0..n {
+        el = a.getArrElem(srcArr, i)
+        bs.taSet(thisLo, off + i, builtins.valToFloat(a, el.hi, el.lo))
+      }
+      a.bufs = bs
+      return okRes(val.mkUndefined(), n + 1)
+    }
+    if nfId == builtins.NF_DV_CTOR {
+      if nArgs < 1 || argHi[argOff] != val.HI_BUF { return errRes(ERR_TYPE, "First argument to DataView must be an ArrayBuffer", 1) }
+      bid = argLo[argOff]
+      tot = a.bufs.bufLen[bid]
+      bOff = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : 0
+      bLen = nArgs >= 3 ? int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2])) : (tot - bOff)
+      if bOff < 0 || bLen < 0 || bOff + bLen > tot { return errRes(ERR_RANGE, "DataView range out of bounds", 1) }
+      bs = a.bufs
+      vid = bs.allocView(typed_array.KIND_DATAVIEW, bid, bOff, bLen)
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_VIEW, vid), 1)
+    }
+    if nfId >= builtins.NF_DV_GET_U8 && nfId <= builtins.NF_DV_GET_F64 {
+      if thisHi != val.HI_VIEW { return errRes(ERR_TYPE, "DataView getter called on non-DataView", 1) }
+      off = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      le = nArgs >= 2 && builtins.valToBool(a, argHi[argOff + 1], argLo[argOff + 1])
+      if nfId == builtins.NF_DV_GET_U8 { return okRes(a.bufs.dvGetUint8(thisLo, off), 1) }
+      if nfId == builtins.NF_DV_GET_I8 { return okRes(a.bufs.dvGetInt8(thisLo, off), 1) }
+      if nfId == builtins.NF_DV_GET_U16 { return okRes(a.bufs.dvGetUint16(thisLo, off, le), 1) }
+      if nfId == builtins.NF_DV_GET_I16 { return okRes(a.bufs.dvGetInt16(thisLo, off, le), 1) }
+      if nfId == builtins.NF_DV_GET_U32 { return okRes(a.bufs.dvGetUint32(thisLo, off, le), 1) }
+      if nfId == builtins.NF_DV_GET_I32 { return okRes(a.bufs.dvGetInt32(thisLo, off, le), 1) }
+      if nfId == builtins.NF_DV_GET_F32 { return okRes(a.bufs.dvGetFloat32(thisLo, off, le), 1) }
+      return okRes(a.bufs.dvGetFloat64(thisLo, off, le), 1)
+    }
+    if nfId >= builtins.NF_DV_SET_U8 && nfId <= builtins.NF_DV_SET_F64 {
+      if thisHi != val.HI_VIEW { return errRes(ERR_TYPE, "DataView setter called on non-DataView", 1) }
+      off = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      fv: float = nArgs >= 2 ? builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1]) : 0.0
+      le = nArgs >= 3 && builtins.valToBool(a, argHi[argOff + 2], argLo[argOff + 2])
+      bs = a.bufs
+      if nfId == builtins.NF_DV_SET_U8 { bs.dvSetUint8(thisLo, off, int(fv)) }
+      else if nfId == builtins.NF_DV_SET_I8 { bs.dvSetUint8(thisLo, off, int(fv)) }
+      else if nfId == builtins.NF_DV_SET_U16 || nfId == builtins.NF_DV_SET_I16 { bs.dvSetUint16(thisLo, off, int(fv), le) }
+      else if nfId == builtins.NF_DV_SET_U32 || nfId == builtins.NF_DV_SET_I32 { bs.dvSetUint32(thisLo, off, val.toUint32(fv), le) }
+      else if nfId == builtins.NF_DV_SET_F32 { bs.dvSetFloat32(thisLo, off, fv, le) }
+      else { bs.dvSetFloat64(thisLo, off, fv, le) }
+      a.bufs = bs
+      return okRes(val.mkUndefined(), 1)
+    }
+    if nfId == builtins.NF_TEXT_ENC_CTOR { return okRes(val.mkTagged(val.HI_TEXT_ENC, 0), 1) }
+    if nfId == builtins.NF_TEXT_ENC_ENCODE {
+      s = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : ""
+      bs = a.bufs
+      vid = bs.encodeUtf8(s)
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_VIEW, vid), 1)
+    }
+    if nfId == builtins.NF_TEXT_DEC_CTOR { return okRes(val.mkTagged(val.HI_TEXT_DEC, 0), 1) }
+    if nfId == builtins.NF_TEXT_DEC_DECODE {
+      if nArgs == 0 { sh = a.internStr(""); return okRes(val.mkStr(sh), 1) }
+      if argHi[argOff] == val.HI_VIEW {
+        s = a.bufs.decodeUtf8(argLo[argOff])
+        sh = a.internStr(s)
+        return okRes(val.mkStr(sh), 1)
+      }
+      if argHi[argOff] == val.HI_BUF {
+        bs = a.bufs
+        vid = bs.allocView(typed_array.KIND_UINT8, argLo[argOff], 0, bs.bufLen[argLo[argOff]])
+        s = bs.decodeUtf8(vid)
+        a.bufs = bs
+        sh = a.internStr(s)
+        return okRes(val.mkStr(sh), 1)
+      }
+      sh = a.internStr("")
+      return okRes(val.mkStr(sh), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // URL, URLSearchParams, encodeURIComponent, decodeURIComponent
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_ENCODE_URI_COMP {
+      s = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
+      sh = a.internStr(url.encodeUriComponent(s))
+      return okRes(val.mkStr(sh), 1)
+    }
+    if nfId == builtins.NF_DECODE_URI_COMP {
+      s = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
+      sh = a.internStr(url.decodeUriComponent(s))
+      return okRes(val.mkStr(sh), 1)
+    }
+    if nfId == builtins.NF_URL_CTOR {
+      inp = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : ""
+      base = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1]) : ""
+      pu = url.parseUrl(inp, base)
+      if !pu.ok { return errRes(ERR_TYPE, pu.errMsg, 1) }
+      spId = a.allocUrlParams()
+      populateSpFromQuery(a, spId, pu.search)
+      hHref = a.internStr(pu.href)
+      hProto = a.internStr(pu.protocol)
+      hHost = a.internStr(pu.host)
+      hHn = a.internStr(pu.hostname)
+      hPort = a.internStr(pu.port)
+      hPath = a.internStr(pu.pathname)
+      hSearch = a.internStr(pu.search)
+      hHash = a.internStr(pu.hash)
+      hOrig = a.internStr(pu.origin)
+      uid = a.allocUrl(hHref, hProto, hHost, hHn, hPort, hPath, hSearch, hHash, hOrig, spId)
+      return okRes(val.mkTagged(val.HI_URL, uid), 1)
+    }
+    if nfId == builtins.NF_URL_TO_STRING {
+      if thisHi != val.HI_URL { return errRes(ERR_TYPE, "URL.toString called on non-URL", 1) }
+      return okRes(val.mkStr(a.urlHref[thisLo]), 1)
+    }
+    if nfId == builtins.NF_URL_PARAMS_CTOR {
+      spId = a.allocUrlParams()
+      if nArgs > 0 && !val.isNullish(argHi[argOff], argLo[argOff]) {
+        a0H = argHi[argOff]; a0L = argLo[argOff]
+        if a0H == val.HI_STR {
+          populateSpFromQuery(a, spId, a.strToVerin(a0L))
+        } else if a0H == val.HI_OBJ && !val.isRomHandle(a0L) && a0L < builtins.NS_BASE {
+          sh = a.objShape[a0L]
+          cnt = a.shapes.getPropCount(sh)
+          if cnt > 0 {
+            ks = u32[cnt]
+            a.shapes.collectKeys(sh, ks)
+            off = a.objSlotsOff[a0L]
+            for i in 0..cnt {
+              vs = builtins.valToStr(a, a.slotHi[off + i], a.slotLo[off + i])
+              vh = a.internStr(vs)
+              a.spAppend(spId, ks[i], vh)
+            }
+          }
+        } else if a0H == val.HI_ARR {
+          n = a.arrLength(a0L)
+          for i in 0..n {
+            pr = a.getArrElem(a0L, i)
+            if pr.hi == val.HI_ARR {
+              kv = a.getArrElem(pr.lo, 0); vv = a.getArrElem(pr.lo, 1)
+              kh = a.internStr(builtins.valToStr(a, kv.hi, kv.lo))
+              vh = a.internStr(builtins.valToStr(a, vv.hi, vv.lo))
+              a.spAppend(spId, kh, vh)
+            }
+          }
+        }
+      }
+      return okRes(val.mkTagged(val.HI_URL_PARAMS, spId), 1)
+    }
+    if nfId == builtins.NF_SP_GET {
+      if thisHi != val.HI_URL_PARAMS || nArgs < 1 { return okRes(val.mkNull(), 1) }
+      kh = a.internStr(builtins.valToStr(a, argHi[argOff], argLo[argOff]))
+      vh = a.spGet(thisLo, kh)
+      return okRes(vh == arena.NULL_HANDLE ? val.mkNull() : val.mkStr(vh), 1)
+    }
+    if nfId == builtins.NF_SP_GET_ALL {
+      out = a.allocArr(4)
+      if thisHi == val.HI_URL_PARAMS && nArgs >= 1 {
+        kh = a.internStr(builtins.valToStr(a, argHi[argOff], argLo[argOff]))
+        for i in 0..a.spEntryCount {
+          if a.spEntryOwner[i] == thisLo && a.spEntryDel[i] == 0 && a.spEntryKey[i] == kh {
+            a.arrPush(out, val.HI_STR, a.spEntryVal[i])
+          }
+        }
+      }
+      return okRes(val.mkArr(out), 1)
+    }
+    if nfId == builtins.NF_SP_SET || nfId == builtins.NF_SP_APPEND {
+      if thisHi == val.HI_URL_PARAMS && nArgs >= 2 {
+        kh = a.internStr(builtins.valToStr(a, argHi[argOff], argLo[argOff]))
+        vh = a.internStr(builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1]))
+        if nfId == builtins.NF_SP_SET { a.spSet(thisLo, kh, vh) } else { a.spAppend(thisLo, kh, vh) }
+      }
+      return okRes(val.mkUndefined(), 1)
+    }
+    if nfId == builtins.NF_SP_DELETE {
+      if thisHi == val.HI_URL_PARAMS && nArgs >= 1 {
+        kh = a.internStr(builtins.valToStr(a, argHi[argOff], argLo[argOff]))
+        a.spDelete(thisLo, kh)
+      }
+      return okRes(val.mkUndefined(), 1)
+    }
+    if nfId == builtins.NF_SP_HAS {
+      if thisHi != val.HI_URL_PARAMS || nArgs < 1 { return okRes(val.mkBool(false), 1) }
+      kh = a.internStr(builtins.valToStr(a, argHi[argOff], argLo[argOff]))
+      return okRes(val.mkBool(a.spHas(thisLo, kh)), 1)
+    }
+    if nfId == builtins.NF_SP_TO_STRING {
+      if thisHi != val.HI_URL_PARAMS { sh = a.internStr(""); return okRes(val.mkStr(sh), 1) }
+      sh = a.internStr(serializeSp(a, thisLo))
+      return okRes(val.mkStr(sh), 1)
+    }
+    if nfId == builtins.NF_SP_ENTRIES {
+      return okRes(val.mkArr(iterableToArray(a, thisHi, thisLo)), 1)
+    }
+    if nfId == builtins.NF_SP_KEYS || nfId == builtins.NF_SP_VALUES {
+      out = a.allocArr(4)
+      for i in 0..a.spEntryCount {
+        if a.spEntryOwner[i] == thisLo && a.spEntryDel[i] == 0 {
+          h = nfId == builtins.NF_SP_KEYS ? a.spEntryKey[i] : a.spEntryVal[i]
+          a.arrPush(out, val.HI_STR, h)
+        }
+      }
+      return okRes(val.mkArr(out), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Symbol
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_SYMBOL_CTOR {
+      dh = arena.NULL_HANDLE
+      if nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) {
+        dh = a.internStr(builtins.valToStr(a, argHi[argOff], argLo[argOff]))
+      }
+      sid = a.allocSymbol(dh)
+      return okRes(val.mkTagged(val.HI_SYM, sid), 1)
+    }
+    if nfId == builtins.NF_SYMBOL_FOR {
+      ks = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
+      kh = a.internStr(ks)
+      sid = a.symbolFor(kh)
+      return okRes(val.mkTagged(val.HI_SYM, sid), 1)
+    }
+    if nfId == builtins.NF_SYMBOL_KEY_FOR {
+      if nArgs == 0 || argHi[argOff] != val.HI_SYM { return errRes(ERR_TYPE, "Symbol.keyFor requires a Symbol", 1) }
+      sid = argLo[argOff]
+      for i in 0..a.symForCount {
+        if a.symForId[i] == sid { return okRes(val.mkStr(a.symForKey[i]), 1) }
+      }
+      return okRes(val.mkUndefined(), 1)
+    }
+    if nfId == builtins.NF_SYMBOL_TO_STRING {
+      sh = a.internStr(builtins.valToStr(a, thisHi, thisLo))
+      return okRes(val.mkStr(sh), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Date (deterministic virtual clock)
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_DATE_NOW {
+      return okRes(val.mkFloat(a.virtualTimeMs + 0.0), 1)
+    }
+    if nfId == builtins.NF_DATE_PARSE {
+      s = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : ""
+      return okRes(val.mkNum(parseIsoDate(s)), 1)
+    }
+    if (nfId == builtins.NF_DATE_CTOR) {
+      msF: float = a.virtualTimeMs + 0.0
+      if nArgs == 1 {
+        if argHi[argOff] == val.HI_STR {
+          msF = parseIsoDate(a.strToVerin(argLo[argOff]))
+        } else if argHi[argOff] == val.HI_DATE {
+          msF = f64.fromHalves(a.dateMsLo[argLo[argOff]], a.dateMsHi[argLo[argOff]])
+        } else {
+          msF = builtins.valToFloat(a, argHi[argOff], argLo[argOff])
+        }
+      } else if nArgs >= 2 {
+        y = int(builtins.valToFloat(a, argHi[argOff], argLo[argOff]))
+        m = int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1]))
+        d = nArgs >= 3 ? int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2])) : 1
+        hh = nArgs >= 4 ? int(builtins.valToFloat(a, argHi[argOff + 3], argLo[argOff + 3])) : 0
+        mm = nArgs >= 5 ? int(builtins.valToFloat(a, argHi[argOff + 4], argLo[argOff + 4])) : 0
+        ss = nArgs >= 6 ? int(builtins.valToFloat(a, argHi[argOff + 5], argLo[argOff + 5])) : 0
+        ms = nArgs >= 7 ? int(builtins.valToFloat(a, argHi[argOff + 6], argLo[argOff + 6])) : 0
+        msF = utcToEpochMs(y, m, d, hh, mm, ss, ms)
+      }
+      did = a.allocDate(f64.bitsHi(msF), f64.bitsLo(msF))
+      return okRes(val.mkTagged(val.HI_DATE, did), 1)
+    }
+    if nfId == builtins.NF_DATE_GET_TIME {
+      if thisHi != val.HI_DATE { return errRes(ERR_TYPE, "Date method called on non-Date", 1) }
+      msF: float = f64.fromHalves(a.dateMsLo[thisLo], a.dateMsHi[thisLo])
+      return okRes(val.mkNum(msF), 1)
+    }
+    if nfId == builtins.NF_DATE_TO_ISO {
+      if thisHi != val.HI_DATE { return errRes(ERR_TYPE, "Date method called on non-Date", 1) }
+      msF: float = f64.fromHalves(a.dateMsLo[thisLo], a.dateMsHi[thisLo])
+      sh = a.internStr(formatIsoDate(msF))
+      return okRes(val.mkStr(sh), 1)
+    }
+    if nfId >= builtins.NF_DATE_GET_UTC_YEAR && nfId <= builtins.NF_DATE_GET_UTC_MS {
+      if thisHi != val.HI_DATE { return errRes(ERR_TYPE, "Date method called on non-Date", 1) }
+      msF: float = f64.fromHalves(a.dateMsLo[thisLo], a.dateMsHi[thisLo])
+      if msF != msF { return okRes(val.mkNan(), 1) }
+      u = epochMsToUtc(msF)
+      idx = nfId - builtins.NF_DATE_GET_UTC_YEAR
+      return okRes(val.mkSmi(u[idx]), 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Number.prototype.toFixed / toString & Proxy.revocable / revoke / console.log
+    // -------------------------------------------------------------------------
+    if (nfId == builtins.NF_NUM_TO_FIXED) {
+      f: float = builtins.valToFloat(a, thisHi, thisLo)
+      d = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      sh = a.internStr(formatNumFixed(f, d))
+      return okRes(val.mkStr(sh), 1)
+    }
+    if (nfId == builtins.NF_NUM_TO_STRING) {
+      f: float = builtins.valToFloat(a, thisHi, thisLo)
+      rad = nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 10
+      sh = a.internStr(formatNumRadix(f, rad))
+      return okRes(val.mkStr(sh), 1)
+    }
+    if nfId == builtins.NF_PROXY_REVOCABLE {
+      if nArgs < 2 { return errRes(ERR_TYPE, "Proxy.revocable requires target and handler", 1) }
+      tH = argHi[argOff]; tL = argLo[argOff]
+      hH = argHi[argOff + 1]; hL = argLo[argOff + 1]
+      if (!val.isObj(tH) && !val.isFn(tH)) || !val.isObj(hH) {
+        return errRes(ERR_TYPE, "Cannot create proxy with a non-object as target or handler", 1)
+      }
+      pid = a.allocProxy(tH, tL, hH, hL)
+      emptyArgs = a.allocArr(0)
+      revId = a.allocBoundFn(val.HI_NATIVE, builtins.NF_PROXY_REVOKE, val.HI_PROXY, pid, emptyArgs)
+      resObj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+      pKh = a.internStr("proxy")
+      a.setObjProp(resObj, pKh, val.HI_PROXY, pid)
+      rKh = a.internStr("revoke")
+      a.setObjProp(resObj, rKh, val.HI_BOUND_FN, revId)
+      return okRes(val.mkObj(resObj), 1)
+    }
+    if nfId == builtins.NF_PROXY_REVOKE {
+      if thisHi == val.HI_PROXY && thisLo < a.proxyCount {
+        a.proxyRevoked[thisLo] = 1
+      }
+      return okRes(val.mkUndefined(), 1)
+    }
+    if nfId == builtins.NF_FN_BIND {
+      thH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM
+      thL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      bArgs = a.allocArr(nArgs > 1 ? (nArgs - 1) : 0)
+      for i in 1..nArgs { a.arrPush(bArgs, argHi[argOff + i], argLo[argOff + i]) }
+      bid = a.allocBoundFn(thisHi, thisLo, thH, thL, bArgs)
+      return okRes(val.mkTagged(val.HI_BOUND_FN, bid), 1)
+    }
+    if nfId == builtins.NF_CONSOLE_LOG {
+      return okRes(val.mkUndefined(), 1)
+    }
+
+    return okRes(val.mkUndefined(), 1)
+  }
+}

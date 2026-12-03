@@ -1,0 +1,335 @@
+/// Pure-Verin ArrayBuffer, TypedArrays (Int8/Uint8/Int16/Uint16/Int32/Uint32/Float32/Float64),
+/// DataView (LE/BE), TextEncoder, and TextDecoder over flat u8[] slabs (SPEC Section 7.1).
+unit typed_array
+
+use ../val
+
+interface {
+  const KIND_ARRAY_BUFFER: int = 0
+  const KIND_UINT8: int = 1
+  const KIND_INT8: int = 2
+  const KIND_UINT16: int = 3
+  const KIND_INT16: int = 4
+  const KIND_UINT32: int = 5
+  const KIND_INT32: int = 6
+  const KIND_FLOAT32: int = 7
+  const KIND_FLOAT64: int = 8
+  const KIND_DATAVIEW: int = 9
+
+  /// Byte width per element for a TypedArray kind.
+  pure fn elemBytes(kind: int): int
+
+  /// Flat byte-buffer slab backing ArrayBuffers and TypedArray/DataView views.
+  struct BufferSlab {
+    rawBytes: u8[]
+    bufOff: u32[]
+    bufLen: u32[]
+    bufCount: int
+    viewKind: u8[]
+    viewBufId: u32[]
+    viewByteOff: u32[]
+    viewByteLen: u32[]
+    viewElemLen: u32[]
+    viewCount: int
+
+    invariant self.bufCount >= 0
+    invariant self.viewCount >= 0
+
+    pure fn new(): BufferSlab
+    fn allocBuf(var self, byteLen: int): int
+    fn allocView(var self, kind: int, bufId: int, byteOff: int, byteLen: int): int
+    fn allocTyped(var self, kind: int, elemLen: int): int
+    pure fn taGet(self, viewId: int, idx: int): val.JSVal
+    fn taSet(var self, viewId: int, idx: int, f: float)
+    pure fn dvGetUint8(self, viewId: int, off: int): val.JSVal
+    pure fn dvGetInt8(self, viewId: int, off: int): val.JSVal
+    pure fn dvGetUint16(self, viewId: int, off: int, le: bool): val.JSVal
+    pure fn dvGetInt16(self, viewId: int, off: int, le: bool): val.JSVal
+    pure fn dvGetUint32(self, viewId: int, off: int, le: bool): val.JSVal
+    pure fn dvGetInt32(self, viewId: int, off: int, le: bool): val.JSVal
+    pure fn dvGetFloat32(self, viewId: int, off: int, le: bool): val.JSVal
+    pure fn dvGetFloat64(self, viewId: int, off: int, le: bool): val.JSVal
+    fn dvSetUint8(var self, viewId: int, off: int, v: int)
+    fn dvSetUint16(var self, viewId: int, off: int, v: int, le: bool)
+    fn dvSetUint32(var self, viewId: int, off: int, v: int, le: bool)
+    fn dvSetFloat32(var self, viewId: int, off: int, v: float, le: bool)
+    fn dvSetFloat64(var self, viewId: int, off: int, v: float, le: bool)
+    fn encodeUtf8(var self, s: str): int
+    pure fn decodeUtf8(self, viewId: int): str
+  }
+
+  /// Construct a fresh BufferSlab (top-level helper for cross-unit calls).
+  pure fn newSlab(): BufferSlab
+}
+
+impl {
+  fn newSlab {
+    return BufferSlab.new()
+  }
+  fn elemBytes {
+    if kind == KIND_UINT16 || kind == KIND_INT16 { return 2 }
+    if kind == KIND_UINT32 || kind == KIND_INT32 || kind == KIND_FLOAT32 { return 4 }
+    if kind == KIND_FLOAT64 { return 8 }
+    return 1
+  }
+
+  /// Convert IEEE-754 float32 bits (u32) to f64.
+  pure fn f32BitsToF64(bits: int): float {
+    sign = bits.shr.u(31).and(1)
+    exp = bits.shr.u(23).and(255)
+    mant = bits.and(8388607)
+    if exp == 255 {
+      if mant != 0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+      return f64.fromHalves(0, sign == 1 ? val.NEG_INF_HI : val.POS_INF_HI)
+    }
+    if exp == 0 {
+      if mant == 0 { return f64.fromHalves(0, sign == 1 ? val.NEG_ZERO_HI : 0) }
+      // Subnormal float32
+      v: float = (mant + 0.0) / 8388608.0
+      for i in 0..126 { v = v * 0.5 }
+      return sign == 1 ? -v : v
+    }
+    e64 = exp - 127 + 1023
+    hi64 = sign.shl(31).or(e64.shl(20)).or(mant.shr.u(3))
+    lo64 = mant.and(7).shl(29)
+    return f64.fromHalves(lo64, hi64)
+  }
+
+  /// Convert f64 to IEEE-754 float32 bits (u32).
+  pure fn f64ToF32Bits(x: float): int {
+    if x != x { return 2143289344 } // 0x7fc00000
+    hi = f64.bitsHi(x)
+    lo = f64.bitsLo(x)
+    sign = hi.shr.u(31).and(1)
+    exp = hi.shr.u(20).and(2047)
+    if exp == 2047 { return sign.shl(31).or(2139095040) } // +/-Inf
+    if exp == 0 { return sign.shl(31) }
+    e32 = exp - 1023 + 127
+    if e32 >= 255 { return sign.shl(31).or(2139095040) }
+    if e32 <= 0 { return sign.shl(31) }
+    mant = hi.and(1048575).shl(3).or(lo.shr.u(29))
+    return sign.shl(31).or(e32.shl(23)).or(mant)
+  }
+
+  fn BufferSlab.new {
+    return BufferSlab {
+      rawBytes: u8[](cap: 256),
+      bufOff: u32[](cap: 16),
+      bufLen: u32[](cap: 16),
+      bufCount: 0,
+      viewKind: u8[](cap: 16),
+      viewBufId: u32[](cap: 16),
+      viewByteOff: u32[](cap: 16),
+      viewByteLen: u32[](cap: 16),
+      viewElemLen: u32[](cap: 16),
+      viewCount: 0,
+    }
+  }
+
+  fn BufferSlab.allocBuf {
+    n = byteLen > 0 ? byteLen : 0
+    off = self.rawBytes.len
+    for i in 0..n { self.rawBytes.push(0) }
+    id = self.bufCount
+    self.bufOff.push(off)
+    self.bufLen.push(n)
+    self.bufCount += 1
+    return id
+  }
+
+  fn BufferSlab.allocView {
+    eb = elemBytes(kind)
+    eLen = int(byteLen / eb)
+    id = self.viewCount
+    self.viewKind.push(kind)
+    self.viewBufId.push(bufId)
+    self.viewByteOff.push(byteOff)
+    self.viewByteLen.push(byteLen)
+    self.viewElemLen.push(eLen)
+    self.viewCount += 1
+    return id
+  }
+
+  fn BufferSlab.allocTyped {
+    n = elemLen > 0 ? elemLen : 0
+    bl = n * elemBytes(kind)
+    bufId = self.allocBuf(bl)
+    return self.allocView(kind, bufId, 0, bl)
+  }
+
+  fn BufferSlab.taGet {
+    if idx < 0 || idx >= self.viewElemLen[viewId] { return val.mkUndefined() }
+    k = self.viewKind[viewId]
+    eb = elemBytes(k)
+    off = idx * eb
+    if k == KIND_UINT8 { return self.dvGetUint8(viewId, off) }
+    if k == KIND_INT8 { return self.dvGetInt8(viewId, off) }
+    if k == KIND_UINT16 { return self.dvGetUint16(viewId, off, true) }
+    if k == KIND_INT16 { return self.dvGetInt16(viewId, off, true) }
+    if k == KIND_UINT32 { return self.dvGetUint32(viewId, off, true) }
+    if k == KIND_INT32 { return self.dvGetInt32(viewId, off, true) }
+    if k == KIND_FLOAT32 { return self.dvGetFloat32(viewId, off, true) }
+    if k == KIND_FLOAT64 { return self.dvGetFloat64(viewId, off, true) }
+    return val.mkUndefined()
+  }
+
+  fn BufferSlab.taSet {
+    if idx < 0 || idx >= self.viewElemLen[viewId] { return }
+    k = self.viewKind[viewId]
+    eb = elemBytes(k)
+    off = idx * eb
+    if k == KIND_UINT8 || k == KIND_INT8 { self.dvSetUint8(viewId, off, val.toUint32(f).and(255)); return }
+    if k == KIND_UINT16 || k == KIND_INT16 { self.dvSetUint16(viewId, off, val.toUint32(f).and(65535), true); return }
+    if k == KIND_UINT32 || k == KIND_INT32 { self.dvSetUint32(viewId, off, val.toUint32(f), true); return }
+    if k == KIND_FLOAT32 { self.dvSetFloat32(viewId, off, f, true); return }
+    if k == KIND_FLOAT64 { self.dvSetFloat64(viewId, off, f, true); return }
+  }
+
+  fn BufferSlab.dvGetUint8 {
+    if off < 0 || off >= self.viewByteLen[viewId] { return val.mkUndefined() }
+    base = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId]
+    return val.mkSmi(self.rawBytes[base + off])
+  }
+
+  fn BufferSlab.dvGetInt8 {
+    if off < 0 || off >= self.viewByteLen[viewId] { return val.mkUndefined() }
+    base = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId]
+    b = self.rawBytes[base + off]
+    return val.mkSmi(b >= 128 ? (b - 256) : b)
+  }
+
+  fn BufferSlab.dvGetUint16 {
+    if off < 0 || off + 2 > self.viewByteLen[viewId] { return val.mkUndefined() }
+    p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
+    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256) : (self.rawBytes[p] * 256 + self.rawBytes[p + 1])
+    return val.mkSmi(u)
+  }
+
+  fn BufferSlab.dvGetInt16 {
+    if off < 0 || off + 2 > self.viewByteLen[viewId] { return val.mkUndefined() }
+    p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
+    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256) : (self.rawBytes[p] * 256 + self.rawBytes[p + 1])
+    return val.mkSmi(u >= 32768 ? (u - 65536) : u)
+  }
+
+  fn BufferSlab.dvGetUint32 {
+    if off < 0 || off + 4 > self.viewByteLen[viewId] { return val.mkUndefined() }
+    p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
+    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256 + self.rawBytes[p + 2] * 65536 + self.rawBytes[p + 3] * 16777216) : (self.rawBytes[p] * 16777216 + self.rawBytes[p + 1] * 65536 + self.rawBytes[p + 2] * 256 + self.rawBytes[p + 3])
+    return val.mkNum(u + 0.0)
+  }
+
+  fn BufferSlab.dvGetInt32 {
+    if off < 0 || off + 4 > self.viewByteLen[viewId] { return val.mkUndefined() }
+    p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
+    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256 + self.rawBytes[p + 2] * 65536 + self.rawBytes[p + 3] * 16777216) : (self.rawBytes[p] * 16777216 + self.rawBytes[p + 1] * 65536 + self.rawBytes[p + 2] * 256 + self.rawBytes[p + 3])
+    return val.mkSmi(val.decodeSmiLo(u))
+  }
+
+  fn BufferSlab.dvGetFloat32 {
+    if off < 0 || off + 4 > self.viewByteLen[viewId] { return val.mkUndefined() }
+    p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
+    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256 + self.rawBytes[p + 2] * 65536 + self.rawBytes[p + 3] * 16777216) : (self.rawBytes[p] * 16777216 + self.rawBytes[p + 1] * 65536 + self.rawBytes[p + 2] * 256 + self.rawBytes[p + 3])
+    return val.mkNum(f32BitsToF64(u))
+  }
+
+  fn BufferSlab.dvGetFloat64 {
+    if off < 0 || off + 8 > self.viewByteLen[viewId] { return val.mkUndefined() }
+    p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
+    lo = 0; hi = 0
+    if le {
+      lo = self.rawBytes[p] + self.rawBytes[p + 1] * 256 + self.rawBytes[p + 2] * 65536 + self.rawBytes[p + 3] * 16777216
+      hi = self.rawBytes[p + 4] + self.rawBytes[p + 5] * 256 + self.rawBytes[p + 6] * 65536 + self.rawBytes[p + 7] * 16777216
+    } else {
+      hi = self.rawBytes[p] * 16777216 + self.rawBytes[p + 1] * 65536 + self.rawBytes[p + 2] * 256 + self.rawBytes[p + 3]
+      lo = self.rawBytes[p + 4] * 16777216 + self.rawBytes[p + 5] * 65536 + self.rawBytes[p + 6] * 256 + self.rawBytes[p + 7]
+    }
+    return val.mkNum(f64.fromHalves(lo, hi))
+  }
+
+  fn BufferSlab.dvSetUint8 {
+    if off < 0 || off >= self.viewByteLen[viewId] { return }
+    base = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId]
+    self.rawBytes[base + off] = v.and(255)
+  }
+
+  fn BufferSlab.dvSetUint16 {
+    if off < 0 || off + 2 > self.viewByteLen[viewId] { return }
+    p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
+    if le {
+      self.rawBytes[p] = v.and(255)
+      self.rawBytes[p + 1] = v.shr.u(8).and(255)
+    } else {
+      self.rawBytes[p] = v.shr.u(8).and(255)
+      self.rawBytes[p + 1] = v.and(255)
+    }
+  }
+
+  fn BufferSlab.dvSetUint32 {
+    if off < 0 || off + 4 > self.viewByteLen[viewId] { return }
+    p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
+    u = v.and(4294967295)
+    if le {
+      self.rawBytes[p] = u.and(255)
+      self.rawBytes[p + 1] = u.shr.u(8).and(255)
+      self.rawBytes[p + 2] = u.shr.u(16).and(255)
+      self.rawBytes[p + 3] = u.shr.u(24).and(255)
+    } else {
+      self.rawBytes[p] = u.shr.u(24).and(255)
+      self.rawBytes[p + 1] = u.shr.u(16).and(255)
+      self.rawBytes[p + 2] = u.shr.u(8).and(255)
+      self.rawBytes[p + 3] = u.and(255)
+    }
+  }
+
+  fn BufferSlab.dvSetFloat32 {
+    self.dvSetUint32(viewId, off, f64ToF32Bits(v), le)
+  }
+
+  fn BufferSlab.dvSetFloat64 {
+    if off < 0 || off + 8 > self.viewByteLen[viewId] { return }
+    p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
+    lo = f64.bitsLo(v)
+    hi = f64.bitsHi(v)
+    if le {
+      self.rawBytes[p] = lo.and(255)
+      self.rawBytes[p + 1] = lo.shr.u(8).and(255)
+      self.rawBytes[p + 2] = lo.shr.u(16).and(255)
+      self.rawBytes[p + 3] = lo.shr.u(24).and(255)
+      self.rawBytes[p + 4] = hi.and(255)
+      self.rawBytes[p + 5] = hi.shr.u(8).and(255)
+      self.rawBytes[p + 6] = hi.shr.u(16).and(255)
+      self.rawBytes[p + 7] = hi.shr.u(24).and(255)
+    } else {
+      self.rawBytes[p] = hi.shr.u(24).and(255)
+      self.rawBytes[p + 1] = hi.shr.u(16).and(255)
+      self.rawBytes[p + 2] = hi.shr.u(8).and(255)
+      self.rawBytes[p + 3] = hi.and(255)
+      self.rawBytes[p + 4] = lo.shr.u(24).and(255)
+      self.rawBytes[p + 5] = lo.shr.u(16).and(255)
+      self.rawBytes[p + 6] = lo.shr.u(8).and(255)
+      self.rawBytes[p + 7] = lo.and(255)
+    }
+  }
+
+  fn BufferSlab.encodeUtf8 {
+    n = s.len
+    vid = self.allocTyped(KIND_UINT8, n)
+    base = self.bufOff[self.viewBufId[vid]] + self.viewByteOff[vid]
+    for i in 0..n {
+      self.rawBytes[base + i] = s.byte(i)
+    }
+    return vid
+  }
+
+  fn BufferSlab.decodeUtf8 {
+    bl = self.viewByteLen[viewId]
+    if bl == 0 { return "" }
+    base = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId]
+    sb = str.builder(cap: bl)
+    for i in 0..bl {
+      sb.push.byte(self.rawBytes[base + i])
+    }
+    return sb.str()
+  }
+}

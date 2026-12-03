@@ -1,0 +1,493 @@
+/// 64-bit NaN-boxed JSVal representation and u32 ROM/Isolate arena handle helpers.
+///
+/// Follows SPEC Section 3.1 bit-for-bit using lossless (hi: u32, lo: u32) halves:
+/// - Bits [63:48] (hi >> 16): 16-bit quiet-NaN tag (< 0xfff8 => IEEE-754 f64)
+/// - Bits [47:32] (hi & 0xffff): 16-bit subtag
+/// - Bits [31:0]  (lo): signed i32 Smi or u32 arena handle (bit 31 = 1 => frozen ROM slab)
+unit val
+
+interface {
+  // 16-bit top tags (SPEC Section 3.1)
+  const TAG_PRIM: int = 65528 // 0xfff8
+  const TAG_SMI: int = 65529  // 0xfff9
+  const TAG_STR: int = 65530  // 0xfffa
+  const TAG_OBJ: int = 65531  // 0xfffb
+  const TAG_FN: int = 65532   // 0xfffc
+  const TAG_BUF: int = 65533  // 0xfffd
+  const TAG_SYM: int = 65534  // 0xfffe
+
+  // Pre-shifted unsigned u32 high halves for O(1) tag dispatch
+  const HI_PRIM: int = 4294443008    // 0xfff80000
+  const HI_SMI: int = 4294508544     // 0xfff90000
+  const HI_STR: int = 4294574080     // 0xfffa0000
+  const HI_OBJ: int = 4294639616     // 0xfffb0000 (ordinary Object)
+  const HI_ARR: int = 4294639617     // 0xfffb0001 (Array)
+  const HI_MAP: int = 4294639618     // 0xfffb0002 (Map)
+  const HI_SET: int = 4294639619     // 0xfffb0003 (Set)
+  const HI_PROMISE: int = 4294639620 // 0xfffb0004 (Promise)
+  const HI_PROXY: int = 4294639621   // 0xfffb0005 (Proxy)
+  const HI_ERROR: int = 4294639622   // 0xfffb0006 (Error)
+  const HI_URL: int = 4294639623     // 0xfffb0007 (URL)
+  const HI_URL_PARAMS: int = 4294639624 // 0xfffb0008 (URLSearchParams)
+  const HI_DATE: int = 4294639625    // 0xfffb0009 (Date)
+  const HI_GEN: int = 4294639626     // 0xfffb000a (Generator)
+  const HI_TOOL_NS: int = 4294639627 // 0xfffb000b (Host tools namespace)
+  const HI_CLOSURE: int = 4294705152 // 0xfffc0000 (JS Closure)
+  const HI_NATIVE: int = 4294705153  // 0xfffc0001 (Native / Built-in Function)
+  const HI_ASYNC: int = 4294705154   // 0xfffc0002 (AsyncFrame)
+  const HI_BOUND_FN: int = 4294705155 // 0xfffc0003 (Bound Function)
+  const HI_TOOL_FN: int = 4294705156 // 0xfffc0004 (Host Tool Function)
+  const HI_BUF: int = 4294770688     // 0xfffd0000 (ArrayBuffer)
+  const HI_VIEW: int = 4294770689    // 0xfffd0001 (TypedArray / DataView)
+  const HI_REGEX: int = 4294770690   // 0xfffd0002 (RegExp)
+  const HI_TEXT_ENC: int = 4294770691 // 0xfffd0003 (TextEncoder)
+  const HI_TEXT_DEC: int = 4294770692 // 0xfffd0004 (TextDecoder)
+  const HI_SYM: int = 4294836224     // 0xfffe0000 (Symbol / BigInt)
+
+  // Primitive payloads (lo when hi == HI_PRIM)
+  const PRIM_UNDEFINED: int = 0
+  const PRIM_NULL: int = 1
+  const PRIM_FALSE: int = 2
+  const PRIM_TRUE: int = 3
+  const PRIM_UNINIT: int = 4 // Temporal Dead Zone sentinel
+
+  // Object & function subtags
+  const SUB_OBJECT: int = 0
+  const SUB_ARRAY: int = 1
+  const SUB_MAP: int = 2
+  const SUB_SET: int = 3
+  const SUB_PROMISE: int = 4
+  const SUB_PROXY: int = 5
+  const SUB_ERROR: int = 6
+
+  // Handle bit layout & canonical IEEE-754 constants
+  const ROM_BIT: int = 2147483648       // 0x80000000
+  const HANDLE_MASK: int = 2147483647   // 0x7fffffff
+  const U32_MOD: int = 4294967296       // 2^32
+  const CANON_NAN_HI: int = 2146959360  // 0x7ff80000
+  const POS_INF_HI: int = 2146435072    // 0x7ff00000
+  const NEG_INF_HI: int = 4293918720    // 0xfff00000
+  const NEG_ZERO_HI: int = 2147483648   // 0x80000000
+  const SMI_MIN: int = -2147483648
+  const SMI_MAX: int = 2147483647
+
+  /// 64-bit NaN-boxed JSVal stored as exact unsigned 32-bit halves.
+  struct JSVal {
+    hi: int
+    lo: int
+  }
+
+  // Constructors
+  pure fn mkUndefined(): JSVal
+  pure fn mkNull(): JSVal
+  pure fn mkBool(b: bool): JSVal
+  pure fn mkUninit(): JSVal
+  pure fn mkSmi(n: int): JSVal
+  pure fn mkFloat(x: float): JSVal
+  pure fn mkNum(x: float): JSVal
+  pure fn mkNan(): JSVal
+  pure fn mkStr(handle: int): JSVal
+  pure fn mkRomStr(idx: int): JSVal
+  pure fn mkObj(handle: int): JSVal
+  pure fn mkRomObj(idx: int): JSVal
+  pure fn mkArr(handle: int): JSVal
+  pure fn mkProxy(handle: int): JSVal
+  pure fn mkError(handle: int): JSVal
+  pure fn mkClosure(handle: int): JSVal
+  pure fn mkNativeFn(id: int): JSVal
+  pure fn mkTagged(hi: int, lo: int): JSVal
+
+  // Low-level u32 / i32 / ROM handle helpers
+  pure fn encodeSmiLo(n: int): int
+  pure fn decodeSmiLo(lo: int): int
+  pure fn mkRomHandle(idx: int): int
+  pure fn isRomHandle(lo: int): bool
+  pure fn handleIndex(lo: int): int
+  pure fn getTag(hi: int): int
+  pure fn getSubtag(hi: int): int
+
+  // Fast tag predicates operating directly on (hi, lo)
+  pure fn isFloat(hi: int): bool
+  pure fn isSmi(hi: int): bool
+  pure fn isNum(hi: int): bool
+  pure fn isPrim(hi: int): bool
+  pure fn isUndefined(hi: int, lo: int): bool
+  pure fn isNull(hi: int, lo: int): bool
+  pure fn isNullish(hi: int, lo: int): bool
+  pure fn isBool(hi: int, lo: int): bool
+  pure fn isUninit(hi: int, lo: int): bool
+  pure fn isStr(hi: int): bool
+  pure fn isObj(hi: int): bool
+  pure fn isArr(hi: int): bool
+  pure fn isProxy(hi: int): bool
+  pure fn isError(hi: int): bool
+  pure fn isFn(hi: int): bool
+  pure fn isClosure(hi: int): bool
+  pure fn isNativeFn(hi: int): bool
+  pure fn isHeapRef(hi: int): bool
+  pure fn isMap(hi: int): bool
+  pure fn isSet(hi: int): bool
+  pure fn isPromise(hi: int): bool
+  pure fn isRegex(hi: int): bool
+  pure fn isBuf(hi: int): bool
+  pure fn isView(hi: int): bool
+  pure fn isSym(hi: int): bool
+  pure fn isDate(hi: int): bool
+  pure fn isUrl(hi: int): bool
+  pure fn isUrlParams(hi: int): bool
+  pure fn isGen(hi: int): bool
+
+  // Numeric & ECMAScript abstract operation helpers
+  pure fn toFloat(hi: int, lo: int): float
+  pure fn primToFloat(hi: int, lo: int): float
+  pure fn isNegZero(hi: int, lo: int): bool
+  pure fn isNanVal(hi: int, lo: int): bool
+  pure fn isFiniteNum(hi: int, lo: int): bool
+  pure fn toInt32(x: float): int
+  pure fn toUint32(x: float): int
+  pure fn isTruthyNonStr(hi: int, lo: int): bool
+  pure fn strictEqFast(hi1: int, lo1: int, hi2: int, lo2: int): bool
+}
+
+impl {
+  fn encodeSmiLo {
+    if n < 0 { return n + U32_MOD }
+    return n
+  }
+
+  fn decodeSmiLo {
+    if lo >= ROM_BIT { return lo - U32_MOD }
+    return lo
+  }
+
+  fn mkRomHandle {
+    return idx + ROM_BIT
+  }
+
+  fn isRomHandle {
+    return lo >= ROM_BIT
+  }
+
+  fn handleIndex {
+    if lo >= ROM_BIT { return lo - ROM_BIT }
+    return lo
+  }
+
+  fn getTag {
+    return hi.shr.u(16)
+  }
+
+  fn getSubtag {
+    return hi.and(65535)
+  }
+
+  fn mkUndefined {
+    return JSVal { hi: HI_PRIM, lo: PRIM_UNDEFINED }
+  }
+
+  fn mkNull {
+    return JSVal { hi: HI_PRIM, lo: PRIM_NULL }
+  }
+
+  fn mkBool {
+    return JSVal { hi: HI_PRIM, lo: b ? PRIM_TRUE : PRIM_FALSE }
+  }
+
+  fn mkUninit {
+    return JSVal { hi: HI_PRIM, lo: PRIM_UNINIT }
+  }
+
+  fn mkSmi {
+    return JSVal { hi: HI_SMI, lo: encodeSmiLo(n) }
+  }
+
+  fn mkNan {
+    return JSVal { hi: CANON_NAN_HI, lo: 0 }
+  }
+
+  fn mkFloat {
+    if x != x {
+      return JSVal { hi: CANON_NAN_HI, lo: 0 }
+    }
+    return JSVal { hi: f64.bitsHi(x), lo: f64.bitsLo(x) }
+  }
+
+  fn mkNum {
+    if x != x {
+      return JSVal { hi: CANON_NAN_HI, lo: 0 }
+    }
+    // Preserve -0.0 as IEEE-754 float (distinguishable via Object.is / 1/-0)
+    if x == 0.0 {
+      hi0 = f64.bitsHi(x)
+      if hi0 == NEG_ZERO_HI {
+        return JSVal { hi: NEG_ZERO_HI, lo: 0 }
+      }
+      return JSVal { hi: HI_SMI, lo: 0 }
+    }
+    if x >= -2147483648.0 && x <= 2147483647.0 {
+      ti = int(x)
+      if ti + 0.0 == x {
+        return JSVal { hi: HI_SMI, lo: encodeSmiLo(ti) }
+      }
+    }
+    return JSVal { hi: f64.bitsHi(x), lo: f64.bitsLo(x) }
+  }
+
+  fn mkStr {
+    return JSVal { hi: HI_STR, lo: handle }
+  }
+
+  fn mkRomStr {
+    return JSVal { hi: HI_STR, lo: idx + ROM_BIT }
+  }
+
+  fn mkObj {
+    return JSVal { hi: HI_OBJ, lo: handle }
+  }
+
+  fn mkRomObj {
+    return JSVal { hi: HI_OBJ, lo: idx + ROM_BIT }
+  }
+
+  fn mkArr {
+    return JSVal { hi: HI_ARR, lo: handle }
+  }
+
+  fn mkProxy {
+    return JSVal { hi: HI_PROXY, lo: handle }
+  }
+
+  fn mkError {
+    return JSVal { hi: HI_ERROR, lo: handle }
+  }
+
+  fn mkClosure {
+    return JSVal { hi: HI_CLOSURE, lo: handle }
+  }
+
+  fn mkNativeFn {
+    return JSVal { hi: HI_NATIVE, lo: id }
+  }
+
+  fn mkTagged {
+    return JSVal { hi: hi, lo: lo }
+  }
+
+  fn isFloat {
+    return hi < HI_PRIM
+  }
+
+  fn isSmi {
+    return hi == HI_SMI
+  }
+
+  fn isNum {
+    return hi < HI_PRIM || hi == HI_SMI
+  }
+
+  fn isPrim {
+    return hi == HI_PRIM
+  }
+
+  fn isUndefined {
+    return hi == HI_PRIM && lo == PRIM_UNDEFINED
+  }
+
+  fn isNull {
+    return hi == HI_PRIM && lo == PRIM_NULL
+  }
+
+  fn isNullish {
+    return hi == HI_PRIM && (lo == PRIM_UNDEFINED || lo == PRIM_NULL)
+  }
+
+  fn isBool {
+    return hi == HI_PRIM && (lo == PRIM_FALSE || lo == PRIM_TRUE)
+  }
+
+  fn isUninit {
+    return hi == HI_PRIM && lo == PRIM_UNINIT
+  }
+
+  fn isStr {
+    return hi == HI_STR
+  }
+
+  fn isObj {
+    return hi.shr.u(16) == TAG_OBJ
+  }
+
+  fn isArr {
+    return hi == HI_ARR
+  }
+
+  fn isProxy {
+    return hi == HI_PROXY
+  }
+
+  fn isError {
+    return hi == HI_ERROR
+  }
+
+  fn isFn {
+    return hi.shr.u(16) == TAG_FN
+  }
+
+  fn isClosure {
+    return hi == HI_CLOSURE
+  }
+
+  fn isMap {
+    return hi == HI_MAP
+  }
+
+  fn isSet {
+    return hi == HI_SET
+  }
+
+  fn isPromise {
+    return hi == HI_PROMISE
+  }
+
+  fn isRegex {
+    return hi == HI_REGEX
+  }
+
+  fn isBuf {
+    return hi == HI_BUF
+  }
+
+  fn isView {
+    return hi == HI_VIEW
+  }
+
+  fn isSym {
+    return hi == HI_SYM
+  }
+
+  fn isDate {
+    return hi == HI_DATE
+  }
+
+  fn isUrl {
+    return hi == HI_URL
+  }
+
+  fn isUrlParams {
+    return hi == HI_URL_PARAMS
+  }
+
+  fn isGen {
+    return hi == HI_GEN
+  }
+
+  fn isNativeFn {
+    return hi == HI_NATIVE
+  }
+
+  fn isHeapRef {
+    t = hi.shr.u(16)
+    return t >= TAG_STR && t <= TAG_BUF
+  }
+
+  fn toFloat {
+    if hi == HI_SMI {
+      return decodeSmiLo(lo) + 0.0
+    }
+    return f64.fromHalves(lo, hi)
+  }
+
+  fn primToFloat {
+    if hi == HI_SMI {
+      return decodeSmiLo(lo) + 0.0
+    }
+    if hi < HI_PRIM {
+      return f64.fromHalves(lo, hi)
+    }
+    if hi == HI_PRIM {
+      if lo == PRIM_NULL || lo == PRIM_FALSE { return 0.0 }
+      if lo == PRIM_TRUE { return 1.0 }
+      return f64.fromHalves(0, CANON_NAN_HI)
+    }
+    return f64.fromHalves(0, CANON_NAN_HI)
+  }
+
+  fn isNegZero {
+    return hi == NEG_ZERO_HI && lo == 0
+  }
+
+  fn isNanVal {
+    if hi >= HI_PRIM { return false }
+    f = f64.fromHalves(lo, hi)
+    return f != f
+  }
+
+  fn isFiniteNum {
+    if hi == HI_SMI { return true }
+    if hi >= HI_PRIM { return false }
+    // Exponent bits [30:20] == 0x7ff (2047) means Inf or NaN
+    exp = hi.shr.u(20).and(2047)
+    return exp != 2047
+  }
+
+  fn toInt32 {
+    if x != x || x == 0.0 { return 0 }
+    hi = f64.bitsHi(x)
+    exp = hi.shr.u(20).and(2047)
+    if exp == 2047 { return 0 }
+    // Fast path for values already within signed 32-bit range
+    if x >= -2147483648.0 && x <= 2147483647.0 {
+      return int(x)
+    }
+    // Truncate toward zero: for large floats >= 2^52 they are already integers,
+    // and for intermediate values use q = floor(|x| / 2^32) via float division + int()
+    ax = x < 0.0 ? -x : x
+    if ax >= 9007199254740992.0 {
+      // Exact multiple of 2^32 (exponent >= 53 means low 32 bits are 0)
+      return 0
+    }
+    t = int(x) + 0.0
+    q = int(t / 4294967296.0) + 0.0
+    m = t - q * 4294967296.0
+    if m < 0.0 { m = m + 4294967296.0 }
+    if m >= 4294967296.0 { m = m - 4294967296.0 }
+    u = int(m)
+    if u >= 2147483648 { return u - 4294967296 }
+    return u
+  }
+
+  fn toUint32 {
+    i = toInt32(x)
+    if i < 0 { return i + 4294967296 }
+    return i
+  }
+
+  fn isTruthyNonStr {
+    if hi == HI_SMI { return lo != 0 }
+    if hi == HI_PRIM { return lo == PRIM_TRUE }
+    if hi < HI_PRIM {
+      f = f64.fromHalves(lo, hi)
+      return f != 0.0 && f == f
+    }
+    // Objects, arrays, functions, proxies, symbols are always truthy
+    return true
+  }
+
+  fn strictEqFast {
+    // Fast path: identical bits (except NaN!)
+    if hi1 == hi2 && lo1 == lo2 {
+      if hi1 < HI_PRIM {
+        f = f64.fromHalves(lo1, hi1)
+        return f == f
+      }
+      return true
+    }
+    // Both numeric (handles Smi vs float, and +0.0 vs -0.0)
+    n1 = hi1 < HI_PRIM || hi1 == HI_SMI
+    n2 = hi2 < HI_PRIM || hi2 == HI_SMI
+    if n1 && n2 {
+      return toFloat(hi1, lo1) == toFloat(hi2, lo2)
+    }
+    return false
+  }
+}

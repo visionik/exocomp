@@ -1,0 +1,183 @@
+/// Hidden Class (Shape) transition tree, 1-slot monomorphic Inline Cache,
+/// and reserved SHAPE_PROXY = 0 for zero-overhead Proxy dispatch (SPEC Sections 3.4 & 3.5).
+unit shape
+
+interface {
+  /// Reserved shape ID for Proxy objects; never stored in normal IC slots.
+  const SHAPE_PROXY: int = 0
+  /// Root shape ID for empty ordinary objects `{}`.
+  const SHAPE_ROOT: int = 1
+  /// Sentinel indicating no transition child.
+  const NO_EDGE: int = 4294967295 // 0xffffffff
+
+  /// Flat SoA Hidden Class transition tree.
+  struct ShapeTable {
+    parentShape: u32[]
+    propKey: u32[]
+    slotOffset: u32[]
+    propCount: u32[]
+    firstChild: u32[]
+    // Transition edge linked-list slab
+    transKey: u32[]
+    transTo: u32[]
+    transNext: u32[]
+    count: int
+    edgeCount: int
+    invariant self.count >= 2
+    invariant self.edgeCount >= 0
+
+    /// Create a fresh ShapeTable initialized with SHAPE_PROXY (0) and SHAPE_ROOT (1).
+    pure fn new(): ShapeTable
+    /// Transition `shapeId` by adding property `keyHandle`, reusing existing child shapes.
+    fn transition(var self, shapeId: int, keyHandle: int): int
+    /// Lookup property slot offset for `keyHandle` on `shapeId`, or -1 if absent.
+    pure fn lookup(self, shapeId: int, keyHandle: int): int
+    /// Return number of own properties in `shapeId`.
+    pure fn getPropCount(self, shapeId: int): int
+    /// Collect own property keys of `shapeId` in insertion order into `outKeys` (returns count).
+    fn collectKeys(self, shapeId: int, outKeys: u32[]): int
+  }
+
+  /// Flat 1-slot monomorphic Inline Cache table for GET_PROP_IC / SET_PROP_IC.
+  struct IcTable {
+    keyHandle: u32[]
+    cachedShape: u32[]
+    cachedOffset: u32[]
+    targetShape: u32[]
+    count: int
+    invariant self.count >= 0
+
+    /// Create an empty Inline Cache table.
+    pure fn new(): IcTable
+    /// Allocate a new IC slot bound to interned property `keyHandle`.
+    fn allocSlot(var self, keyHandle: int): int
+    /// Record a GET_PROP cache hit `(shapeId -> offset)`.
+    fn recordGet(var self, icSlot: int, shapeId: int, offset: int)
+    /// Record a SET_PROP cache hit `(fromShape -> toShape, offset)`.
+    fn recordSet(var self, icSlot: int, fromShape: int, toShape: int, offset: int)
+  }
+}
+
+impl {
+  fn ShapeTable.new {
+    ps = u32[](cap: 64)
+    pk = u32[](cap: 64)
+    so = u32[](cap: 64)
+    pc = u32[](cap: 64)
+    fc = u32[](cap: 64)
+    // Shape 0: SHAPE_PROXY
+    ps.push(0)
+    pk.push(0)
+    so.push(0)
+    pc.push(0)
+    fc.push(NO_EDGE)
+    // Shape 1: SHAPE_ROOT (empty {})
+    ps.push(0)
+    pk.push(0)
+    so.push(0)
+    pc.push(0)
+    fc.push(NO_EDGE)
+    return ShapeTable {
+      parentShape: ps,
+      propKey: pk,
+      slotOffset: so,
+      propCount: pc,
+      firstChild: fc,
+      transKey: u32[](cap: 64),
+      transTo: u32[](cap: 64),
+      transNext: u32[](cap: 64),
+      count: 2,
+      edgeCount: 0,
+    }
+  }
+
+  fn ShapeTable.transition {
+    // Check existing transition edges from shapeId
+    edge = self.firstChild[shapeId]
+    while edge != NO_EDGE {
+      if self.transKey[edge] == keyHandle {
+        return self.transTo[edge]
+      }
+      edge = self.transNext[edge]
+    }
+    // Allocate new child shape
+    newId = self.count
+    off = self.propCount[shapeId]
+    self.parentShape.push(shapeId)
+    self.propKey.push(keyHandle)
+    self.slotOffset.push(off)
+    self.propCount.push(off + 1)
+    self.firstChild.push(NO_EDGE)
+    self.count += 1
+
+    // Prepend transition edge
+    eId = self.edgeCount
+    self.transKey.push(keyHandle)
+    self.transTo.push(newId)
+    self.transNext.push(self.firstChild[shapeId])
+    self.firstChild[shapeId] = eId
+    self.edgeCount += 1
+    return newId
+  }
+
+  fn ShapeTable.lookup {
+    cur = shapeId
+    while cur > SHAPE_ROOT {
+      if self.propKey[cur] == keyHandle {
+        return self.slotOffset[cur]
+      }
+      cur = self.parentShape[cur]
+    }
+    return -1
+  }
+
+  fn ShapeTable.getPropCount {
+    return self.propCount[shapeId]
+  }
+
+  fn ShapeTable.collectKeys {
+    n = self.propCount[shapeId]
+    if n == 0 { return 0 }
+    // Walk from leaf to root, filling slots in insertion order
+    cur = shapeId
+    while cur > SHAPE_ROOT {
+      off = self.slotOffset[cur]
+      outKeys[off] = self.propKey[cur]
+      cur = self.parentShape[cur]
+    }
+    return n
+  }
+
+  fn IcTable.new {
+    return IcTable {
+      keyHandle: u32[](cap: 64),
+      cachedShape: u32[](cap: 64),
+      cachedOffset: u32[](cap: 64),
+      targetShape: u32[](cap: 64),
+      count: 0,
+    }
+  }
+
+  fn IcTable.allocSlot {
+    id = self.count
+    self.keyHandle.push(keyHandle)
+    self.cachedShape.push(0) // 0 == SHAPE_PROXY => never hits an uninitialized IC!
+    self.cachedOffset.push(0)
+    self.targetShape.push(0)
+    self.count += 1
+    return id
+  }
+
+  fn IcTable.recordGet {
+    if (shapeId == SHAPE_PROXY) { return }
+    self.cachedShape[icSlot] = shapeId
+    self.cachedOffset[icSlot] = offset
+  }
+
+  fn IcTable.recordSet {
+    if (fromShape == SHAPE_PROXY || toShape == SHAPE_PROXY) { return }
+    self.cachedShape[icSlot] = fromShape
+    self.targetShape[icSlot] = toShape
+    self.cachedOffset[icSlot] = offset
+  }
+}

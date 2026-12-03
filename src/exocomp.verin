@@ -1,0 +1,33 @@
+/// Exocomp top-level Verin entrypoint (zero ambient capabilities, default-deny).
+/// Exposes `view evalJs(src, fuel, maxMem): str` returning SPEC Section 13.2 compact JSON envelopes.
+use ./val
+use ./shape
+use ./arena
+use ./lexer
+use ./parser
+use ./scope
+use ./bytecode
+use ./ir
+use ./builtins
+use ./vm
+
+pure fn runGuest(src: str, fuel: int, maxMem: int): str {
+  memCap = maxMem > 4096 ? maxMem : 4096
+  ast = parser.parse(src)
+  if ast.errKind != parser.ERR_NONE {
+    ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol)
+  }
+  sc = scope.resolve(ast)
+  if sc.errKind != parser.ERR_NONE {
+    ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol)
+  }
+  a = arena.Arena.new(memCap)
+  mod = ir.compile(ast, sc, a)
+  return vm.execute(mod, a, fuel)
+}
+
+view evalJs(src: str, fuel: int, maxMem: int): str = runGuest(src, fuel, maxMem)
+
+final state ready

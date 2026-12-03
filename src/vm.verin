@@ -1,0 +1,2924 @@
+/// Tier 0 Register Bytecode VM (SPEC Sections 4.3, 6, 10, 11).
+///
+/// Uses dense integer `match op { ... }` dispatch (auto-lowers to WASM `br_table`
+/// and LLVM `switch i32`), flat u32 register & call-frame stacks, mandatory static
+/// Bytecode Verification, deterministic fuel metering, call-stack depth cap (256),
+/// mark-sweep GC integration, and non-recursive callback trampolines for Array HOFs.
+unit vm
+
+use ./val
+use ./shape
+use ./arena
+use ./parser
+use ./scope
+use ./bytecode
+use ./ir
+use ./builtins
+use ./stdlib/regex
+use ./stdlib/typed_array
+use ./stdlib_dispatch
+
+interface {
+  const MAX_CALL_DEPTH: int = 256
+  const REG_STACK_CAP: int = 8192
+
+  /// Verify and execute a compiled BytecodeModule on `a` with deterministic `fuelLimit`.
+  /// Returns a SPEC Section 13.2 compact JSON envelope string.
+  fn execute(mod: bytecode.BytecodeModule, var a: arena.Arena, fuelLimit: int): str
+}
+
+impl {
+  // Callback trampoline kinds for Array higher-order methods (zero host recursion!)
+  const CB_NONE: int = 0
+  const CB_MAP: int = 1
+  const CB_FILTER: int = 2
+  const CB_REDUCE: int = 3
+  const CB_FOR_EACH: int = 4
+  const CB_FIND: int = 5
+  const CB_SOME: int = 6
+  const CB_EVERY: int = 7
+  const CB_FIND_INDEX: int = 8
+  const CB_FLAT_MAP: int = 9
+  const CB_MAP_FOREACH: int = 10
+  const CB_SET_FOREACH: int = 11
+  const CB_PROXY_SET: int = 12
+  const CB_TO_BOOL: int = 13
+  const CB_SORT_CMP: int = 14
+  const CB_IGNORE_RET: int = 15
+  const CB_PROXY_SET_RET_BOOL: int = 16
+
+  fn mkErrorObj(var a: arena.Arena, errNameRomIdx: int, msg: str): val.JSVal {
+    proto = val.mkRomHandle(arena.ROM_OBJ_ERROR_PROTO)
+    o = a.allocObj(proto, shape.SHAPE_ROOT)
+    if o == arena.NULL_HANDLE { return val.mkUndefined() }
+    nmH = val.mkRomHandle(errNameRomIdx)
+    msH = a.internStr(msg)
+    a.setObjProp(o, val.mkRomHandle(arena.ROM_STR_NAME), val.HI_STR, nmH)
+    a.setObjProp(o, val.mkRomHandle(arena.ROM_STR_MESSAGE), val.HI_STR, msH)
+    return val.mkError(o)
+  }
+
+  /// Recursively convert a Verin `json.decode()` result into arena JSVals (for JSON.parse).
+  fn jsonValToJs(var a: arena.Arena, v: any, depth: int): val.JSVal {
+    if depth > 48 || v == null { return val.mkNull() }
+    if v is bool { return val.mkBool(v) }
+    if v is int { return val.mkNum(v + 0.0) }
+    if v is float { return val.mkNum(v) }
+    if v is str { return val.mkStr(a.internStr(v)) }
+    if v is list {
+      n = v.len
+      arr = a.allocArr(n)
+      if arr == arena.NULL_HANDLE { return val.mkUndefined() }
+      for i in 0..n {
+        el = jsonValToJs(a, v[i], depth + 1)
+        a.arrPush(arr, el.hi, el.lo)
+      }
+      return val.mkArr(arr)
+    }
+    if v is record {
+      obj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+      if obj == arena.NULL_HANDLE { return val.mkUndefined() }
+      ks = keys(v)
+      for i in 0..ks.len {
+        k = ks[i]
+        // Security: block __proto__ key during JSON.parse!
+        if k == "__proto__" { continue }
+        kh = a.internStr(k)
+        ev = jsonValToJs(a, v[k], depth + 1)
+        a.setObjProp(obj, kh, ev.hi, ev.lo)
+      }
+      return val.mkObj(obj)
+    }
+    return val.mkNull()
+  }
+
+  fn jsAbstractEq(a: arena.Arena, h1: int, l1: int, h2: int, l2: int): bool {
+    // null == undefined MUST be checked before same-hi check (both have HI_PRIM!)
+    if val.isNullish(h1, l1) && val.isNullish(h2, l2) { return true }
+    if val.isNullish(h1, l1) || val.isNullish(h2, l2) { return false }
+    // Same type -> strict equality
+    if h1 == h2 {
+      if h1 == val.HI_STR { return l1 == l2 }
+      return val.strictEqFast(h1, l1, h2, l2)
+    }
+    // Both numeric (Smi vs float)
+    if val.isNum(h1) && val.isNum(h2) {
+      return val.strictEqFast(h1, l1, h2, l2)
+    }
+    // Number == String
+    if val.isNum(h1) && val.isStr(h2) {
+      return val.toFloat(h1, l1) == builtins.strToFloat(a.strToVerin(l2))
+    }
+    if val.isStr(h1) && val.isNum(h2) {
+      return builtins.strToFloat(a.strToVerin(l1)) == val.toFloat(h2, l2)
+    }
+    // Boolean coerced to number
+    if val.isBool(h1, l1) {
+      bn = l1 == val.PRIM_TRUE ? 1 : 0
+      return jsAbstractEq(a, val.HI_SMI, bn, h2, l2)
+    }
+    if val.isBool(h2, l2) {
+      bn = l2 == val.PRIM_TRUE ? 1 : 0
+      return jsAbstractEq(a, h1, l1, val.HI_SMI, bn)
+    }
+    return false
+  }
+
+  pure fn resolveGlobalVal(gid: int): val.JSVal {
+    return match gid {
+      1 => val.mkUndefined()                          // GLOB_UNDEFINED
+      2 => val.mkNan()                                // GLOB_NAN
+      3 => val.mkTagged(val.POS_INF_HI, 0)            // GLOB_INFINITY
+      4 => val.mkObj(builtins.NS_MATH)                // GLOB_MATH
+      5 => val.mkObj(builtins.NS_OBJECT)              // GLOB_OBJECT
+      6 => val.mkObj(builtins.NS_ARRAY)               // GLOB_ARRAY
+      7 => val.mkObj(builtins.NS_JSON)                // GLOB_JSON
+      8 => val.mkNativeFn(builtins.NF_GLOBAL_NUMBER)  // GLOB_NUMBER
+      9 => val.mkNativeFn(builtins.NF_GLOBAL_STRING)  // GLOB_STRING
+      10 => val.mkNativeFn(builtins.NF_GLOBAL_BOOLEAN)// GLOB_BOOLEAN
+      11 => val.mkNativeFn(builtins.NF_ERR_CTOR)      // GLOB_ERROR
+      12 => val.mkNativeFn(builtins.NF_TYPE_ERR_CTOR) // GLOB_TYPE_ERROR
+      13 => val.mkNativeFn(builtins.NF_REF_ERR_CTOR)  // GLOB_REF_ERROR
+      14 => val.mkNativeFn(builtins.NF_RANGE_ERR_CTOR)// GLOB_RANGE_ERROR
+      15 => val.mkNativeFn(builtins.NF_SYNTAX_ERR_CTOR)// GLOB_SYNTAX_ERROR
+      16 => val.mkNativeFn(builtins.NF_GLOBAL_IS_NAN) // GLOB_IS_NAN
+      17 => val.mkNativeFn(builtins.NF_GLOBAL_IS_FINITE) // GLOB_IS_FINITE
+      18 => val.mkNativeFn(builtins.NF_GLOBAL_PARSE_INT) // GLOB_PARSE_INT
+      19 => val.mkNativeFn(builtins.NF_GLOBAL_PARSE_FLOAT) // GLOB_PARSE_FLOAT
+      20 => val.mkObj(builtins.NS_PROXY)              // GLOB_PROXY
+      21 => val.mkObj(builtins.NS_REFLECT)            // GLOB_REFLECT
+      22 => val.mkObj(builtins.NS_CONSOLE)            // GLOB_CONSOLE
+      23 => val.mkNativeFn(builtins.NF_REGEXP_CTOR)   // GLOB_REGEXP
+      24 => val.mkNativeFn(builtins.NF_MAP_CTOR)      // GLOB_MAP
+      25 => val.mkNativeFn(builtins.NF_SET_CTOR)      // GLOB_SET
+      26 => val.mkNativeFn(builtins.NF_AB_CTOR)       // GLOB_ARRAY_BUFFER
+      27 => val.mkNativeFn(builtins.NF_TA_UINT8_CTOR) // GLOB_UINT8_ARRAY
+      28 => val.mkNativeFn(builtins.NF_TA_INT32_CTOR) // GLOB_INT32_ARRAY
+      29 => val.mkNativeFn(builtins.NF_TA_FLOAT64_CTOR) // GLOB_FLOAT64_ARRAY
+      30 => val.mkNativeFn(builtins.NF_DV_CTOR)       // GLOB_DATA_VIEW
+      31 => val.mkNativeFn(builtins.NF_TEXT_ENC_CTOR) // GLOB_TEXT_ENCODER
+      32 => val.mkNativeFn(builtins.NF_TEXT_DEC_CTOR) // GLOB_TEXT_DECODER
+      33 => val.mkNativeFn(builtins.NF_URL_CTOR)      // GLOB_URL
+      34 => val.mkNativeFn(builtins.NF_URL_PARAMS_CTOR) // GLOB_URL_SEARCH_PARAMS
+      35 => val.mkObj(builtins.NS_SYMBOL)             // GLOB_SYMBOL
+      36 => val.mkObj(builtins.NS_DATE)               // GLOB_DATE
+      37 => val.mkObj(builtins.NS_PROMISE)            // GLOB_PROMISE
+      38 => val.mkTagged(val.HI_TOOL_NS, val.mkRomHandle(arena.ROM_STR_EMPTY)) // GLOB_TOOLS
+      39 => val.mkObj(builtins.NS_GLOBAL_THIS)        // GLOB_GLOBAL_THIS
+      40 => val.mkNativeFn(builtins.NF_TA_UINT16_CTOR) // GLOB_UINT16_ARRAY
+      41 => val.mkNativeFn(builtins.NF_TA_UINT32_CTOR) // GLOB_UINT32_ARRAY
+      42 => val.mkNativeFn(builtins.NF_TA_INT8_CTOR)  // GLOB_INT8_ARRAY
+      43 => val.mkNativeFn(builtins.NF_TA_INT16_CTOR) // GLOB_INT16_ARRAY
+      44 => val.mkNativeFn(builtins.NF_TA_FLOAT32_CTOR) // GLOB_FLOAT32_ARRAY
+      45 => val.mkNativeFn(builtins.NF_ENCODE_URI_COMP) // GLOB_ENCODE_URI_COMP
+      46 => val.mkNativeFn(builtins.NF_DECODE_URI_COMP) // GLOB_DECODE_URI_COMP
+      _ => val.mkUninit()                             // GLOB_UNDECLARED
+    }
+  }
+
+  fn execute {
+    // 1. Check compile-time errors first
+    if mod.errKind != parser.ERR_NONE {
+      ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol)
+    }
+
+    // 2. MANDATORY pre-execution static Bytecode Verifier (SPEC Section 4.3)
+    vr = bytecode.verify(mod, 50)
+    if !vr.ok {
+      return builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0)
+    }
+
+    // 3. Allocate explicit VM operand stack, call-frame stack, iterators, and fn prototype table
+    regsHi = u32[REG_STACK_CAP]
+    regsLo = u32[REG_STACK_CAP]
+    for i in 0..256 {
+      regsHi[i] = val.HI_PRIM
+      regsLo[i] = val.PRIM_UNDEFINED
+    }
+
+    // Call frame parallel SoA arrays (depth <= MAX_CALL_DEPTH)
+    fCap = MAX_CALL_DEPTH + 4
+    frFn = u32[fCap]
+    frClos = u32[fCap]
+    frBase = u32[fCap]
+    frPc = u32[fCap]
+    frRetReg = u32[fCap]
+    frIsCtor = u8[fCap]
+    frCtorObj = u32[fCap]
+    // Callback trampoline state per frame (for Array.map/filter/reduce/find/some/every/forEach)
+    frCbKind = u8[fCap]
+    frCbArr = u32[fCap]
+    frCbIdx = u32[fCap]
+    frCbLen = u32[fCap]
+    frCbFnHi = u32[fCap]
+    frCbFnLo = u32[fCap]
+    frCbRes = u32[fCap]
+    frCbAccHi = u32[fCap]
+    frCbAccLo = u32[fCap]
+    frSortJ = u32[fCap]
+
+    // Iterator table (for..of / for..in) stored in fixed slabs with explicit scalar count
+    iterArr = u32[256]
+    iterPos = u32[256]
+    iterCount = 0
+
+    // Per-closure `.prototype`, superclass constructor, and static properties tables
+    closProtoObj = u32[2048]
+    closSuperCtor = u32[2048]
+    closPropsObj = u32[2048]
+    for ci in 0..2048 {
+      closProtoObj[ci] = arena.NULL_HANDLE
+      closSuperCtor[ci] = arena.NULL_HANDLE
+      closPropsObj[ci] = arena.NULL_HANDLE
+    }
+
+    // Initialize top-level script frame (fnId 0)
+    rootClos = a.allocClosure(0, 0)
+    if rootClos == arena.NULL_HANDLE || a.oom {
+      return builtins.mkFaultedJson("OutOfMemory", "Isolate memory limit exceeded", 1, 0)
+    }
+
+    fp = 0
+    frFn[0] = 0
+    frClos[0] = rootClos
+    frBase[0] = 0
+    frPc[0] = 0
+    frRetReg[0] = 0
+    frIsCtor[0] = 0
+    frCtorObj[0] = arena.NULL_HANDLE
+    frCbKind[0] = CB_NONE
+
+    sp = mod.fnNumRegs[0]
+    fuel = fuelLimit > 0 ? fuelLimit : 100000
+    fuelUsed = 0
+
+    // Pending exception flag & value
+    throwing = false
+    throwHi = val.HI_PRIM
+    throwLo = val.PRIM_UNDEFINED
+    curLine = 1
+
+    // =========================================================================
+    // Main Tier 0 Dispatch Loop (`match op` -> WASM br_table / LLVM switch i32)
+    // =========================================================================
+    while true {
+      // Handle thrown exception unwinding across frames
+      if throwing {
+        handled = false
+        while fp >= 0 {
+          if frCbKind[fp] != CB_NONE {
+            // Unwind right through callback trampoline frames
+            fp -= 1
+            continue
+          }
+          fid = frFn[fp]
+          curPcEx = frPc[fp] - 1 // PC of the instruction that threw
+          eOff = mod.fnExOff[fid]
+          eLen = mod.fnExLen[fid]
+          // Search innermost matching handler (last declared range that encloses curPcEx, or smallest range)
+          bestIdx = -1
+          bestSpan = 2147483647
+          for ei in 0..eLen {
+            idx = eOff + ei
+            ts = mod.exTryStart[idx]
+            te = mod.exTryEnd[idx]
+            if curPcEx >= ts && curPcEx < te {
+              span = te - ts
+              if span < bestSpan {
+                bestSpan = span
+                bestIdx = idx
+              }
+            }
+          }
+          if bestIdx >= 0 {
+            base = frBase[fp]
+            cReg = mod.exCatchReg[bestIdx]
+            regsHi[base + cReg] = throwHi
+            regsLo[base + cReg] = throwLo
+            frPc[fp] = mod.exCatchPc[bestIdx]
+            sp = base + mod.fnNumRegs[fid]
+            throwing = false
+            handled = true
+            break
+          }
+          // Close open upvalues for unwound frame
+          uBase = frBase[fp]
+          uvCntNow = a.upvalCount
+          for uid in 0..uvCntNow {
+            if a.upvalIsOpen[uid] == 1 && a.upvalRegIdx[uid] >= uBase {
+              sr = a.upvalRegIdx[uid]
+              a.upvalHi[uid] = regsHi[sr]
+              a.upvalLo[uid] = regsLo[sr]
+              a.upvalIsOpen[uid] = 0
+            }
+          }
+          fp -= 1
+        }
+        if !handled {
+          msg = builtins.valToStr(a, throwHi, throwLo)
+          return builtins.mkFaultedJson("UncaughtException", msg, curLine, fuelUsed)
+        }
+        continue
+      }
+
+      // Check memory cap / trigger Mark-Sweep GC if OOM occurred
+      if a.oom {
+        return builtins.mkFaultedJson("OutOfMemory", "Isolate memory limit exceeded", curLine, fuelUsed)
+      }
+
+      // Active frame state
+      fid = frFn[fp]
+      base = frBase[fp]
+      pc = frPc[fp]
+      cOff = mod.fnCodeOff[fid]
+
+      // Fuel check (SPEC Section 6.2)
+      fuel -= 1
+      fuelUsed += 1
+      if fuel <= 0 {
+        return builtins.mkFaultedJson("OutOfFuel", "Execution fuel budget exhausted", curLine, fuelUsed)
+      }
+
+      w = mod.code[cOff + pc]
+      curLine = mod.codeLine[cOff + pc]
+      frPc[fp] = pc + 1
+
+      op = w.and(255)
+      ra = w.shr.u(8).and(255)
+      rb = w.shr.u(16).and(255)
+      rc = w.shr.u(24).and(255)
+
+      match op {
+        // 0x00 NOP
+        0 => {}
+
+        // 0x01 LOAD_CONST ABx
+        1 => {
+          bx = w.shr.u(16).and(65535)
+          regsHi[base + ra] = mod.constHi[bx]
+          regsLo[base + ra] = mod.constLo[bx]
+        }
+
+        // 0x02 LOAD_PRIM ABC
+        2 => {
+          regsHi[base + ra] = val.HI_PRIM
+          regsLo[base + ra] = rb
+        }
+
+        // 0x03 LOAD_SMI AsBx
+        3 => {
+          u16 = w.shr.u(16).and(65535)
+          sv = u16 >= 32768 ? (u16 - 65536) : u16
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = val.encodeSmiLo(sv)
+        }
+
+        // 0x04 MOV ABC
+        4 => {
+          regsHi[base + ra] = regsHi[base + rb]
+          regsLo[base + ra] = regsLo[base + rb]
+        }
+
+        // 0x05 GET_UPVAL ABx
+        5 => {
+          bx = w.shr.u(16).and(65535)
+          clos = frClos[fp]
+          uid = a.closUpvalIds[a.closUpvalOff[clos] + bx]
+          if a.upvalIsOpen[uid] == 1 {
+            sr = a.upvalRegIdx[uid]
+            regsHi[base + ra] = regsHi[sr]
+            regsLo[base + ra] = regsLo[sr]
+          } else {
+            regsHi[base + ra] = a.upvalHi[uid]
+            regsLo[base + ra] = a.upvalLo[uid]
+          }
+        }
+
+        // 0x06 SET_UPVAL ABx
+        6 => {
+          bx = w.shr.u(16).and(65535)
+          clos = frClos[fp]
+          uid = a.closUpvalIds[a.closUpvalOff[clos] + bx]
+          if a.upvalIsOpen[uid] == 1 {
+            sr = a.upvalRegIdx[uid]
+            regsHi[sr] = regsHi[base + ra]
+            regsLo[sr] = regsLo[base + ra]
+          } else {
+            a.upvalHi[uid] = regsHi[base + ra]
+            a.upvalLo[uid] = regsLo[base + ra]
+          }
+        }
+
+        // 0x07 CLOSE_UPVAL ABC
+        7 => {
+          minReg = base + ra
+          uvCntNow = a.upvalCount
+          for uid in 0..uvCntNow {
+            if a.upvalIsOpen[uid] == 1 && a.upvalRegIdx[uid] >= minReg {
+              sr = a.upvalRegIdx[uid]
+              a.upvalHi[uid] = regsHi[sr]
+              a.upvalLo[uid] = regsLo[sr]
+              a.upvalIsOpen[uid] = 0
+            }
+          }
+        }
+
+        // 0x08 GET_GLOBAL ABx
+        8 => {
+          bx = w.shr.u(16).and(65535)
+          gv = resolveGlobalVal(bx)
+          if val.isUninit(gv.hi, gv.lo) {
+            err = mkErrorObj(a, arena.ROM_STR_REF_ERROR, "Identifier is not defined")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          } else {
+            regsHi[base + ra] = gv.hi
+            regsLo[base + ra] = gv.lo
+          }
+        }
+
+        // 0x09 ADD ABC (fast Smi+Smi path, float path, else string concat)
+        9 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          if h1 == val.HI_SMI && h2 == val.HI_SMI {
+            sum = val.decodeSmiLo(l1) + val.decodeSmiLo(l2)
+            if sum >= -2147483648 && sum <= 2147483647 {
+              regsHi[base + ra] = val.HI_SMI
+              regsLo[base + ra] = val.encodeSmiLo(sum)
+            } else {
+              nv = val.mkFloat(sum + 0.0)
+              regsHi[base + ra] = nv.hi
+              regsLo[base + ra] = nv.lo
+            }
+          } else if h1 == val.HI_STR || h2 == val.HI_STR {
+            s1 = h1 == val.HI_STR ? l1 : a.internStr(builtins.valToStr(a, h1, l1))
+            s2 = h2 == val.HI_STR ? l2 : a.internStr(builtins.valToStr(a, h2, l2))
+            sc = a.strConcat(s1, s2)
+            regsHi[base + ra] = val.HI_STR
+            regsLo[base + ra] = sc
+          } else if val.isNum(h1) && val.isNum(h2) {
+            nv = val.mkNum(val.toFloat(h1, l1) + val.toFloat(h2, l2))
+            regsHi[base + ra] = nv.hi
+            regsLo[base + ra] = nv.lo
+          } else if val.isObj(h1) || val.isObj(h2) {
+            s1 = a.internStr(builtins.valToStr(a, h1, l1))
+            s2 = a.internStr(builtins.valToStr(a, h2, l2))
+            regsHi[base + ra] = val.HI_STR
+            regsLo[base + ra] = a.strConcat(s1, s2)
+          } else {
+            nv = val.mkNum(builtins.valToFloat(a, h1, l1) + builtins.valToFloat(a, h2, l2))
+            regsHi[base + ra] = nv.hi
+            regsLo[base + ra] = nv.lo
+          }
+        }
+
+        // 0x0A SUB ABC
+        10 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          if h1 == val.HI_SMI && h2 == val.HI_SMI {
+            diff = val.decodeSmiLo(l1) - val.decodeSmiLo(l2)
+            if diff >= -2147483648 && diff <= 2147483647 {
+              regsHi[base + ra] = val.HI_SMI
+              regsLo[base + ra] = val.encodeSmiLo(diff)
+            } else {
+              nv = val.mkFloat(diff + 0.0)
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            }
+          } else {
+            nv = val.mkNum(builtins.valToFloat(a, h1, l1) - builtins.valToFloat(a, h2, l2))
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          }
+        }
+
+        // 0x0B MUL ABC
+        11 => {
+          nv = builtins.jsMulVals(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
+          regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+        }
+
+        // 0x0C DIV ABC
+        12 => {
+          nv = builtins.jsDivVals(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
+          regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+        }
+
+        // 0x0D MOD ABC
+        13 => {
+          nv = builtins.jsModVals(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
+          regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+        }
+
+        // 0x0E POW ABC
+        14 => {
+          fuel -= 1; fuelUsed += 1
+          nv = builtins.jsPowVals(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
+          regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+        }
+
+        // 0x0F NEG / UNARY+ / BNOT ABC (rc=0: -, rc=1: +, rc=2: ~)
+        15 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          if rc == 0 {
+            if h1 == val.HI_SMI {
+              sv = val.decodeSmiLo(l1)
+              if sv == 0 {
+                regsHi[base + ra] = val.NEG_ZERO_HI; regsLo[base + ra] = 0
+              } else if sv == -2147483648 {
+                nv = val.mkFloat(2147483648.0)
+                regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+              } else {
+                regsHi[base + ra] = val.HI_SMI; regsLo[base + ra] = val.encodeSmiLo(-sv)
+              }
+            } else if h1 < val.HI_PRIM {
+              if val.isNanVal(h1, l1) {
+                regsHi[base + ra] = val.CANON_NAN_HI; regsLo[base + ra] = 0
+              } else {
+                flippedHi = h1 >= val.ROM_BIT ? (h1 - val.ROM_BIT) : (h1 + val.ROM_BIT)
+                regsHi[base + ra] = flippedHi; regsLo[base + ra] = l1
+              }
+            } else {
+              f1: float = builtins.valToFloat(a, h1, l1)
+              nv = val.mkNum(-f1)
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            }
+          } else if rc == 1 {
+            f1: float = builtins.valToFloat(a, h1, l1)
+            nv = val.mkNum(f1)
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          } else {
+            f1: float = builtins.valToFloat(a, h1, l1)
+            iv = val.toInt32(f1)
+            res = -(iv + 1)
+            regsHi[base + ra] = val.HI_SMI
+            regsLo[base + ra] = val.encodeSmiLo(res)
+          }
+        }
+
+        // 0x10..0x15 Bitwise ops (&, |, ^, <<, >>, >>>)
+        16 => { // BAND
+          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
+          i2 = val.toInt32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc]))
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = val.encodeSmiLo(i1.and(i2))
+        }
+        17 => { // BOR
+          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
+          i2 = val.toInt32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc]))
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = val.encodeSmiLo(i1.or(i2))
+        }
+        18 => { // BXOR
+          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
+          i2 = val.toInt32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc]))
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = val.encodeSmiLo(i1.xor(i2))
+        }
+        19 => { // SHL
+          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
+          sh = val.toUint32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc])).and(31)
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = val.encodeSmiLo(i1.shl(sh))
+        }
+        20 => { // SHR (arithmetic)
+          i1 = val.toInt32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
+          sh = val.toUint32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc])).and(31)
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = val.encodeSmiLo(i1.shr(sh))
+        }
+        21 => { // USHR (logical unsigned)
+          u1 = val.toUint32(builtins.valToFloat(a, regsHi[base + rb], regsLo[base + rb]))
+          sh = val.toUint32(builtins.valToFloat(a, regsHi[base + rc], regsLo[base + rc])).and(31)
+          res = u1.shr.u(sh)
+          nv = val.mkNum(res + 0.0)
+          regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+        }
+
+        // 0x16 NOT ABC
+        22 => {
+          bVal = builtins.valToBool(a, regsHi[base + rb], regsLo[base + rb])
+          regsHi[base + ra] = val.HI_PRIM
+          regsLo[base + ra] = bVal ? val.PRIM_FALSE : val.PRIM_TRUE
+        }
+
+        // 0x17 TYPEOF ABC (rc==1 means rb is global ID -> never throws!)
+        23 => {
+          vh = val.HI_PRIM
+          vl = val.PRIM_UNDEFINED
+          if rc == 1 {
+            gv = resolveGlobalVal(rb)
+            if !val.isUninit(gv.hi, gv.lo) { vh = gv.hi; vl = gv.lo }
+          } else {
+            vh = regsHi[base + rb]; vl = regsLo[base + rb]
+          }
+          romIdx = arena.ROM_STR_OBJECT
+          if val.isNum(vh) { romIdx = arena.ROM_STR_NUMBER }
+          else if vh == val.HI_STR { romIdx = arena.ROM_STR_STRING }
+          else if vh == val.HI_SYM { romIdx = arena.ROM_STR_SYMBOL }
+          else if val.isFn(vh) { romIdx = arena.ROM_STR_FUNCTION }
+          else if vh == val.HI_PROXY && vl < a.proxyCount && val.isFn(a.proxyTargetHi[vl]) { romIdx = arena.ROM_STR_FUNCTION }
+          else if vh == val.HI_OBJ && (vl == builtins.NS_PROXY || vl == builtins.NS_SYMBOL || vl == builtins.NS_DATE || vl == builtins.NS_PROMISE || vl == builtins.NS_OBJECT || vl == builtins.NS_ARRAY) { romIdx = arena.ROM_STR_FUNCTION }
+          else if vh == val.HI_PRIM {
+            if vl == val.PRIM_UNDEFINED || vl == val.PRIM_UNINIT { romIdx = arena.ROM_STR_UNDEFINED }
+            else if vl == val.PRIM_NULL { romIdx = arena.ROM_STR_OBJECT }
+            else { romIdx = arena.ROM_STR_BOOLEAN }
+          }
+          regsHi[base + ra] = val.HI_STR
+          regsLo[base + ra] = val.mkRomHandle(romIdx)
+        }
+
+        // 0x18 EQ_STRICT ABC (===)
+        24 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          eq = val.strictEqFast(h1, l1, h2, l2)
+          regsHi[base + ra] = val.HI_PRIM
+          regsLo[base + ra] = eq ? val.PRIM_TRUE : val.PRIM_FALSE
+        }
+
+        // 0x19 EQ_LOOSE ABC (==)
+        25 => {
+          fuel -= 1; fuelUsed += 1
+          eq = jsAbstractEq(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
+          regsHi[base + ra] = val.HI_PRIM
+          regsLo[base + ra] = eq ? val.PRIM_TRUE : val.PRIM_FALSE
+        }
+
+        // 0x1A LT ABC (<)
+        26 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          lt = false
+          if h1 == val.HI_SMI && h2 == val.HI_SMI {
+            lt = val.decodeSmiLo(l1) < val.decodeSmiLo(l2)
+          } else if h1 == val.HI_STR && h2 == val.HI_STR {
+            lt = a.strCompare(l1, l2) < 0
+          } else {
+            lt = builtins.valToFloat(a, h1, l1) < builtins.valToFloat(a, h2, l2)
+          }
+          regsHi[base + ra] = val.HI_PRIM
+          regsLo[base + ra] = lt ? val.PRIM_TRUE : val.PRIM_FALSE
+        }
+
+        // 0x1B LE ABC (<=)
+        27 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
+          le = false
+          if h1 == val.HI_SMI && h2 == val.HI_SMI {
+            le = val.decodeSmiLo(l1) <= val.decodeSmiLo(l2)
+          } else if h1 == val.HI_STR && h2 == val.HI_STR {
+            le = a.strCompare(l1, l2) <= 0
+          } else {
+            le = builtins.valToFloat(a, h1, l1) <= builtins.valToFloat(a, h2, l2)
+          }
+          regsHi[base + ra] = val.HI_PRIM
+          regsLo[base + ra] = le ? val.PRIM_TRUE : val.PRIM_FALSE
+        }
+
+        // 0x1C IN_OP ABC (R[b] in R[c])
+        28 => {
+          fuel -= 1; fuelUsed += 1
+          oh = regsHi[base + rc]; ol = regsLo[base + rc]
+          if oh == val.HI_PROXY {
+            if a.proxyRevoked[ol] == 1 {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'has' on a proxy that has been revoked")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+            } else {
+              hH = a.proxyHandlerHi[ol]; hL = a.proxyHandlerLo[ol]
+              tH = a.proxyTargetHi[ol]; tL = a.proxyTargetLo[ol]
+              hasKh = a.internStr("has")
+              trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, hasKh) : val.mkUndefined()
+              if trapV.hi == val.HI_CLOSURE {
+                if fp + 2 >= MAX_CALL_DEPTH {
+                  err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                } else {
+                  ks = regsHi[base + rb] == val.HI_STR ? regsLo[base + rb] : a.internStr(builtins.valToStr(a, regsHi[base + rb], regsLo[base + rb]))
+                  fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
+                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
+                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR
+                }
+              } else {
+                // Forward `in` to target
+                found = false
+                if tH == val.HI_OBJ && !val.isRomHandle(tL) && tL < builtins.NS_BASE {
+                  ks = a.internStr(builtins.valToStr(a, regsHi[base + rb], regsLo[base + rb]))
+                  cur = tL
+                  while cur != arena.NULL_HANDLE {
+                    if a.hasOwnProp(cur, ks) { found = true; break }
+                    if val.isRomHandle(cur) { break }
+                    cur = a.objProto[cur]
+                  }
+                }
+                regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = found ? val.PRIM_TRUE : val.PRIM_FALSE
+              }
+            }
+          } else if !val.isObj(oh) {
+            err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot use 'in' operator on non-object")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          } else {
+            found = false
+            if oh == val.HI_ARR {
+              kh = regsHi[base + rb]; kl = regsLo[base + rb]
+              if val.isNum(kh) {
+                idx = int(val.toFloat(kh, kl))
+                found = idx >= 0 && idx < a.arrLength(ol)
+              } else if kh == val.HI_STR && a.strToVerin(kl) == "length" {
+                found = true
+              }
+            } else if !val.isRomHandle(ol) && ol < builtins.NS_BASE {
+              ks = a.internStr(builtins.valToStr(a, regsHi[base + rb], regsLo[base + rb]))
+              cur = ol
+              while cur != arena.NULL_HANDLE {
+                if a.hasOwnProp(cur, ks) || a.findAccessor(cur, ks) >= 0 { found = true; break }
+                if val.isRomHandle(cur) { break }
+                cur = a.objProto[cur]
+              }
+            }
+            regsHi[base + ra] = val.HI_PRIM
+            regsLo[base + ra] = found ? val.PRIM_TRUE : val.PRIM_FALSE
+          }
+        }
+
+        // 0x1D INSTANCEOF ABC (R[b] instanceof R[c])
+        29 => {
+          fuel -= 1; fuelUsed += 1
+          oh = regsHi[base + rb]; ol = regsLo[base + rb]
+          ch = regsHi[base + rc]; cl = regsLo[base + rc]
+          res = false
+          if ch == val.HI_CLOSURE && oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
+            targetProto = cl < 2048 ? closProtoObj[cl] : arena.NULL_HANDLE
+            if targetProto != arena.NULL_HANDLE {
+              cur = a.objProto[ol]
+              steps = 0
+              while cur != arena.NULL_HANDLE && steps < 64 {
+                if cur == targetProto { res = true; break }
+                if val.isRomHandle(cur) { break }
+                cur = a.objProto[cur]
+                steps += 1
+              }
+            }
+          } else if ch == val.HI_NATIVE {
+            if oh == val.HI_ERROR && cl >= builtins.NF_ERR_CTOR && cl <= builtins.NF_SYNTAX_ERR_CTOR { res = true }
+            else if oh == val.HI_MAP && cl == builtins.NF_MAP_CTOR { res = true }
+            else if oh == val.HI_SET && cl == builtins.NF_SET_CTOR { res = true }
+            else if oh == val.HI_REGEX && cl == builtins.NF_REGEXP_CTOR { res = true }
+            else if oh == val.HI_BUF && cl == builtins.NF_AB_CTOR { res = true }
+            else if oh == val.HI_URL && cl == builtins.NF_URL_CTOR { res = true }
+            else if oh == val.HI_URL_PARAMS && cl == builtins.NF_URL_PARAMS_CTOR { res = true }
+            else if oh == val.HI_VIEW {
+              vk = a.bufs.viewKind[ol]
+              if cl == builtins.NF_TA_UINT8_CTOR && vk == typed_array.KIND_UINT8 { res = true }
+              else if cl == builtins.NF_TA_INT8_CTOR && vk == typed_array.KIND_INT8 { res = true }
+              else if cl == builtins.NF_TA_UINT16_CTOR && vk == typed_array.KIND_UINT16 { res = true }
+              else if cl == builtins.NF_TA_INT16_CTOR && vk == typed_array.KIND_INT16 { res = true }
+              else if cl == builtins.NF_TA_UINT32_CTOR && vk == typed_array.KIND_UINT32 { res = true }
+              else if cl == builtins.NF_TA_INT32_CTOR && vk == typed_array.KIND_INT32 { res = true }
+              else if cl == builtins.NF_TA_FLOAT32_CTOR && vk == typed_array.KIND_FLOAT32 { res = true }
+              else if cl == builtins.NF_TA_FLOAT64_CTOR && vk == typed_array.KIND_FLOAT64 { res = true }
+              else if cl == builtins.NF_DV_CTOR && vk == typed_array.KIND_DATAVIEW { res = true }
+            }
+          } else if ch == val.HI_OBJ {
+            if cl == builtins.NS_ARRAY && oh == val.HI_ARR { res = true }
+            else if cl == builtins.NS_DATE && oh == val.HI_DATE { res = true }
+            else if cl == builtins.NS_PROMISE && oh == val.HI_PROMISE { res = true }
+            else if cl == builtins.NS_OBJECT && (val.isObj(oh) || val.isFn(oh)) { res = true }
+          }
+          regsHi[base + ra] = val.HI_PRIM
+          regsLo[base + ra] = res ? val.PRIM_TRUE : val.PRIM_FALSE
+        }
+
+        // 0x1E JMP AsBx (backward branch debits loop fuel!)
+        30 => {
+          u16 = w.shr.u(16).and(65535)
+          sbx = u16 >= 32768 ? (u16 - 65536) : u16
+          if sbx < 0 { fuel -= 1; fuelUsed += 1 }
+          frPc[fp] = frPc[fp] + sbx
+        }
+
+        // 0x1F JMP_IF_FALSE AsBx
+        31 => {
+          if !builtins.valToBool(a, regsHi[base + ra], regsLo[base + ra]) {
+            u16 = w.shr.u(16).and(65535)
+            sbx = u16 >= 32768 ? (u16 - 65536) : u16
+            if sbx < 0 { fuel -= 1; fuelUsed += 1 }
+            frPc[fp] = frPc[fp] + sbx
+          }
+        }
+
+        // 0x20 JMP_IF_TRUE AsBx
+        32 => {
+          if builtins.valToBool(a, regsHi[base + ra], regsLo[base + ra]) {
+            u16 = w.shr.u(16).and(65535)
+            sbx = u16 >= 32768 ? (u16 - 65536) : u16
+            if sbx < 0 { fuel -= 1; fuelUsed += 1 }
+            frPc[fp] = frPc[fp] + sbx
+          }
+        }
+
+        // 0x21 JMP_IF_NULLISH AsBx
+        33 => {
+          if val.isNullish(regsHi[base + ra], regsLo[base + ra]) {
+            u16 = w.shr.u(16).and(65535)
+            sbx = u16 >= 32768 ? (u16 - 65536) : u16
+            if sbx < 0 { fuel -= 1; fuelUsed += 1 }
+            frPc[fp] = frPc[fp] + sbx
+          }
+        }
+
+        // 0x22 NEW_OBJECT ABx
+        34 => {
+          fuel -= 1; fuelUsed += 1
+          bx = w.shr.u(16).and(65535)
+          oh = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), bx)
+          if oh == arena.NULL_HANDLE {
+            // Trigger GC and retry once
+            a.oom = false
+            a.gcResetMarks()
+            for r in 0..sp { a.gcMarkRoot(regsHi[r], regsLo[r]) }
+            for cf in 0..(fp + 1) { a.gcMarkRoot(val.HI_CLOSURE, frClos[cf]) }
+            a.gcDrainWorklist()
+            a.gcSweep()
+            oh = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), bx)
+          }
+          regsHi[base + ra] = val.HI_OBJ
+          regsLo[base + ra] = oh
+        }
+
+        // 0x23 NEW_ARRAY ABC (cap=rb, init rc elems from R[a+1..a+rc])
+        35 => {
+          fuel -= 1; fuelUsed += 1
+          ah = a.allocArr(rb)
+          if ah == arena.NULL_HANDLE {
+            a.oom = false
+            a.gcResetMarks()
+            for r in 0..sp { a.gcMarkRoot(regsHi[r], regsLo[r]) }
+            for cf in 0..(fp + 1) { a.gcMarkRoot(val.HI_CLOSURE, frClos[cf]) }
+            a.gcDrainWorklist()
+            a.gcSweep()
+            ah = a.allocArr(rb)
+          }
+          if ah != arena.NULL_HANDLE {
+            for i in 0..rc {
+              a.arrPush(ah, regsHi[base + ra + 1 + i], regsLo[base + ra + 1 + i])
+            }
+          }
+          regsHi[base + ra] = val.HI_ARR
+          regsLo[base + ra] = ah
+        }
+
+        // 0x24 NEW_CLOSURE ABx
+        36 => {
+          fuel -= 2; fuelUsed += 2
+          targetFn = w.shr.u(16).and(65535)
+          uvCnt = mod.fnUpvalCount[targetFn]
+          uvOff = mod.fnUpvalOff[targetFn]
+          ch = a.allocClosure(targetFn, uvCnt)
+          if ch != arena.NULL_HANDLE {
+            if ch < 2048 {
+              closProtoObj[ch] = arena.NULL_HANDLE
+              closSuperCtor[ch] = arena.NULL_HANDLE
+              closPropsObj[ch] = arena.NULL_HANDLE
+            }
+            curClos = frClos[fp]
+            curUvOff = a.closUpvalOff[curClos]
+            dstUvOff = a.closUpvalOff[ch]
+            for i in 0..uvCnt {
+              isLoc = mod.uvIsLocal[uvOff + i]
+              uIdx = mod.uvIndex[uvOff + i]
+              if isLoc == 1 {
+                absReg = base + uIdx
+                foundUv = -1
+                uvCntNow = a.upvalCount
+                for oid in 0..uvCntNow {
+                  if a.upvalIsOpen[oid] == 1 && a.upvalRegIdx[oid] == absReg {
+                    foundUv = oid
+                    break
+                  }
+                }
+                if foundUv < 0 {
+                  foundUv = a.allocUpval(true, absReg, val.HI_PRIM, val.PRIM_UNDEFINED)
+                }
+                a.closUpvalIds[dstUvOff + i] = foundUv
+              } else {
+                a.closUpvalIds[dstUvOff + i] = a.closUpvalIds[curUvOff + uIdx]
+              }
+            }
+          }
+          regsHi[base + ra] = val.HI_CLOSURE
+          regsLo[base + ra] = ch
+        }
+
+        // 0x25 GET_PROP_IC ABC (R[a] = getPropIC(R[b], icSlot=c))
+        37 => {
+          oh = regsHi[base + rb]; ol = regsLo[base + rb]
+          kh = a.ics.keyHandle[rc]
+          // Unwrap Proxy if present (debiting trap fuel and checking revocation!)
+          proxyHandled = false
+          if oh == val.HI_PROXY {
+            fuel -= 2; fuelUsed += 2
+            if a.proxyRevoked[ol] == 1 {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'get' on a proxy that has been revoked")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+              proxyHandled = true
+            } else {
+              hH = a.proxyHandlerHi[ol]; hL = a.proxyHandlerLo[ol]
+              tH = a.proxyTargetHi[ol]; tL = a.proxyTargetLo[ol]
+              getKh = a.internStr("get")
+              trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, getKh) : val.mkUndefined()
+              if trapV.hi == val.HI_CLOSURE {
+                if fp + 1 >= MAX_CALL_DEPTH {
+                  err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                } else {
+                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
+                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = kh }
+                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = oh; regsLo[cBase + pB + 2] = ol }
+                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR
+                }
+                proxyHandled = true
+              } else {
+                oh = tH; ol = tL
+              }
+            }
+          }
+          if proxyHandled {
+            // Trap frame pushed or error thrown
+          } else if val.isNullish(oh, ol) {
+            err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot read properties of null or undefined")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          } else if oh == val.HI_OBJ || oh == val.HI_ERROR {
+            if !val.isRomHandle(ol) && ol >= builtins.NS_BASE {
+              nv = builtins.lookupNamespaceProp(a, ol, kh)
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            } else {
+              // Check property getters on object and prototype chain
+              accIdx = -1
+              curO = ol
+              steps = 0
+              while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
+                ai = a.findAccessor(curO, kh)
+                if ai >= 0 { accIdx = ai; break }
+                if a.hasOwnProp(curO, kh) { break }
+                curO = a.objProto[curO]
+                steps += 1
+              }
+              if accIdx >= 0 && a.accGetHi[accIdx] == val.HI_CLOSURE {
+                if fp + 1 >= MAX_CALL_DEPTH {
+                  err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                } else {
+                  gClos = a.accGetLo[accIdx]; gFn = a.closFnId[gClos]; needR = mod.fnNumRegs[gFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  if mod.fnIsArrow[gFn] == 0 { regsHi[cBase] = oh; regsLo[cBase] = ol }
+                  fp += 1; frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR
+                }
+              } else if accIdx >= 0 {
+                regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+              } else {
+                pv = a.getPropIC(ol, rc)
+                if val.isUndefined(pv.hi, pv.lo) && !a.hasOwnProp(ol, kh) {
+                  pm = builtins.lookupObjProtoMethod(a, kh)
+                  regsHi[base + ra] = pm.hi; regsLo[base + ra] = pm.lo
+                } else {
+                  regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
+                }
+              }
+            }
+          } else if oh == val.HI_ARR {
+            if val.isRomHandle(kh) && val.handleIndex(kh) == arena.ROM_STR_LENGTH {
+              nv = val.mkSmi(a.arrLength(ol))
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            } else {
+              mv = builtins.lookupArrMethod(a, kh)
+              regsHi[base + ra] = mv.hi; regsLo[base + ra] = mv.lo
+            }
+          } else if oh == val.HI_STR {
+            if val.isRomHandle(kh) && val.handleIndex(kh) == arena.ROM_STR_LENGTH {
+              nv = val.mkSmi(a.strLength(ol))
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            } else {
+              mv = builtins.lookupStrMethod(a, kh)
+              regsHi[base + ra] = mv.hi; regsLo[base + ra] = mv.lo
+            }
+          } else if oh == val.HI_CLOSURE {
+            if val.isRomHandle(kh) && val.handleIndex(kh) == arena.ROM_STR_PROTOTYPE {
+              pr = ol < 2048 ? closProtoObj[ol] : arena.NULL_HANDLE
+              if pr == arena.NULL_HANDLE {
+                pr = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+                if ol < 2048 { closProtoObj[ol] = pr }
+              }
+              regsHi[base + ra] = val.HI_OBJ; regsLo[base + ra] = pr
+            } else {
+              cpObj = ol < 2048 ? closPropsObj[ol] : arena.NULL_HANDLE
+              if cpObj != arena.NULL_HANDLE {
+                ai = a.findAccessor(cpObj, kh)
+                if ai >= 0 && a.accGetHi[ai] == val.HI_CLOSURE {
+                  gClos = a.accGetLo[ai]; gFn = a.closFnId[gClos]; needR = mod.fnNumRegs[gFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  if mod.fnIsArrow[gFn] == 0 { regsHi[cBase] = oh; regsLo[cBase] = ol }
+                  fp += 1; frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR
+                } else if a.hasOwnProp(cpObj, kh) {
+                  pv = a.getObjPropByKey(cpObj, kh)
+                  regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
+                } else {
+                  fv = stdlib_dispatch.lookupValueProp(a, oh, ol, kh)
+                  regsHi[base + ra] = fv.hi; regsLo[base + ra] = fv.lo
+                }
+              } else {
+                fv = stdlib_dispatch.lookupValueProp(a, oh, ol, kh)
+                regsHi[base + ra] = fv.hi; regsLo[base + ra] = fv.lo
+              }
+            }
+          } else if oh == val.HI_NATIVE && ol == builtins.NF_GLOBAL_NUMBER {
+            nv = builtins.lookupNamespaceProp(a, builtins.NS_NUMBER, kh)
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          } else if oh == val.HI_NATIVE && ol == builtins.NF_GLOBAL_STRING {
+            nv = builtins.lookupNamespaceProp(a, builtins.NS_STRING, kh)
+            regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          } else if oh == val.HI_TOOL_NS {
+            prefix = a.strToVerin(ol)
+            seg = a.strToVerin(kh)
+            full = prefix.len == 0 ? seg : (prefix + "." + seg)
+            nh = a.internStr(full)
+            regsHi[base + ra] = val.HI_TOOL_NS; regsLo[base + ra] = nh
+          } else {
+            sv = stdlib_dispatch.lookupValueProp(a, oh, ol, kh)
+            regsHi[base + ra] = sv.hi; regsLo[base + ra] = sv.lo
+          }
+        }
+
+        // 0x26 SET_PROP_IC ABC (setPropIC(R[a], icSlot=c, R[b]))
+        38 => {
+          fuel -= 1; fuelUsed += 1
+          oh = regsHi[base + ra]; ol = regsLo[base + ra]
+          vh = regsHi[base + rb]; vl = regsLo[base + rb]
+          kh = a.ics.keyHandle[rc]
+          proxyHandled = false
+          if oh == val.HI_PROXY {
+            fuel -= 2; fuelUsed += 2
+            if a.proxyRevoked[ol] == 1 {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'set' on a proxy that has been revoked")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+              proxyHandled = true
+            } else {
+              hH = a.proxyHandlerHi[ol]; hL = a.proxyHandlerLo[ol]
+              tH = a.proxyTargetHi[ol]; tL = a.proxyTargetLo[ol]
+              setKh = a.internStr("set")
+              trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, setKh) : val.mkUndefined()
+              if trapV.hi == val.HI_CLOSURE {
+                if fp + 2 >= MAX_CALL_DEPTH {
+                  err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                } else {
+                  fp += 1; frCbKind[fp] = CB_PROXY_SET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
+                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = kh }
+                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = vh; regsLo[cBase + pB + 2] = vl }
+                  if mod.fnNumParams[tFn] >= 4 { regsHi[cBase + pB + 3] = oh; regsLo[cBase + pB + 3] = ol }
+                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR
+                }
+                proxyHandled = true
+              } else {
+                oh = tH; ol = tL
+              }
+            }
+          }
+          if proxyHandled {
+            // Done
+          } else if oh == val.HI_REGEX && a.strToVerin(kh) == "lastIndex" {
+            a.reLastIndex[ol] = int(builtins.valToFloat(a, vh, vl))
+          } else if oh == val.HI_CLOSURE && ol < 2048 {
+            cpObj = closPropsObj[ol]
+            if cpObj == arena.NULL_HANDLE {
+              cpObj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+              closPropsObj[ol] = cpObj
+            }
+            ai = a.findAccessor(cpObj, kh)
+            if ai >= 0 && a.accSetHi[ai] == val.HI_CLOSURE {
+              fp += 1; frCbKind[fp] = CB_IGNORE_RET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+              sClos = a.accSetLo[ai]; sFn = a.closFnId[sClos]; needR = mod.fnNumRegs[sFn]; cBase = sp
+              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+              pB = mod.fnIsArrow[sFn] == 1 ? 0 : 1
+              if pB == 1 { regsHi[cBase] = oh; regsLo[cBase] = ol }
+              if mod.fnNumParams[sFn] >= 1 { regsHi[cBase + pB] = vh; regsLo[cBase + pB] = vl }
+              fp += 1; frFn[fp] = sFn; frClos[fp] = sClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+              sp = cBase + needR
+            } else {
+              a.setObjProp(cpObj, kh, vh, vl)
+            }
+          } else if oh != val.HI_OBJ && oh != val.HI_ERROR {
+            err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot set property on non-object")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          } else if !val.isRomHandle(ol) && ol >= builtins.NS_BASE {
+            err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot mutate frozen built-in namespace")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          } else {
+            // Check property setters on object and prototype chain
+            accIdx = -1
+            curO = ol
+            steps = 0
+            while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
+              ai = a.findAccessor(curO, kh)
+              if ai >= 0 { accIdx = ai; break }
+              if a.hasOwnProp(curO, kh) { break }
+              curO = a.objProto[curO]
+              steps += 1
+            }
+            if accIdx >= 0 {
+              if a.accSetHi[accIdx] == val.HI_CLOSURE {
+                if fp + 2 >= MAX_CALL_DEPTH {
+                  err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                } else {
+                  fp += 1; frCbKind[fp] = CB_IGNORE_RET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+                  sClos = a.accSetLo[accIdx]; sFn = a.closFnId[sClos]; needR = mod.fnNumRegs[sFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pB = mod.fnIsArrow[sFn] == 1 ? 0 : 1
+                  if pB == 1 { regsHi[cBase] = oh; regsLo[cBase] = ol }
+                  if mod.fnNumParams[sFn] >= 1 { regsHi[cBase + pB] = vh; regsLo[cBase + pB] = vl }
+                  fp += 1; frFn[fp] = sFn; frClos[fp] = sClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR
+                }
+              } else {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot set property which has only a getter")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+              }
+            } else {
+              rcSet = a.setPropIC(ol, rc, vh, vl)
+              if rcSet == arena.ERR_ROM_IMMUTABLE || rcSet == arena.ERR_FROZEN || rcSet == arena.ERR_NOT_EXTENSIBLE {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot assign to read-only or frozen object")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+              }
+            }
+          }
+        }
+
+        // 0x27 GET_ELEM ABC (R[a] = R[b][R[c]])
+        39 => {
+          oh = regsHi[base + rb]; ol = regsLo[base + rb]
+          kh = regsHi[base + rc]; kl = regsLo[base + rc]
+          proxyHandled = false
+          if oh == val.HI_PROXY {
+            fuel -= 2; fuelUsed += 2
+            if a.proxyRevoked[ol] == 1 {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'get' on a proxy that has been revoked")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+              proxyHandled = true
+            } else {
+              hH = a.proxyHandlerHi[ol]; hL = a.proxyHandlerLo[ol]
+              tH = a.proxyTargetHi[ol]; tL = a.proxyTargetLo[ol]
+              getKh = a.internStr("get")
+              trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, getKh) : val.mkUndefined()
+              if trapV.hi == val.HI_CLOSURE {
+                if fp + 1 >= MAX_CALL_DEPTH {
+                  err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                } else {
+                  ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
+                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
+                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = oh; regsLo[cBase + pB + 2] = ol }
+                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR
+                }
+                proxyHandled = true
+              } else {
+                oh = tH; ol = tL
+              }
+            }
+          }
+          if proxyHandled {
+            // Done
+          } else if val.isNullish(oh, ol) {
+            err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot read properties of null or undefined")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          } else if oh == val.HI_ARR {
+            if val.isSmi(kh) {
+              ev = a.getArrElem(ol, val.decodeSmiLo(kl))
+              regsHi[base + ra] = ev.hi; regsLo[base + ra] = ev.lo
+            } else if val.isNum(kh) {
+              f = val.toFloat(kh, kl)
+              iv = int(f)
+              if iv + 0.0 == f && iv >= 0 {
+                ev = a.getArrElem(ol, iv)
+                regsHi[base + ra] = ev.hi; regsLo[base + ra] = ev.lo
+              } else {
+                regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+              }
+            } else {
+              ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+              if val.isRomHandle(ks) && val.handleIndex(ks) == arena.ROM_STR_LENGTH {
+                nv = val.mkSmi(a.arrLength(ol))
+                regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+              } else {
+                mv = builtins.lookupArrMethod(a, ks)
+                regsHi[base + ra] = mv.hi; regsLo[base + ra] = mv.lo
+              }
+            }
+          } else if oh == val.HI_VIEW && a.bufs.viewKind[ol] != typed_array.KIND_DATAVIEW && val.isNum(kh) {
+            idx = int(val.toFloat(kh, kl))
+            ev = a.bufs.taGet(ol, idx)
+            regsHi[base + ra] = ev.hi; regsLo[base + ra] = ev.lo
+          } else if oh == val.HI_STR {
+            if val.isNum(kh) {
+              idx = int(val.toFloat(kh, kl))
+              if idx >= 0 && idx < a.strLength(ol) {
+                oneB = u8[1]
+                oneB[0] = a.strByteAt(ol, idx)
+                regsHi[base + ra] = val.HI_STR
+                regsLo[base + ra] = a.internSlice(oneB, 0, 1)
+              } else {
+                regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+              }
+            } else {
+              ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+              if val.isRomHandle(ks) && val.handleIndex(ks) == arena.ROM_STR_LENGTH {
+                nv = val.mkSmi(a.strLength(ol))
+                regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+              } else {
+                mv = builtins.lookupStrMethod(a, ks)
+                regsHi[base + ra] = mv.hi; regsLo[base + ra] = mv.lo
+              }
+            }
+          } else if oh == val.HI_OBJ || oh == val.HI_ERROR {
+            ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+            if !val.isRomHandle(ol) && ol >= builtins.NS_BASE {
+              nv = builtins.lookupNamespaceProp(a, ol, ks)
+              regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+            } else {
+              accIdx = -1
+              curO = ol
+              steps = 0
+              while curO != arena.NULL_HANDLE && !val.isRomHandle(curO) && steps < 32 {
+                ai = a.findAccessor(curO, ks)
+                if ai >= 0 { accIdx = ai; break }
+                if a.hasOwnProp(curO, ks) { break }
+                curO = a.objProto[curO]
+                steps += 1
+              }
+              if accIdx >= 0 && a.accGetHi[accIdx] == val.HI_CLOSURE {
+                gClos = a.accGetLo[accIdx]; gFn = a.closFnId[gClos]; needR = mod.fnNumRegs[gFn]; cBase = sp
+                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                if mod.fnIsArrow[gFn] == 0 { regsHi[cBase] = oh; regsLo[cBase] = ol }
+                fp += 1; frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                sp = cBase + needR
+              } else {
+                pv = a.getObjPropByKey(ol, ks)
+                regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
+              }
+            }
+          } else if oh == val.HI_CLOSURE && ol < 2048 {
+            ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+            cpObj = closPropsObj[ol]
+            if cpObj != arena.NULL_HANDLE && a.hasOwnProp(cpObj, ks) {
+              pv = a.getObjPropByKey(cpObj, ks)
+              regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
+            } else {
+              sv = stdlib_dispatch.lookupValueProp(a, oh, ol, ks)
+              regsHi[base + ra] = sv.hi; regsLo[base + ra] = sv.lo
+            }
+          } else {
+            ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+            sv = stdlib_dispatch.lookupValueProp(a, oh, ol, ks)
+            regsHi[base + ra] = sv.hi; regsLo[base + ra] = sv.lo
+          }
+        }
+
+        // 0x28 SET_ELEM ABC (R[a][R[b]] = R[c])
+        40 => {
+          fuel -= 1; fuelUsed += 1
+          oh = regsHi[base + ra]; ol = regsLo[base + ra]
+          kh = regsHi[base + rb]; kl = regsLo[base + rb]
+          vh = regsHi[base + rc]; vl = regsLo[base + rc]
+          proxyHandled = false
+          if oh == val.HI_PROXY {
+            fuel -= 2; fuelUsed += 2
+            if a.proxyRevoked[ol] == 1 {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'set' on a proxy that has been revoked")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+              proxyHandled = true
+            } else {
+              hH = a.proxyHandlerHi[ol]; hL = a.proxyHandlerLo[ol]
+              tH = a.proxyTargetHi[ol]; tL = a.proxyTargetLo[ol]
+              setKh = a.internStr("set")
+              trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, setKh) : val.mkUndefined()
+              if trapV.hi == val.HI_CLOSURE {
+                ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+                fp += 1; frCbKind[fp] = CB_PROXY_SET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+                tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
+                if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
+                if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = vh; regsLo[cBase + pB + 2] = vl }
+                if mod.fnNumParams[tFn] >= 4 { regsHi[cBase + pB + 3] = oh; regsLo[cBase + pB + 3] = ol }
+                fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                sp = cBase + needR
+                proxyHandled = true
+              } else {
+                oh = tH; ol = tL
+              }
+            }
+          }
+          if proxyHandled {
+            // Done
+          } else if oh == val.HI_ARR && val.isNum(kh) {
+            idx = int(val.toFloat(kh, kl))
+            rcSet = a.setArrElem(ol, idx, vh, vl)
+            if rcSet == arena.ERR_ROM_IMMUTABLE || rcSet == arena.ERR_FROZEN {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot assign to frozen array")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+            }
+          } else if oh == val.HI_VIEW && a.bufs.viewKind[ol] != typed_array.KIND_DATAVIEW && val.isNum(kh) {
+            idx = int(val.toFloat(kh, kl))
+            bs = a.bufs
+            bs.taSet(ol, idx, builtins.valToFloat(a, vh, vl))
+            a.bufs = bs
+          } else if oh == val.HI_OBJ || oh == val.HI_ERROR {
+            ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+            // Runtime defense-in-depth: reject computed `obj["__proto__"] = ...`!
+            if a.strToVerin(ks) == "__proto__" {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "'__proto__' mutation is forbidden in Exocomp")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+            } else {
+              accIdx = a.findAccessor(ol, ks)
+              if accIdx >= 0 && a.accSetHi[accIdx] == val.HI_CLOSURE {
+                fp += 1; frCbKind[fp] = CB_IGNORE_RET; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+                sClos = a.accSetLo[accIdx]; sFn = a.closFnId[sClos]; needR = mod.fnNumRegs[sFn]; cBase = sp
+                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                pB = mod.fnIsArrow[sFn] == 1 ? 0 : 1
+                if pB == 1 { regsHi[cBase] = oh; regsLo[cBase] = ol }
+                if mod.fnNumParams[sFn] >= 1 { regsHi[cBase + pB] = vh; regsLo[cBase + pB] = vl }
+                fp += 1; frFn[fp] = sFn; frClos[fp] = sClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                sp = cBase + needR
+              } else {
+                rcSet = a.setObjProp(ol, ks, vh, vl)
+                if rcSet == arena.ERR_ROM_IMMUTABLE || rcSet == arena.ERR_FROZEN || rcSet == arena.ERR_NOT_EXTENSIBLE {
+                  err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot assign to read-only or frozen object")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                }
+              }
+            }
+          } else {
+            err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot set property on non-object")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          }
+        }
+
+        // 0x29 DEL_PROP ABC (R[a] = delete R[b][R[c]])
+        41 => {
+          fuel -= 1; fuelUsed += 1
+          oh = regsHi[base + rb]; ol = regsLo[base + rb]
+          kh = regsHi[base + rc]; kl = regsLo[base + rc]
+          if oh == val.HI_PROXY {
+            fuel -= 2; fuelUsed += 2
+            if a.proxyRevoked[ol] == 1 {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot perform 'deleteProperty' on a proxy that has been revoked")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+            } else {
+              hH = a.proxyHandlerHi[ol]; hL = a.proxyHandlerLo[ol]
+              tH = a.proxyTargetHi[ol]; tL = a.proxyTargetLo[ol]
+              delKh = a.internStr("deleteProperty")
+              trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, delKh) : val.mkUndefined()
+              ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+              if trapV.hi == val.HI_CLOSURE {
+                fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+                tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
+                if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
+                fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                sp = cBase + needR
+              } else {
+                if tH == val.HI_OBJ { a.delObjProp(tL, ks) }
+                regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_TRUE
+              }
+            }
+          } else if oh == val.HI_OBJ {
+            ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
+            rcDel = a.delObjProp(ol, ks)
+            if rcDel == arena.ERR_ROM_IMMUTABLE || rcDel == arena.ERR_FROZEN {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot delete property of frozen object")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+            } else {
+              regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_TRUE
+            }
+          } else {
+            regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_TRUE
+          }
+        }
+
+        // 0x2A CALL / 0x2B CALL_METHOD / 0x2C CONSTRUCT / 0x2D CALL_SPREAD
+        42 | 43 | 44 | 45 => {
+          fuel -= 2; fuelUsed += 2
+          isMethod = op == 43
+          isCtor = op == 44
+          isSpread = op == 45
+          fnHi = regsHi[base + ra]
+          fnLo = regsLo[base + ra]
+
+          thisHi = val.HI_PRIM
+          thisLo = val.PRIM_UNDEFINED
+          argc = rb
+          argStart = base + ra + 1
+          if isMethod {
+            thisHi = regsHi[base + ra + 1]
+            thisLo = regsLo[base + ra + 1]
+            argStart = base + ra + 2
+          } else if isSpread {
+            thisHi = regsHi[base + rb]
+            thisLo = regsLo[base + rb]
+            argArrLo = regsLo[base + rc]
+            argc = a.arrLength(argArrLo)
+            // Copy spread args into scratch area at sp
+            argStart = sp
+            if sp + argc >= REG_STACK_CAP {
+              err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+              continue
+            }
+            for i in 0..argc {
+              el = a.getArrElem(argArrLo, i)
+              regsHi[argStart + i] = el.hi
+              regsLo[argStart + i] = el.lo
+            }
+          }
+
+          // Unwrap Bound Function (`fn.bind(thisArg, ...boundArgs)` or `Proxy.revocable().revoke`)
+          if fnHi == val.HI_BOUND_FN {
+            bid = fnLo
+            bArgsArr = a.boundArgsArr[bid]
+            bLen = a.arrLength(bArgsArr)
+            newArgStart = sp
+            if newArgStart + bLen + argc >= REG_STACK_CAP {
+              err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+              continue
+            }
+            for bi in 0..bLen {
+              el = a.getArrElem(bArgsArr, bi)
+              regsHi[newArgStart + bi] = el.hi; regsLo[newArgStart + bi] = el.lo
+            }
+            for ai in 0..argc {
+              regsHi[newArgStart + bLen + ai] = regsHi[argStart + ai]
+              regsLo[newArgStart + bLen + ai] = regsLo[argStart + ai]
+            }
+            fnHi = a.boundFnHi[bid]; fnLo = a.boundFnLo[bid]
+            if !isCtor { thisHi = a.boundThisHi[bid]; thisLo = a.boundThisLo[bid] }
+            argStart = newArgStart
+            argc = bLen + argc
+            isSpread = true // ensure newBase skips past scratch args
+          }
+
+          // Unwrap Callable Namespace Constructors (`new Proxy`, `Symbol()`, `new Date`, `Array()`, `Object()`)
+          if fnHi == val.HI_OBJ && !val.isRomHandle(fnLo) && fnLo >= builtins.NS_BASE {
+            if fnLo == builtins.NS_PROXY { fnHi = val.HI_NATIVE; fnLo = builtins.NF_PROXY_CTOR }
+            else if fnLo == builtins.NS_SYMBOL { fnHi = val.HI_NATIVE; fnLo = builtins.NF_SYMBOL_CTOR }
+            else if fnLo == builtins.NS_DATE { fnHi = val.HI_NATIVE; fnLo = builtins.NF_DATE_CTOR }
+            else if fnLo == builtins.NS_PROMISE { fnHi = val.HI_NATIVE; fnLo = builtins.NF_PROMISE_CTOR }
+            else if fnLo == builtins.NS_ARRAY {
+              // Array(len) or Array(a, b, ...)
+              if argc == 1 && val.isNum(regsHi[argStart]) {
+                nA = int(val.toFloat(regsHi[argStart], regsLo[argStart]))
+                if nA < 0 { nA = 0 }
+                outA = a.allocArr(nA)
+                for ii in 0..nA { a.arrPush(outA, val.HI_PRIM, val.PRIM_UNDEFINED) }
+                regsHi[base + ra] = val.HI_ARR; regsLo[base + ra] = outA
+              } else {
+                outA = a.allocArr(argc)
+                for ii in 0..argc { a.arrPush(outA, regsHi[argStart + ii], regsLo[argStart + ii]) }
+                regsHi[base + ra] = val.HI_ARR; regsLo[base + ra] = outA
+              }
+              continue
+            } else if fnLo == builtins.NS_OBJECT {
+              if argc >= 1 && (val.isObj(regsHi[argStart]) || val.isFn(regsHi[argStart])) {
+                regsHi[base + ra] = regsHi[argStart]; regsLo[base + ra] = regsLo[argStart]
+              } else {
+                regsHi[base + ra] = val.HI_OBJ; regsLo[base + ra] = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+              }
+              continue
+            }
+          }
+
+          // Handle Proxy `apply` and `construct` traps!
+          if fnHi == val.HI_PROXY {
+            fuel -= 2; fuelUsed += 2
+            if a.proxyRevoked[fnLo] == 1 {
+              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot call/construct a revoked proxy")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+              continue
+            }
+            hH = a.proxyHandlerHi[fnLo]; hL = a.proxyHandlerLo[fnLo]
+            tH = a.proxyTargetHi[fnLo]; tL = a.proxyTargetLo[fnLo]
+            trapKh = a.internStr(isCtor ? "construct" : "apply")
+            trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, trapKh) : val.mkUndefined()
+            if trapV.hi == val.HI_CLOSURE {
+              argArr = a.allocArr(argc)
+              for ai in 0..argc { a.arrPush(argArr, regsHi[argStart + ai], regsLo[argStart + ai]) }
+              tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = isSpread ? (sp + argc) : sp
+              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+              pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+              if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+              if isCtor {
+                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
+                if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_ARR; regsLo[cBase + pB + 1] = argArr }
+                if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = fnHi; regsLo[cBase + pB + 2] = fnLo }
+              } else {
+                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
+                if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = thisHi; regsLo[cBase + pB + 1] = thisLo }
+                if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = val.HI_ARR; regsLo[cBase + pB + 2] = argArr }
+              }
+              fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+              sp = cBase + needR
+              continue
+            }
+            // No trap: unwrap to target
+            fnHi = tH; fnLo = tL
+          }
+
+          // Handle Function.prototype.call / apply and Reflect.apply / Reflect.construct by rewriting target!
+          if fnHi == val.HI_NATIVE && (fnLo == builtins.NF_FN_CALL || fnLo == builtins.NF_FN_APPLY || fnLo == builtins.NF_REFLECT_APPLY || fnLo == builtins.NF_REFLECT_CONSTRUCT) {
+            if fnLo == builtins.NF_FN_CALL {
+              fnHi = thisHi; fnLo = thisLo
+              thisHi = argc >= 1 ? regsHi[argStart] : val.HI_PRIM
+              thisLo = argc >= 1 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if argc > 0 { argStart += 1; argc -= 1 }
+            } else if fnLo == builtins.NF_FN_APPLY {
+              fnHi = thisHi; fnLo = thisLo
+              thisHi = argc >= 1 ? regsHi[argStart] : val.HI_PRIM
+              thisLo = argc >= 1 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if argc >= 2 && regsHi[argStart + 1] == val.HI_ARR {
+                al = regsLo[argStart + 1]; argc = a.arrLength(al); argStart = sp; isSpread = true
+                for ii in 0..argc { el = a.getArrElem(al, ii); regsHi[argStart + ii] = el.hi; regsLo[argStart + ii] = el.lo }
+              } else { argc = 0 }
+            } else if fnLo == builtins.NF_REFLECT_APPLY {
+              if argc < 3 || regsHi[argStart + 2] != val.HI_ARR {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Reflect.apply requires (target, thisArg, argsArray)")
+                throwHi = err.hi; throwLo = err.lo; throwing = true; continue
+              }
+              fnHi = regsHi[argStart]; fnLo = regsLo[argStart]
+              thisHi = regsHi[argStart + 1]; thisLo = regsLo[argStart + 1]
+              al = regsLo[argStart + 2]; argc = a.arrLength(al); argStart = sp; isSpread = true
+              for ii in 0..argc { el = a.getArrElem(al, ii); regsHi[argStart + ii] = el.hi; regsLo[argStart + ii] = el.lo }
+            } else {
+              // Reflect.construct(target, argsArray)
+              if argc < 2 || regsHi[argStart + 1] != val.HI_ARR {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Reflect.construct requires (target, argsArray)")
+                throwHi = err.hi; throwLo = err.lo; throwing = true; continue
+              }
+              fnHi = regsHi[argStart]; fnLo = regsLo[argStart]; isCtor = true
+              al = regsLo[argStart + 1]; argc = a.arrLength(al); argStart = sp; isSpread = true
+              for ii in 0..argc { el = a.getArrElem(al, ii); regsHi[argStart + ii] = el.hi; regsLo[argStart + ii] = el.lo }
+            }
+          }
+
+          if fnHi == val.HI_CLOSURE {
+            if fp + 1 >= MAX_CALL_DEPTH {
+              err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+              continue
+            }
+            calleeFn = a.closFnId[fnLo]
+            needRegs = mod.fnNumRegs[calleeFn]
+            newBase = isSpread ? (sp + argc) : sp
+            if newBase + needRegs >= REG_STACK_CAP {
+              err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+              continue
+            }
+            // Zero-init new frame registers to undefined
+            for r in 0..needRegs {
+              regsHi[newBase + r] = val.HI_PRIM
+              regsLo[newBase + r] = val.PRIM_UNDEFINED
+            }
+            ctorObj = arena.NULL_HANDLE
+            if isCtor {
+              pr = fnLo < 2048 ? closProtoObj[fnLo] : arena.NULL_HANDLE
+              if pr == arena.NULL_HANDLE { pr = val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO) }
+              ctorObj = a.allocObj(pr, shape.SHAPE_ROOT)
+              thisHi = val.HI_OBJ
+              thisLo = ctorObj
+            }
+            isArrFn = mod.fnIsArrow[calleeFn] == 1
+            paramBase = isArrFn ? 0 : 1
+            if !isArrFn {
+              regsHi[newBase] = thisHi
+              regsLo[newBase] = thisLo
+            }
+            nParams = mod.fnNumParams[calleeFn]
+            copyN = argc < nParams ? argc : nParams
+            for i in 0..copyN {
+              regsHi[newBase + paramBase + i] = regsHi[argStart + i]
+              regsLo[newBase + paramBase + i] = regsLo[argStart + i]
+            }
+            if mod.fnHasRest[calleeFn] == 1 {
+              rArr = a.allocArr(argc > nParams ? (argc - nParams) : 0)
+              for i in nParams..argc {
+                a.arrPush(rArr, regsHi[argStart + i], regsLo[argStart + i])
+              }
+              rSlot = mod.fnRestSlot[calleeFn]
+              regsHi[newBase + rSlot] = val.HI_ARR
+              regsLo[newBase + rSlot] = rArr
+            }
+
+            fp += 1
+            frFn[fp] = calleeFn
+            frClos[fp] = fnLo
+            frBase[fp] = newBase
+            frPc[fp] = 0
+            frRetReg[fp] = base + ra
+            frIsCtor[fp] = isCtor ? 1 : 0
+            frCtorObj[fp] = ctorObj
+            frCbKind[fp] = CB_NONE
+            sp = newBase + needRegs
+          } else if fnHi == val.HI_NATIVE {
+            // Native built-in function dispatch (SPEC Section 7)
+            nfId = fnLo
+            // Check Array/Map/Set HOF callbacks (map/filter/reduce/forEach/find/some/every/findIndex/flatMap/sort) -> trampoline frame!
+            if (nfId >= builtins.NF_ARR_MAP && nfId <= builtins.NF_ARR_EVERY) || nfId == builtins.NF_ARR_FIND_INDEX || nfId == builtins.NF_ARR_FLAT_MAP || nfId == builtins.NF_MAP_FOR_EACH || nfId == builtins.NF_SET_FOR_EACH {
+              isMapFe = nfId == builtins.NF_MAP_FOR_EACH
+              isSetFe = nfId == builtins.NF_SET_FOR_EACH
+              if (!isMapFe && !isSetFe && thisHi != val.HI_ARR) || argc < 1 || regsHi[argStart] != val.HI_CLOSURE {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Callback must be a function")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+                continue
+              }
+              srcArrH = thisLo
+              if isMapFe || isSetFe {
+                srcArrH = stdlib_dispatch.iterableToArray(a, thisHi, thisLo)
+              }
+              arrLen = a.arrLength(srcArrH)
+              cbKind = CB_MAP
+              if nfId >= builtins.NF_ARR_MAP && nfId <= builtins.NF_ARR_EVERY { cbKind = nfId - builtins.NF_ARR_MAP + 1 }
+              else if nfId == builtins.NF_ARR_FIND_INDEX { cbKind = CB_FIND_INDEX }
+              else if nfId == builtins.NF_ARR_FLAT_MAP { cbKind = CB_FLAT_MAP }
+              else if isMapFe { cbKind = CB_MAP_FOREACH }
+              else { cbKind = CB_SET_FOREACH }
+              if arrLen == 0 {
+                if cbKind == CB_MAP || cbKind == CB_FILTER || cbKind == CB_FLAT_MAP {
+                  regsHi[base + ra] = val.HI_ARR; regsLo[base + ra] = a.allocArr(0)
+                } else if cbKind == CB_FIND_INDEX {
+                  regsHi[base + ra] = val.HI_SMI; regsLo[base + ra] = val.encodeSmiLo(-1)
+                } else if cbKind == CB_REDUCE {
+                  if argc >= 2 {
+                    regsHi[base + ra] = regsHi[argStart + 1]; regsLo[base + ra] = regsLo[argStart + 1]
+                  } else {
+                    err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Reduce of empty array with no initial value")
+                    throwHi = err.hi; throwLo = err.lo; throwing = true
+                  }
+                } else if cbKind == CB_SOME {
+                  regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_FALSE
+                } else if cbKind == CB_EVERY {
+                  regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_TRUE
+                } else {
+                  regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+                }
+                continue
+              }
+              resArr = (cbKind == CB_MAP || cbKind == CB_FILTER || cbKind == CB_FLAT_MAP) ? a.allocArr(arrLen) : 0
+              startIdx = 0
+              accHi = val.HI_PRIM; accLo = val.PRIM_UNDEFINED
+              if cbKind == CB_REDUCE {
+                if argc >= 2 {
+                  accHi = regsHi[argStart + 1]; accLo = regsLo[argStart + 1]
+                } else {
+                  e0 = a.getArrElem(srcArrH, 0)
+                  accHi = e0.hi; accLo = e0.lo
+                  startIdx = 1
+                  if arrLen == 1 {
+                    regsHi[base + ra] = accHi; regsLo[base + ra] = accLo
+                    continue
+                  }
+                }
+              }
+              if fp + 2 >= MAX_CALL_DEPTH {
+                err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+                continue
+              }
+              cbFnHi = regsHi[argStart]; cbFnLo = regsLo[argStart]
+              fp += 1
+              frCbKind[fp] = cbKind
+              frCbArr[fp] = srcArrH
+              frCbIdx[fp] = startIdx
+              frCbLen[fp] = arrLen
+              frCbFnHi[fp] = cbFnHi
+              frCbFnLo[fp] = cbFnLo
+              frCbRes[fp] = resArr
+              frCbAccHi[fp] = accHi
+              frCbAccLo[fp] = accLo
+              frRetReg[fp] = base + ra
+              frBase[fp] = sp
+              frIsCtor[fp] = 0
+              cbFnId = a.closFnId[cbFnLo]
+              needR = mod.fnNumRegs[cbFnId]
+              cBase = sp
+              if cBase + needR >= REG_STACK_CAP {
+                err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+                continue
+              }
+              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+              pBase = mod.fnIsArrow[cbFnId] == 1 ? 0 : 1
+              el0 = a.getArrElem(srcArrH, startIdx)
+              idxV = val.mkSmi(startIdx)
+              if cbKind == CB_REDUCE {
+                if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = accHi; regsLo[cBase + pBase] = accLo }
+                if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = el0.hi; regsLo[cBase + pBase + 1] = el0.lo }
+                if mod.fnNumParams[cbFnId] >= 3 { regsHi[cBase + pBase + 2] = idxV.hi; regsLo[cBase + pBase + 2] = idxV.lo }
+              } else if cbKind == CB_MAP_FOREACH {
+                // Map.forEach calls fn(val, key, map)
+                k0 = a.getArrElem(el0.lo, 0); v0 = a.getArrElem(el0.lo, 1)
+                if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = v0.hi; regsLo[cBase + pBase] = v0.lo }
+                if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = k0.hi; regsLo[cBase + pBase + 1] = k0.lo }
+                if mod.fnNumParams[cbFnId] >= 3 { regsHi[cBase + pBase + 2] = thisHi; regsLo[cBase + pBase + 2] = thisLo }
+              } else if cbKind == CB_SET_FOREACH {
+                if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = el0.hi; regsLo[cBase + pBase] = el0.lo }
+                if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = el0.hi; regsLo[cBase + pBase + 1] = el0.lo }
+                if mod.fnNumParams[cbFnId] >= 3 { regsHi[cBase + pBase + 2] = thisHi; regsLo[cBase + pBase + 2] = thisLo }
+              } else {
+                if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = el0.hi; regsLo[cBase + pBase] = el0.lo }
+                if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = idxV.hi; regsLo[cBase + pBase + 1] = idxV.lo }
+                if mod.fnNumParams[cbFnId] >= 3 { regsHi[cBase + pBase + 2] = val.HI_ARR; regsLo[cBase + pBase + 2] = srcArrH }
+              }
+              fp += 1
+              frFn[fp] = cbFnId
+              frClos[fp] = cbFnLo
+              frBase[fp] = cBase
+              frPc[fp] = 0
+              frRetReg[fp] = base + ra
+              frIsCtor[fp] = 0
+              frCbKind[fp] = CB_NONE
+              sp = cBase + needR
+              continue
+            }
+
+            // Array.prototype.sort (default lexicographic OR custom JS comparator via CB_SORT_CMP trampoline!)
+            if nfId == builtins.NF_ARR_SORT {
+              if thisHi != val.HI_ARR { regsHi[base + ra] = thisHi; regsLo[base + ra] = thisLo; continue }
+              n = a.arrLength(thisLo)
+              if n <= 1 { regsHi[base + ra] = val.HI_ARR; regsLo[base + ra] = thisLo; continue }
+              if argc == 0 || val.isUndefined(regsHi[argStart], regsLo[argStart]) {
+                // Default stable insertion sort by UTF-8 string comparison
+                off = a.arrOff[thisLo]
+                for si in 1..n {
+                  kHi = a.arrElemHi[off + si]; kLo = a.arrElemLo[off + si]
+                  kStr = builtins.valToStr(a, kHi, kLo)
+                  sj = si - 1
+                  while sj >= 0 {
+                    cHi = a.arrElemHi[off + sj]; cLo = a.arrElemLo[off + sj]
+                    if builtins.valToStr(a, cHi, cLo) > kStr {
+                      a.arrElemHi[off + sj + 1] = cHi; a.arrElemLo[off + sj + 1] = cLo
+                      sj -= 1
+                    } else { break }
+                  }
+                  a.arrElemHi[off + sj + 1] = kHi; a.arrElemLo[off + sj + 1] = kLo
+                }
+                regsHi[base + ra] = val.HI_ARR; regsLo[base + ra] = thisLo
+                continue
+              }
+              if regsHi[argStart] != val.HI_CLOSURE {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Sort comparator must be a function")
+                throwHi = err.hi; throwLo = err.lo; throwing = true; continue
+              }
+              // Start iterative insertion sort with comparator: i=1, j=0 comparing arr[j] vs key=arr[i]
+              cbClos = regsLo[argStart]
+              cbFnId = a.closFnId[cbClos]
+              needR = mod.fnNumRegs[cbFnId]
+              k0 = a.getArrElem(thisLo, 1)
+              e0 = a.getArrElem(thisLo, 0)
+              fp += 1
+              frCbKind[fp] = CB_SORT_CMP
+              frCbArr[fp] = thisLo
+              frCbIdx[fp] = 1
+              frSortJ[fp] = 0
+              frCbLen[fp] = n
+              frCbFnHi[fp] = val.HI_CLOSURE
+              frCbFnLo[fp] = cbClos
+              frCbAccHi[fp] = k0.hi
+              frCbAccLo[fp] = k0.lo
+              frRetReg[fp] = base + ra
+              frBase[fp] = sp
+              frIsCtor[fp] = 0
+              cBase = sp
+              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+              pBase = mod.fnIsArrow[cbFnId] == 1 ? 0 : 1
+              if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = e0.hi; regsLo[cBase + pBase] = e0.lo }
+              if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = k0.hi; regsLo[cBase + pBase + 1] = k0.lo }
+              fp += 1; frFn[fp] = cbFnId; frClos[fp] = cbClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+              sp = cBase + needR
+              continue
+            }
+
+            // Proxy-aware Reflect.get / set / has / deleteProperty / ownKeys & Object.keys(proxy)
+            if nfId == builtins.NF_PROXY_CTOR {
+              if argc < 2 {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Proxy requires target and handler")
+                throwHi = err.hi; throwLo = err.lo; throwing = true; continue
+              }
+              tH = regsHi[argStart]; tL = regsLo[argStart]
+              hH = regsHi[argStart + 1]; hL = regsLo[argStart + 1]
+              if (!val.isObj(tH) && !val.isFn(tH)) || !val.isObj(hH) {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot create proxy with a non-object as target or handler")
+                throwHi = err.hi; throwLo = err.lo; throwing = true; continue
+              }
+              pid = a.allocProxy(tH, tL, hH, hL)
+              regsHi[base + ra] = val.HI_PROXY; regsLo[base + ra] = pid
+              continue
+            }
+            if nfId == builtins.NF_REFLECT_GET {
+              if argc < 2 { err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Reflect.get requires target and key"); throwHi = err.hi; throwLo = err.lo; throwing = true; continue }
+              tH = regsHi[argStart]; tL = regsLo[argStart]
+              ks = regsHi[argStart + 1] == val.HI_STR ? regsLo[argStart + 1] : a.internStr(builtins.valToStr(a, regsHi[argStart + 1], regsLo[argStart + 1]))
+              if tH == val.HI_PROXY {
+                if a.proxyRevoked[tL] == 1 { err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Proxy revoked"); throwHi = err.hi; throwLo = err.lo; throwing = true; continue }
+                hH = a.proxyHandlerHi[tL]; hL = a.proxyHandlerLo[tL]
+                getKh = a.internStr("get")
+                trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, getKh) : val.mkUndefined()
+                if trapV.hi == val.HI_CLOSURE {
+                  recH = argc >= 3 ? regsHi[argStart + 2] : tH; recL = argc >= 3 ? regsLo[argStart + 2] : tL
+                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = a.proxyTargetHi[tL]; regsLo[cBase + pB] = a.proxyTargetLo[tL] }
+                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
+                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = recH; regsLo[cBase + pB + 2] = recL }
+                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR; continue
+                }
+                tH = a.proxyTargetHi[tL]; tL = a.proxyTargetLo[tL]
+              }
+              if tH == val.HI_OBJ || tH == val.HI_ERROR {
+                pv = a.getObjPropByKey(tL, ks)
+                regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
+              } else if tH == val.HI_ARR && val.isNum(regsHi[argStart + 1]) {
+                ev = a.getArrElem(tL, int(val.toFloat(regsHi[argStart + 1], regsLo[argStart + 1])))
+                regsHi[base + ra] = ev.hi; regsLo[base + ra] = ev.lo
+              } else {
+                regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+              }
+              continue
+            }
+            if nfId == builtins.NF_REFLECT_SET {
+              if argc < 3 { err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Reflect.set requires target, key, value"); throwHi = err.hi; throwLo = err.lo; throwing = true; continue }
+              tH = regsHi[argStart]; tL = regsLo[argStart]
+              ks = regsHi[argStart + 1] == val.HI_STR ? regsLo[argStart + 1] : a.internStr(builtins.valToStr(a, regsHi[argStart + 1], regsLo[argStart + 1]))
+              vH = regsHi[argStart + 2]; vL = regsLo[argStart + 2]
+              if tH == val.HI_PROXY {
+                if a.proxyRevoked[tL] == 1 { err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Proxy revoked"); throwHi = err.hi; throwLo = err.lo; throwing = true; continue }
+                hH = a.proxyHandlerHi[tL]; hL = a.proxyHandlerLo[tL]
+                setKh = a.internStr("set")
+                trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, setKh) : val.mkUndefined()
+                if trapV.hi == val.HI_CLOSURE {
+                  recH = argc >= 4 ? regsHi[argStart + 3] : tH; recL = argc >= 4 ? regsLo[argStart + 3] : tL
+                  fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = a.proxyTargetHi[tL]; regsLo[cBase + pB] = a.proxyTargetLo[tL] }
+                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
+                  if mod.fnNumParams[tFn] >= 3 { regsHi[cBase + pB + 2] = vH; regsLo[cBase + pB + 2] = vL }
+                  if mod.fnNumParams[tFn] >= 4 { regsHi[cBase + pB + 3] = recH; regsLo[cBase + pB + 3] = recL }
+                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR; continue
+                }
+                tH = a.proxyTargetHi[tL]; tL = a.proxyTargetLo[tL]
+              }
+              okSet = false
+              if tH == val.HI_OBJ && a.strToVerin(ks) != "__proto__" {
+                okSet = a.setObjProp(tL, ks, vH, vL) == arena.OK
+              } else if tH == val.HI_ARR && val.isNum(regsHi[argStart + 1]) {
+                okSet = a.setArrElem(tL, int(val.toFloat(regsHi[argStart + 1], regsLo[argStart + 1])), vH, vL) == arena.OK
+              }
+              regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = okSet ? val.PRIM_TRUE : val.PRIM_FALSE
+              continue
+            }
+            if nfId == builtins.NF_REFLECT_HAS {
+              if argc < 2 { regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_FALSE; continue }
+              tH = regsHi[argStart]; tL = regsLo[argStart]
+              ks = regsHi[argStart + 1] == val.HI_STR ? regsLo[argStart + 1] : a.internStr(builtins.valToStr(a, regsHi[argStart + 1], regsLo[argStart + 1]))
+              if tH == val.HI_PROXY {
+                if a.proxyRevoked[tL] == 1 { err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Proxy revoked"); throwHi = err.hi; throwLo = err.lo; throwing = true; continue }
+                hH = a.proxyHandlerHi[tL]; hL = a.proxyHandlerLo[tL]
+                hasKh = a.internStr("has")
+                trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, hasKh) : val.mkUndefined()
+                if trapV.hi == val.HI_CLOSURE {
+                  fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = a.proxyTargetHi[tL]; regsLo[cBase + pB] = a.proxyTargetLo[tL] }
+                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
+                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR; continue
+                }
+                tH = a.proxyTargetHi[tL]; tL = a.proxyTargetLo[tL]
+              }
+              fnd = false
+              if tH == val.HI_OBJ && !val.isRomHandle(tL) && tL < builtins.NS_BASE {
+                cur = tL
+                while cur != arena.NULL_HANDLE {
+                  if a.hasOwnProp(cur, ks) { fnd = true; break }
+                  if val.isRomHandle(cur) { break }
+                  cur = a.objProto[cur]
+                }
+              }
+              regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = fnd ? val.PRIM_TRUE : val.PRIM_FALSE
+              continue
+            }
+            if nfId == builtins.NF_REFLECT_DELETE {
+              if argc < 2 { regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_FALSE; continue }
+              tH = regsHi[argStart]; tL = regsLo[argStart]
+              ks = regsHi[argStart + 1] == val.HI_STR ? regsLo[argStart + 1] : a.internStr(builtins.valToStr(a, regsHi[argStart + 1], regsLo[argStart + 1]))
+              if tH == val.HI_PROXY {
+                if a.proxyRevoked[tL] == 1 { err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Proxy revoked"); throwHi = err.hi; throwLo = err.lo; throwing = true; continue }
+                hH = a.proxyHandlerHi[tL]; hL = a.proxyHandlerLo[tL]
+                delKh = a.internStr("deleteProperty")
+                trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, delKh) : val.mkUndefined()
+                if trapV.hi == val.HI_CLOSURE {
+                  fp += 1; frCbKind[fp] = CB_TO_BOOL; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0
+                  tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                  if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                  if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = a.proxyTargetHi[tL]; regsLo[cBase + pB] = a.proxyTargetLo[tL] }
+                  if mod.fnNumParams[tFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_STR; regsLo[cBase + pB + 1] = ks }
+                  fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR; continue
+                }
+                tH = a.proxyTargetHi[tL]; tL = a.proxyTargetLo[tL]
+              }
+              okD = tH == val.HI_OBJ ? (a.delObjProp(tL, ks) == arena.OK) : true
+              regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = okD ? val.PRIM_TRUE : val.PRIM_FALSE
+              continue
+            }
+            if (nfId == builtins.NF_REFLECT_OWN_KEYS || nfId == builtins.NF_OBJ_KEYS) && argc >= 1 && regsHi[argStart] == val.HI_PROXY {
+              pId = regsLo[argStart]
+              if a.proxyRevoked[pId] == 1 { err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Proxy revoked"); throwHi = err.hi; throwLo = err.lo; throwing = true; continue }
+              hH = a.proxyHandlerHi[pId]; hL = a.proxyHandlerLo[pId]
+              tH = a.proxyTargetHi[pId]; tL = a.proxyTargetLo[pId]
+              okKh = a.internStr("ownKeys")
+              trapV = hH == val.HI_OBJ ? a.getObjPropByKey(hL, okKh) : val.mkUndefined()
+              if trapV.hi == val.HI_CLOSURE {
+                tFn = a.closFnId[trapV.lo]; needR = mod.fnNumRegs[tFn]; cBase = sp
+                for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                if pB == 1 { regsHi[cBase] = hH; regsLo[cBase] = hL }
+                if mod.fnNumParams[tFn] >= 1 { regsHi[cBase + pB] = tH; regsLo[cBase + pB] = tL }
+                fp += 1; frFn[fp] = tFn; frClos[fp] = trapV.lo; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                sp = cBase + needR; continue
+              }
+              // Forward to target
+              regsHi[argStart] = tH; regsLo[argStart] = tL
+              if nfId == builtins.NF_REFLECT_OWN_KEYS { nfId = builtins.NF_OBJ_KEYS }
+            }
+            if nfId == builtins.NF_REFLECT_OWN_KEYS { nfId = builtins.NF_OBJ_KEYS }
+
+            // Phase 2 Stdlib native functions (nfId >= 100)
+            if nfId >= 100 {
+              sr = stdlib_dispatch.callNative(a, nfId, thisHi, thisLo, regsHi, regsLo, argStart, argc, fuel)
+              fuel -= sr.stepsUsed
+              fuelUsed += sr.stepsUsed
+              if sr.errKind == stdlib_dispatch.ERR_FUEL {
+                return builtins.mkFaultedJson("FuelExhausted", sr.errMsg, curLine, fuelUsed)
+              } else if sr.errKind != stdlib_dispatch.ERR_NONE {
+                romE = sr.errKind == stdlib_dispatch.ERR_RANGE ? arena.ROM_STR_RANGE_ERROR : (sr.errKind == stdlib_dispatch.ERR_SYNTAX ? arena.ROM_STR_SYNTAX_ERROR : arena.ROM_STR_TYPE_ERROR)
+                err = mkErrorObj(a, romE, sr.errMsg)
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+              } else {
+                regsHi[base + ra] = sr.hi
+                regsLo[base + ra] = sr.lo
+              }
+              continue
+            }
+
+            // Synchronous native built-in execution
+            resV = val.mkUndefined()
+            match nfId {
+              // Math.* unary (abs, floor, ceil, round, trunc, sqrt, sign)
+              1 | 2 | 3 | 4 | 5 | 8 | 10 => {
+                if argc >= 1 {
+                  resV = builtins.jsMathUnary(nfId, a, regsHi[argStart], regsLo[argStart])
+                } else {
+                  resV = val.mkNan()
+                }
+              }
+              6 => { // min
+                if argc == 0 { resV = val.mkTagged(val.POS_INF_HI, 0) }
+                else {
+                  best = builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])
+                  for i in 1..argc {
+                    v = builtins.valToFloat(a, regsHi[argStart + i], regsLo[argStart + i])
+                    if v != v || best != best { best = f64.fromHalves(0, val.CANON_NAN_HI) }
+                    else if v < best { best = v }
+                  }
+                  resV = val.mkNum(best)
+                }
+              }
+              7 => { // max
+                if argc == 0 { resV = val.mkTagged(val.NEG_INF_HI, 0) }
+                else {
+                  best = builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])
+                  for i in 1..argc {
+                    v = builtins.valToFloat(a, regsHi[argStart + i], regsLo[argStart + i])
+                    if v != v || best != best { best = f64.fromHalves(0, val.CANON_NAN_HI) }
+                    else if v > best { best = v }
+                  }
+                  resV = val.mkNum(best)
+                }
+              }
+              9 => { // pow
+                if argc >= 2 {
+                  resV = builtins.jsPowVals(a, regsHi[argStart], regsLo[argStart], regsHi[argStart + 1], regsLo[argStart + 1])
+                } else {
+                  resV = val.mkNan()
+                }
+              }
+              11 => { // imul
+                i1 = argc >= 1 ? val.toInt32(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+                i2 = argc >= 2 ? val.toInt32(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : 0
+                resV = val.mkSmi(val.decodeSmiLo(i1.wrap.mul(i2)))
+              }
+              12 => { // clz32
+                u = argc >= 1 ? val.toUint32(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+                if u == 0 { resV = val.mkSmi(32) }
+                else {
+                  cnt = 0
+                  m = 2147483648
+                  while m > 0 && u < m { cnt += 1; m = int(m / 2) }
+                  resV = val.mkSmi(cnt)
+                }
+              }
+
+              // Object.*
+              20 | 21 | 22 => { // keys / values / entries
+                outA = a.allocArr(4)
+                if argc >= 1 && regsHi[argStart] == val.HI_OBJ && !val.isRomHandle(regsLo[argStart]) && regsLo[argStart] < builtins.NS_BASE {
+                  oh2 = regsLo[argStart]
+                  sh = a.objShape[oh2]
+                  cnt = a.shapes.getPropCount(sh)
+                  if cnt > 0 {
+                    ks = u32[cnt]
+                    a.shapes.collectKeys(sh, ks)
+                    sOff = a.objSlotsOff[oh2]
+                    for i in 0..cnt {
+                      if nfId == 20 { a.arrPush(outA, val.HI_STR, ks[i]) }
+                      else if nfId == 21 { a.arrPush(outA, a.slotHi[sOff + i], a.slotLo[sOff + i]) }
+                      else {
+                        pair = a.allocArr(2)
+                        a.arrPush(pair, val.HI_STR, ks[i])
+                        a.arrPush(pair, a.slotHi[sOff + i], a.slotLo[sOff + i])
+                        a.arrPush(outA, val.HI_ARR, pair)
+                      }
+                    }
+                  }
+                } else if argc >= 1 && regsHi[argStart] == val.HI_ARR {
+                  al = a.arrLength(regsLo[argStart])
+                  for i in 0..al {
+                    ks = a.internStr(builtins.formatNum(i + 0.0))
+                    el = a.getArrElem(regsLo[argStart], i)
+                    if nfId == 20 { a.arrPush(outA, val.HI_STR, ks) }
+                    else if nfId == 21 { a.arrPush(outA, el.hi, el.lo) }
+                    else {
+                      pair = a.allocArr(2)
+                      a.arrPush(pair, val.HI_STR, ks)
+                      a.arrPush(pair, el.hi, el.lo)
+                      a.arrPush(outA, val.HI_ARR, pair)
+                    }
+                  }
+                }
+                resV = val.mkArr(outA)
+              }
+              23 => { // freeze
+                if argc >= 1 {
+                  if regsHi[argStart] == val.HI_OBJ { a.freezeObj(regsLo[argStart]) }
+                  resV = val.mkTagged(regsHi[argStart], regsLo[argStart])
+                }
+              }
+              24 => { // isFrozen
+                if argc >= 1 && regsHi[argStart] == val.HI_OBJ {
+                  resV = val.mkBool(a.isObjFrozen(regsLo[argStart]))
+                } else {
+                  resV = val.mkBool(true)
+                }
+              }
+              25 => { // create
+                protoH = arena.NULL_HANDLE
+                if argc >= 1 && regsHi[argStart] == val.HI_OBJ { protoH = regsLo[argStart] }
+                resV = val.mkObj(a.allocObj(protoH, shape.SHAPE_ROOT))
+              }
+              26 => { // assign
+                if argc >= 1 && regsHi[argStart] == val.HI_OBJ {
+                  dstO = regsLo[argStart]
+                  for si in 1..argc {
+                    if regsHi[argStart + si] == val.HI_OBJ && !val.isRomHandle(regsLo[argStart + si]) && regsLo[argStart + si] < builtins.NS_BASE {
+                      srcO = regsLo[argStart + si]
+                      sh = a.objShape[srcO]
+                      cnt = a.shapes.getPropCount(sh)
+                      if cnt > 0 {
+                        ks = u32[cnt]
+                        a.shapes.collectKeys(sh, ks)
+                        sOff = a.objSlotsOff[srcO]
+                        for ki in 0..cnt {
+                          a.setObjProp(dstO, ks[ki], a.slotHi[sOff + ki], a.slotLo[sOff + ki])
+                        }
+                      }
+                    }
+                  }
+                  resV = val.mkObj(dstO)
+                }
+              }
+              27 => { // Object.is
+                h1 = argc >= 1 ? regsHi[argStart] : val.HI_PRIM
+                l1 = argc >= 1 ? regsLo[argStart] : val.PRIM_UNDEFINED
+                h2 = argc >= 2 ? regsHi[argStart + 1] : val.HI_PRIM
+                l2 = argc >= 2 ? regsLo[argStart + 1] : val.PRIM_UNDEFINED
+                same = false
+                if val.isNanVal(h1, l1) && val.isNanVal(h2, l2) { same = true }
+                else if val.isNegZero(h1, l1) || val.isNegZero(h2, l2) { same = h1 == h2 && l1 == l2 }
+                else { same = val.strictEqFast(h1, l1, h2, l2) }
+                resV = val.mkBool(same)
+              }
+              28 => { // Object.hasOwn
+                has = false
+                if argc >= 2 && regsHi[argStart] == val.HI_OBJ {
+                  ks = a.internStr(builtins.valToStr(a, regsHi[argStart + 1], regsLo[argStart + 1]))
+                  has = a.hasOwnProp(regsLo[argStart], ks)
+                }
+                resV = val.mkBool(has)
+              }
+              95 => { // obj.hasOwnProperty
+                has = false
+                if thisHi == val.HI_OBJ && argc >= 1 {
+                  ks = a.internStr(builtins.valToStr(a, regsHi[argStart], regsLo[argStart]))
+                  has = a.hasOwnProp(thisLo, ks)
+                }
+                resV = val.mkBool(has)
+              }
+
+              // Array.*
+              30 => { // isArray
+                resV = val.mkBool(argc >= 1 && regsHi[argStart] == val.HI_ARR)
+              }
+              31 => { // push
+                if thisHi == val.HI_ARR {
+                  for i in 0..argc { a.arrPush(thisLo, regsHi[argStart + i], regsLo[argStart + i]) }
+                  resV = val.mkSmi(a.arrLength(thisLo))
+                }
+              }
+              32 => { // pop
+                if thisHi == val.HI_ARR { resV = a.arrPop(thisLo) }
+              }
+              33 => { // shift
+                if thisHi == val.HI_ARR {
+                  n = a.arrLength(thisLo)
+                  if n > 0 {
+                    resV = a.getArrElem(thisLo, 0)
+                    off = a.arrOff[thisLo]
+                    for i in 1..n {
+                      a.arrElemHi[off + i - 1] = a.arrElemHi[off + i]
+                      a.arrElemLo[off + i - 1] = a.arrElemLo[off + i]
+                    }
+                    a.arrLen[thisLo] = n - 1
+                  }
+                }
+              }
+              34 => { // unshift
+                if thisHi == val.HI_ARR {
+                  oldN = a.arrLength(thisLo)
+                  for i in 0..argc { a.arrPush(thisLo, val.HI_PRIM, val.PRIM_UNDEFINED) }
+                  off = a.arrOff[thisLo]
+                  i = oldN - 1
+                  while i >= 0 {
+                    a.arrElemHi[off + i + argc] = a.arrElemHi[off + i]
+                    a.arrElemLo[off + i + argc] = a.arrElemLo[off + i]
+                    i -= 1
+                  }
+                  for j in 0..argc {
+                    a.arrElemHi[off + j] = regsHi[argStart + j]
+                    a.arrElemLo[off + j] = regsLo[argStart + j]
+                  }
+                  resV = val.mkSmi(oldN + argc)
+                }
+              }
+              35 => { // slice
+                if thisHi == val.HI_ARR {
+                  n = a.arrLength(thisLo)
+                  st = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+                  en = argc >= 2 && !val.isUndefined(regsHi[argStart + 1], regsLo[argStart + 1]) ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : n
+                  if st < 0 { st = n + st; if st < 0 { st = 0 } }
+                  if st > n { st = n }
+                  if en < 0 { en = n + en; if en < 0 { en = 0 } }
+                  if en > n { en = n }
+                  out = a.allocArr(en > st ? (en - st) : 0)
+                  for i in st..en {
+                    el = a.getArrElem(thisLo, i)
+                    a.arrPush(out, el.hi, el.lo)
+                  }
+                  resV = val.mkArr(out)
+                }
+              }
+              36 => { // concat
+                if thisHi == val.HI_ARR {
+                  n = a.arrLength(thisLo)
+                  out = a.allocArr(n + argc)
+                  for i in 0..n { el = a.getArrElem(thisLo, i); a.arrPush(out, el.hi, el.lo) }
+                  for ai in 0..argc {
+                    if regsHi[argStart + ai] == val.HI_ARR {
+                      an = a.arrLength(regsLo[argStart + ai])
+                      for j in 0..an { el = a.getArrElem(regsLo[argStart + ai], j); a.arrPush(out, el.hi, el.lo) }
+                    } else {
+                      a.arrPush(out, regsHi[argStart + ai], regsLo[argStart + ai])
+                    }
+                  }
+                  resV = val.mkArr(out)
+                }
+              }
+              37 => { // join
+                if thisHi == val.HI_ARR {
+                  sep = ","
+                  if argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) {
+                    sep = builtins.valToStr(a, regsHi[argStart], regsLo[argStart])
+                  }
+                  n = a.arrLength(thisLo)
+                  sb = str.builder(cap: 32)
+                  for i in 0..n {
+                    if i > 0 { sb.push(sep) }
+                    el = a.getArrElem(thisLo, i)
+                    if !val.isNullish(el.hi, el.lo) { sb.push(builtins.valToStr(a, el.hi, el.lo)) }
+                  }
+                  resV = val.mkStr(a.internStr(sb.str()))
+                }
+              }
+              38 | 39 => { // indexOf / includes
+                if thisHi == val.HI_ARR {
+                  n = a.arrLength(thisLo)
+                  sh = argc >= 1 ? regsHi[argStart] : val.HI_PRIM
+                  sl = argc >= 1 ? regsLo[argStart] : val.PRIM_UNDEFINED
+                  fromI = argc >= 2 ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : 0
+                  if fromI < 0 { fromI = n + fromI; if fromI < 0 { fromI = 0 } }
+                  foundIdx = -1
+                  for i in fromI..n {
+                    el = a.getArrElem(thisLo, i)
+                    matched = val.strictEqFast(el.hi, el.lo, sh, sl)
+                    if !matched && nfId == 39 && val.isNanVal(el.hi, el.lo) && val.isNanVal(sh, sl) { matched = true }
+                    if matched { foundIdx = i; break }
+                  }
+                  resV = nfId == 38 ? val.mkSmi(foundIdx) : val.mkBool(foundIdx >= 0)
+                }
+              }
+              40 => { // reverse (in-place)
+                if thisHi == val.HI_ARR {
+                  n = a.arrLength(thisLo)
+                  off = a.arrOff[thisLo]
+                  l = 0; r = n - 1
+                  while l < r {
+                    th = a.arrElemHi[off + l]; tl = a.arrElemLo[off + l]
+                    a.arrElemHi[off + l] = a.arrElemHi[off + r]; a.arrElemLo[off + l] = a.arrElemLo[off + r]
+                    a.arrElemHi[off + r] = th; a.arrElemLo[off + r] = tl
+                    l += 1; r -= 1
+                  }
+                  resV = val.mkArr(thisLo)
+                }
+              }
+
+              // String.*
+              50 => { // charAt
+                s = builtins.valToStr(a, thisHi, thisLo)
+                idx = argc >= 1 ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+                resV = val.mkStr(a.internStr(idx >= 0 && idx < s.len ? s.slice(idx, idx + 1) : ""))
+              }
+              51 => { // charCodeAt
+                s = builtins.valToStr(a, thisHi, thisLo)
+                idx = argc >= 1 ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+                resV = idx >= 0 && idx < s.len ? val.mkSmi(s.byte(idx)) : val.mkNan()
+              }
+              52 => { // slice
+                s = builtins.valToStr(a, thisHi, thisLo)
+                n = s.len
+                st = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+                en = argc >= 2 && !val.isUndefined(regsHi[argStart + 1], regsLo[argStart + 1]) ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : n
+                if st < 0 { st = n + st; if st < 0 { st = 0 } }
+                if st > n { st = n }
+                if en < 0 { en = n + en; if en < 0 { en = 0 } }
+                if en > n { en = n }
+                resV = val.mkStr(a.internStr(en > st ? s.slice(st, en) : ""))
+              }
+              53 => { // substring
+                s = builtins.valToStr(a, thisHi, thisLo)
+                n = s.len
+                st = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+                en = argc >= 2 && !val.isUndefined(regsHi[argStart + 1], regsLo[argStart + 1]) ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : n
+                if st < 0 { st = 0 }; if st > n { st = n }
+                if en < 0 { en = 0 }; if en > n { en = n }
+                if st > en { tmp = st; st = en; en = tmp }
+                resV = val.mkStr(a.internStr(s.slice(st, en)))
+              }
+              54 | 55 => { // indexOf / includes
+                s = builtins.valToStr(a, thisHi, thisLo)
+                sub = argc >= 1 ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : "undefined"
+                idx = s.indexOf(sub)
+                resV = nfId == 54 ? val.mkSmi(idx) : val.mkBool(idx >= 0)
+              }
+              56 => { // startsWith
+                s = builtins.valToStr(a, thisHi, thisLo)
+                sub = argc >= 1 ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : "undefined"
+                resV = val.mkBool(s.starts(sub))
+              }
+              57 => { // endsWith
+                s = builtins.valToStr(a, thisHi, thisLo)
+                sub = argc >= 1 ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : "undefined"
+                resV = val.mkBool(s.ends(sub))
+              }
+              58 => { // split (string or RegExp separator!)
+                s = builtins.valToStr(a, thisHi, thisLo)
+                out = a.allocArr(4)
+                if argc == 0 || val.isUndefined(regsHi[argStart], regsLo[argStart]) {
+                  sh0 = a.internStr(s)
+                  a.arrPush(out, val.HI_STR, sh0)
+                } else if regsHi[argStart] == val.HI_REGEX {
+                  reId = regsLo[argStart]
+                  prog = regex.compile(a.strToVerin(a.rePatHandle[reId]), a.reFlagsBits[reId])
+                  pos = 0
+                  lastEnd = 0
+                  steps = 0
+                  while pos <= s.len {
+                    mr = regex.exec(prog, s, pos, fuel - steps)
+                    steps += mr.stepsUsed
+                    if mr.fuelExhausted { return builtins.mkFaultedJson("FuelExhausted", "Fuel exhausted in String.split", curLine, fuelUsed + steps) }
+                    if !mr.matched { break }
+                    if mr.start == mr.endPos && mr.start == lastEnd && mr.start == pos {
+                      pos += 1
+                      continue
+                    }
+                    shP = a.internStr(s.slice(lastEnd, mr.start))
+                    a.arrPush(out, val.HI_STR, shP)
+                    lastEnd = mr.endPos
+                    pos = mr.endPos > pos ? mr.endPos : (pos + 1)
+                  }
+                  fuel -= steps; fuelUsed += steps
+                  shTail = a.internStr(s.slice(lastEnd, s.len))
+                  a.arrPush(out, val.HI_STR, shTail)
+                } else {
+                  sep = builtins.valToStr(a, regsHi[argStart], regsLo[argStart])
+                  if sep.len == 0 {
+                    for i in 0..s.len {
+                      sh1 = a.internStr(s.slice(i, i + 1))
+                      a.arrPush(out, val.HI_STR, sh1)
+                    }
+                  } else {
+                    parts = s.split(sep)
+                    for i in 0..parts.len {
+                      sh2 = a.internStr(parts[i])
+                      a.arrPush(out, val.HI_STR, sh2)
+                    }
+                  }
+                }
+                resV = val.mkArr(out)
+              }
+              59 => { // trim
+                resV = val.mkStr(a.internStr(builtins.valToStr(a, thisHi, thisLo).trim()))
+              }
+              60 => { // toUpperCase
+                resV = val.mkStr(a.internStr(builtins.valToStr(a, thisHi, thisLo).upper()))
+              }
+              61 => { // toLowerCase
+                resV = val.mkStr(a.internStr(builtins.valToStr(a, thisHi, thisLo).lower()))
+              }
+              62 => { // repeat
+                s = builtins.valToStr(a, thisHi, thisLo)
+                cnt = argc >= 1 ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+                if cnt < 0 {
+                  err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Invalid count value")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                } else {
+                  sb = str.builder(cap: s.len * cnt)
+                  for i in 0..cnt { sb.push(s) }
+                  resV = val.mkStr(a.internStr(sb.str()))
+                }
+              }
+
+              // JSON.*
+              70 => { // JSON.stringify
+                if argc == 0 || val.isUndefined(regsHi[argStart], regsLo[argStart]) || val.isFn(regsHi[argStart]) {
+                  resV = val.mkUndefined()
+                } else {
+                  resV = val.mkStr(a.internStr(builtins.jsJsonStringify(a, regsHi[argStart], regsLo[argStart], 0)))
+                }
+              }
+              71 => { // JSON.parse (reuses Verin pure-.verin std/json!)
+                s = argc >= 1 ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : "undefined"
+                parsed = json.decode(s)
+                if parsed == null && s.trim() != "null" {
+                  err = mkErrorObj(a, arena.ROM_STR_SYNTAX_ERROR, "Unexpected token in JSON")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                } else {
+                  resV = jsonValToJs(a, parsed, 0)
+                }
+              }
+
+              // Global conversion & numeric helpers
+              80 => { // isNaN
+                nv = argc >= 1 ? val.mkNum(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : val.mkNan()
+                resV = val.mkBool(val.isNanVal(nv.hi, nv.lo))
+              }
+              81 => { // isFinite
+                nv = argc >= 1 ? val.mkNum(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : val.mkNan()
+                resV = val.mkBool(val.isFiniteNum(nv.hi, nv.lo))
+              }
+              82 => { // parseInt
+                s = argc >= 1 ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : "undefined"
+                rad = argc >= 2 ? val.toInt32(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : 0
+                resV = val.mkNum(builtins.jsParseInt(s, rad))
+              }
+              83 => { // parseFloat
+                s = argc >= 1 ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : "undefined"
+                resV = val.mkNum(builtins.jsParseFloat(s))
+              }
+              84 => { // Number(x)
+                resV = argc >= 1 ? val.mkNum(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : val.mkSmi(0)
+              }
+              85 => { // String(x)
+                resV = argc >= 1 ? val.mkStr(a.internStr(builtins.valToStr(a, regsHi[argStart], regsLo[argStart]))) : val.mkRomStr(arena.ROM_STR_EMPTY)
+              }
+              86 => { // Boolean(x)
+                resV = argc >= 1 ? val.mkBool(builtins.valToBool(a, regsHi[argStart], regsLo[argStart])) : val.mkBool(false)
+              }
+              87 => { // Number.isNaN
+                resV = val.mkBool(argc >= 1 && val.isNanVal(regsHi[argStart], regsLo[argStart]))
+              }
+              88 => { // Number.isFinite
+                resV = val.mkBool(argc >= 1 && val.isNum(regsHi[argStart]) && val.isFiniteNum(regsHi[argStart], regsLo[argStart]))
+              }
+              89 => { // Number.isInteger
+                resV = val.mkBool(argc >= 1 && builtins.jsIsIntegerVal(regsHi[argStart], regsLo[argStart]))
+              }
+
+              // Error constructors (Error / TypeError / ReferenceError / RangeError / SyntaxError)
+              90..=94 => {
+                romNm = arena.ROM_STR_ERROR + (nfId - 90)
+                msg = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : ""
+                resV = mkErrorObj(a, romNm, msg)
+              }
+              _ => {}
+            }
+            if !throwing {
+              regsHi[base + ra] = resV.hi
+              regsLo[base + ra] = resV.lo
+            }
+          } else {
+            err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Value is not a function")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          }
+        }
+
+        // 0x2E RETURN ABC
+        46 => {
+          retHi = regsHi[base + ra]
+          retLo = regsLo[base + ra]
+          // Constructor returns `this` unless explicit object/function was returned
+          if frIsCtor[fp] == 1 {
+            if !val.isObj(retHi) && !val.isFn(retHi) {
+              retHi = val.HI_OBJ
+              retLo = frCtorObj[fp]
+            }
+          }
+          // Close any remaining open upvalues for this frame
+          uvCntNow = a.upvalCount
+          for uid in 0..uvCntNow {
+            if a.upvalIsOpen[uid] == 1 && a.upvalRegIdx[uid] >= base {
+              sr = a.upvalRegIdx[uid]
+              a.upvalHi[uid] = regsHi[sr]
+              a.upvalLo[uid] = regsLo[sr]
+              a.upvalIsOpen[uid] = 0
+            }
+          }
+          if fp == 0 {
+            return builtins.mkCompletedJson(a, retHi, retLo, fuelUsed, a.memPeak)
+          }
+          destReg = frRetReg[fp]
+          fp -= 1
+
+          // Check if returning into a callback / Proxy / Setter / Sort trampoline driver frame!
+          if frCbKind[fp] != CB_NONE {
+            cbKind = frCbKind[fp]
+            if cbKind == CB_PROXY_SET {
+              fp -= 1
+              sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+              if !builtins.valToBool(a, retHi, retLo) {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "'set' on proxy: trap returned falsish")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+              }
+              continue
+            }
+            if cbKind == CB_TO_BOOL {
+              cbDest = frRetReg[fp]
+              fp -= 1
+              regsHi[cbDest] = val.HI_PRIM
+              regsLo[cbDest] = builtins.valToBool(a, retHi, retLo) ? val.PRIM_TRUE : val.PRIM_FALSE
+              sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+              continue
+            }
+            if cbKind == CB_IGNORE_RET {
+              fp -= 1
+              sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+              continue
+            }
+            if cbKind == CB_SORT_CMP {
+              arrH = frCbArr[fp]
+              si = frCbIdx[fp]
+              sj = frSortJ[fp]
+              arrLen = frCbLen[fp]
+              off = a.arrOff[arrH]
+              cmpGt = builtins.valToFloat(a, retHi, retLo) > 0.0
+              if cmpGt {
+                // Shift arr[sj] right to arr[sj + 1]
+                a.arrElemHi[off + sj + 1] = a.arrElemHi[off + sj]
+                a.arrElemLo[off + sj + 1] = a.arrElemLo[off + sj]
+                sj -= 1
+                if sj >= 0 {
+                  frSortJ[fp] = sj
+                  cbClos = frCbFnLo[fp]; cbFnId = a.closFnId[cbClos]; needR = mod.fnNumRegs[cbFnId]; cBase = frBase[fp]
+                  for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+                  pBase = mod.fnIsArrow[cbFnId] == 1 ? 0 : 1
+                  ej = a.getArrElem(arrH, sj)
+                  if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = ej.hi; regsLo[cBase + pBase] = ej.lo }
+                  if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = frCbAccHi[fp]; regsLo[cBase + pBase + 1] = frCbAccLo[fp] }
+                  fp += 1; frFn[fp] = cbFnId; frClos[fp] = cbClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = frRetReg[fp - 1]; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+                  sp = cBase + needR
+                  continue
+                }
+              }
+              // Insert key at sj + 1 and advance si
+              a.arrElemHi[off + sj + 1] = frCbAccHi[fp]
+              a.arrElemLo[off + sj + 1] = frCbAccLo[fp]
+              si += 1
+              if si >= arrLen {
+                cbDest = frRetReg[fp]
+                fp -= 1
+                regsHi[cbDest] = val.HI_ARR; regsLo[cbDest] = arrH
+                sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+                continue
+              }
+              kNext = a.getArrElem(arrH, si)
+              ePrev = a.getArrElem(arrH, si - 1)
+              frCbIdx[fp] = si
+              frSortJ[fp] = si - 1
+              frCbAccHi[fp] = kNext.hi
+              frCbAccLo[fp] = kNext.lo
+              cbClos = frCbFnLo[fp]; cbFnId = a.closFnId[cbClos]; needR = mod.fnNumRegs[cbFnId]; cBase = frBase[fp]
+              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+              pBase = mod.fnIsArrow[cbFnId] == 1 ? 0 : 1
+              if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = ePrev.hi; regsLo[cBase + pBase] = ePrev.lo }
+              if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = kNext.hi; regsLo[cBase + pBase + 1] = kNext.lo }
+              fp += 1; frFn[fp] = cbFnId; frClos[fp] = cbClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = frRetReg[fp - 1]; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE
+              sp = cBase + needR
+              continue
+            }
+
+            arrH = frCbArr[fp]
+            curIdx = frCbIdx[fp]
+            arrLen = frCbLen[fp]
+            resArr = frCbRes[fp]
+            doneCb = false
+            finalHi = val.HI_PRIM
+            finalLo = val.PRIM_UNDEFINED
+
+            if cbKind == CB_MAP {
+              a.arrPush(resArr, retHi, retLo)
+            } else if cbKind == CB_FLAT_MAP {
+              if retHi == val.HI_ARR {
+                rn = a.arrLength(retLo)
+                for ri in 0..rn { sub = a.getArrElem(retLo, ri); a.arrPush(resArr, sub.hi, sub.lo) }
+              } else {
+                a.arrPush(resArr, retHi, retLo)
+              }
+            } else if cbKind == CB_FILTER {
+              if builtins.valToBool(a, retHi, retLo) {
+                el = a.getArrElem(arrH, curIdx)
+                a.arrPush(resArr, el.hi, el.lo)
+              }
+            } else if cbKind == CB_REDUCE {
+              frCbAccHi[fp] = retHi
+              frCbAccLo[fp] = retLo
+            } else if cbKind == CB_FIND {
+              if builtins.valToBool(a, retHi, retLo) {
+                el = a.getArrElem(arrH, curIdx)
+                finalHi = el.hi; finalLo = el.lo; doneCb = true
+              }
+            } else if cbKind == CB_FIND_INDEX {
+              if builtins.valToBool(a, retHi, retLo) {
+                finalHi = val.HI_SMI; finalLo = val.encodeSmiLo(curIdx); doneCb = true
+              }
+            } else if cbKind == CB_SOME {
+              if builtins.valToBool(a, retHi, retLo) {
+                finalHi = val.HI_PRIM; finalLo = val.PRIM_TRUE; doneCb = true
+              }
+            } else if cbKind == CB_EVERY {
+              if !builtins.valToBool(a, retHi, retLo) {
+                finalHi = val.HI_PRIM; finalLo = val.PRIM_FALSE; doneCb = true
+              }
+            }
+
+            nextIdx = curIdx + 1
+            if doneCb || nextIdx >= arrLen {
+              if !doneCb {
+                if cbKind == CB_MAP || cbKind == CB_FILTER || cbKind == CB_FLAT_MAP {
+                  finalHi = val.HI_ARR; finalLo = resArr
+                } else if cbKind == CB_FIND_INDEX {
+                  finalHi = val.HI_SMI; finalLo = val.encodeSmiLo(-1)
+                } else if cbKind == CB_REDUCE {
+                  finalHi = frCbAccHi[fp]; finalLo = frCbAccLo[fp]
+                } else if cbKind == CB_SOME {
+                  finalHi = val.HI_PRIM; finalLo = val.PRIM_FALSE
+                } else if cbKind == CB_EVERY {
+                  finalHi = val.HI_PRIM; finalLo = val.PRIM_TRUE
+                }
+              }
+              cbDest = frRetReg[fp]
+              fp -= 1
+              regsHi[cbDest] = finalHi
+              regsLo[cbDest] = finalLo
+              sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+            } else {
+              // Schedule next callback element
+              frCbIdx[fp] = nextIdx
+              cbClos = frCbFnLo[fp]
+              cbFnId = a.closFnId[cbClos]
+              needR = mod.fnNumRegs[cbFnId]
+              cBase = frBase[fp]
+              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+              pBase = mod.fnIsArrow[cbFnId] == 1 ? 0 : 1
+              elN = a.getArrElem(arrH, nextIdx)
+              idxV = val.mkSmi(nextIdx)
+              if cbKind == CB_REDUCE {
+                if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = frCbAccHi[fp]; regsLo[cBase + pBase] = frCbAccLo[fp] }
+                if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = elN.hi; regsLo[cBase + pBase + 1] = elN.lo }
+                if mod.fnNumParams[cbFnId] >= 3 { regsHi[cBase + pBase + 2] = idxV.hi; regsLo[cBase + pBase + 2] = idxV.lo }
+              } else if cbKind == CB_MAP_FOREACH {
+                kN = a.getArrElem(elN.lo, 0); vN = a.getArrElem(elN.lo, 1)
+                if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = vN.hi; regsLo[cBase + pBase] = vN.lo }
+                if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = kN.hi; regsLo[cBase + pBase + 1] = kN.lo }
+              } else if cbKind == CB_SET_FOREACH {
+                if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = elN.hi; regsLo[cBase + pBase] = elN.lo }
+                if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = elN.hi; regsLo[cBase + pBase + 1] = elN.lo }
+              } else {
+                if mod.fnNumParams[cbFnId] >= 1 { regsHi[cBase + pBase] = elN.hi; regsLo[cBase + pBase] = elN.lo }
+                if mod.fnNumParams[cbFnId] >= 2 { regsHi[cBase + pBase + 1] = idxV.hi; regsLo[cBase + pBase + 1] = idxV.lo }
+                if mod.fnNumParams[cbFnId] >= 3 { regsHi[cBase + pBase + 2] = val.HI_ARR; regsLo[cBase + pBase + 2] = arrH }
+              }
+              fp += 1
+              frFn[fp] = cbFnId
+              frClos[fp] = cbClos
+              frBase[fp] = cBase
+              frPc[fp] = 0
+              frRetReg[fp] = frRetReg[fp - 1]
+              frIsCtor[fp] = 0
+              frCbKind[fp] = CB_NONE
+              sp = cBase + needR
+            }
+          } else {
+            regsHi[destReg] = retHi
+            regsLo[destReg] = retLo
+            sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+          }
+        }
+
+        // 0x2F THROW ABC
+        47 => {
+          throwHi = regsHi[base + ra]
+          throwLo = regsLo[base + ra]
+          throwing = true
+        }
+
+        // 0x32 ITER_INIT ABC (rc==0: for..of, rc==1: for..in)
+        50 => {
+          sh = regsHi[base + rb]; sl = regsLo[base + rb]
+          items = a.allocArr(4)
+          if rc == 0 {
+            if sh == val.HI_ARR {
+              n = a.arrLength(sl)
+              for i in 0..n { el = a.getArrElem(sl, i); a.arrPush(items, el.hi, el.lo) }
+            } else {
+              items = stdlib_dispatch.iterableToArray(a, sh, sl)
+            }
+          } else {
+            if sh == val.HI_OBJ && !val.isRomHandle(sl) && sl < builtins.NS_BASE {
+              cur = sl
+              while cur != arena.NULL_HANDLE && !val.isRomHandle(cur) {
+                oSh = a.objShape[cur]
+                cnt = a.shapes.getPropCount(oSh)
+                if cnt > 0 {
+                  ks = u32[cnt]
+                  a.shapes.collectKeys(oSh, ks)
+                  for i in 0..cnt { a.arrPush(items, val.HI_STR, ks[i]) }
+                }
+                cur = a.objProto[cur]
+              }
+            } else if sh == val.HI_ARR {
+              n = a.arrLength(sl)
+              for i in 0..n {
+                kh2 = a.internStr(builtins.formatNum(i + 0.0))
+                a.arrPush(items, val.HI_STR, kh2)
+              }
+            }
+          }
+          itId = iterCount
+          if iterCount < 256 {
+            iterArr[itId] = items
+            iterPos[itId] = 0
+            iterCount += 1
+          }
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = itId
+        }
+
+        // 0x33 ITER_NEXT ABC (R[a] = val, R[b] = iterId, R[c] = done bool)
+        51 => {
+          itId = regsLo[base + rb]
+          arrH = iterArr[itId]
+          pos = iterPos[itId]
+          if pos >= a.arrLength(arrH) {
+            regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+            regsHi[base + rc] = val.HI_PRIM; regsLo[base + rc] = val.PRIM_TRUE
+          } else {
+            el = a.getArrElem(arrH, pos)
+            iterPos[itId] = pos + 1
+            regsHi[base + ra] = el.hi; regsLo[base + ra] = el.lo
+            regsHi[base + rc] = val.HI_PRIM; regsLo[base + rc] = val.PRIM_FALSE
+          }
+        }
+
+        // 0x34 NEW_CLASS / helper sub-operations ABx
+        52 => {
+          bx = w.shr.u(16).and(65535)
+          if bx == ir.HELPER_FREEZE_OBJ {
+            if regsHi[base + ra] == val.HI_OBJ { a.freezeObj(regsLo[base + ra]) }
+          } else if bx == ir.HELPER_ARR_PUSH {
+            if regsHi[base + ra] == val.HI_ARR {
+              a.arrPush(regsLo[base + ra], regsHi[base + ra + 1], regsLo[base + ra + 1])
+            }
+          } else if bx == ir.HELPER_SPREAD_ARR {
+            if regsHi[base + ra] == val.HI_ARR {
+              sh = regsHi[base + ra + 1]; sl = regsLo[base + ra + 1]
+              srcA = stdlib_dispatch.iterableToArray(a, sh, sl)
+              n = a.arrLength(srcA)
+              for i in 0..n { el = a.getArrElem(srcA, i); a.arrPush(regsLo[base + ra], el.hi, el.lo) }
+            }
+          } else if bx == ir.HELPER_SPREAD_OBJ {
+            if regsHi[base + ra] == val.HI_OBJ && regsHi[base + ra + 1] == val.HI_OBJ {
+              srcO = regsLo[base + ra + 1]
+              if !val.isRomHandle(srcO) && srcO < builtins.NS_BASE {
+                sh = a.objShape[srcO]
+                cnt = a.shapes.getPropCount(sh)
+                if cnt > 0 {
+                  ks = u32[cnt]
+                  a.shapes.collectKeys(sh, ks)
+                  sOff = a.objSlotsOff[srcO]
+                  for i in 0..cnt {
+                    a.setObjProp(regsLo[base + ra], ks[i], a.slotHi[sOff + i], a.slotLo[sOff + i])
+                  }
+                }
+              }
+            }
+          } else if bx == ir.HELPER_THROW_CONST {
+            err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Assignment to constant variable.")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          } else if bx == ir.HELPER_SET_FN_PROTO {
+            if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_OBJ {
+              cl = regsLo[base + ra]
+              if cl < 2048 { closProtoObj[cl] = regsLo[base + ra + 1] }
+            }
+          } else if bx == ir.HELPER_OBJ_INHERIT {
+            if regsHi[base + ra] == val.HI_OBJ && regsHi[base + ra + 1] == val.HI_OBJ {
+              childO = regsLo[base + ra]
+              if !val.isRomHandle(childO) {
+                a.objProto[childO] = regsLo[base + ra + 1]
+              }
+            }
+          } else if bx == ir.HELPER_DERIVED_CTOR {
+            if regsHi[base + ra + 1] == val.HI_CLOSURE {
+              supClos = regsLo[base + ra + 1]
+              supFn = a.closFnId[supClos]
+              supUvCnt = a.closUpvalCount[supClos]
+              supUvOff = a.closUpvalOff[supClos]
+              newC = a.allocClosure(supFn, supUvCnt)
+              if newC != arena.NULL_HANDLE {
+                if newC < 2048 { closProtoObj[newC] = arena.NULL_HANDLE }
+                dstOff = a.closUpvalOff[newC]
+                for i in 0..supUvCnt {
+                  a.closUpvalIds[dstOff + i] = a.closUpvalIds[supUvOff + i]
+                }
+              }
+              regsHi[base + ra] = val.HI_CLOSURE
+              regsLo[base + ra] = newC
+            }
+          } else if bx == ir.HELPER_DEFINE_GETTER || bx == ir.HELPER_DEFINE_SETTER {
+            tH = regsHi[base + ra]; tL = regsLo[base + ra]
+            kH = regsHi[base + ra + 1]; kL = regsLo[base + ra + 1]
+            fH = regsHi[base + ra + 2]; fL = regsLo[base + ra + 2]
+            ks = kH == val.HI_STR ? kL : a.internStr(builtins.valToStr(a, kH, kL))
+            targetObj = arena.NULL_HANDLE
+            if tH == val.HI_OBJ { targetObj = tL }
+            else if tH == val.HI_CLOSURE && tL < 2048 {
+              if closPropsObj[tL] == arena.NULL_HANDLE {
+                closPropsObj[tL] = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+              }
+              targetObj = closPropsObj[tL]
+            }
+            if targetObj != arena.NULL_HANDLE {
+              if bx == ir.HELPER_DEFINE_GETTER {
+                a.defineAccessor(targetObj, ks, fH, fL, val.HI_PRIM, val.PRIM_UNDEFINED)
+              } else {
+                a.defineAccessor(targetObj, ks, val.HI_PRIM, val.PRIM_UNDEFINED, fH, fL)
+              }
+            }
+          } else if bx == ir.HELPER_SET_SUPER_CTOR {
+            if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_CLOSURE {
+              cl = regsLo[base + ra]
+              if cl < 2048 { closSuperCtor[cl] = regsLo[base + ra + 1] }
+            }
+          } else if bx == ir.HELPER_GET_SUPER_CTOR {
+            curCl = frClos[fp]
+            sc = curCl < 2048 ? closSuperCtor[curCl] : arena.NULL_HANDLE
+            if sc != arena.NULL_HANDLE {
+              regsHi[base + ra] = val.HI_CLOSURE; regsLo[base + ra] = sc
+            } else {
+              regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+            }
+          }
+        }
+
+        // 0x35 SUPER_GET ABC (R[a] = getSuperProp(this=R[b], icSlot=c))
+        53 => {
+          oh = regsHi[base + rb]; ol = regsLo[base + rb]
+          kh = a.ics.keyHandle[rc]
+          resV = val.mkUndefined()
+          if oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
+            ownProto = a.objProto[ol]
+            if ownProto != arena.NULL_HANDLE && !val.isRomHandle(ownProto) {
+              supProto = a.objProto[ownProto]
+              if supProto != arena.NULL_HANDLE {
+                resV = a.getObjPropByKey(supProto, kh)
+              }
+            }
+          }
+          regsHi[base + ra] = resV.hi
+          regsLo[base + ra] = resV.lo
+        }
+
+        // 0x36 NEW_PROXY ABC
+        54 => {
+          fuel -= 2; fuelUsed += 2
+          tH = regsHi[base + rb]; tL = regsLo[base + rb]
+          hH = regsHi[base + rc]; hL = regsLo[base + rc]
+          if (!val.isObj(tH) && !val.isFn(tH)) || !val.isObj(hH) {
+            err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot create proxy with a non-object as target or handler")
+            throwHi = err.hi; throwLo = err.lo; throwing = true
+          } else {
+            ph = a.allocProxy(tH, tL, hH, hL)
+            regsHi[base + ra] = val.HI_PROXY
+            regsLo[base + ra] = ph
+          }
+        }
+
+        _ => {
+          return builtins.mkFaultedJson("VerifyError", "Unsupported opcode", curLine, fuelUsed)
+        }
+      }
+    }
+
+    return builtins.mkCompletedJson(a, val.HI_PRIM, val.PRIM_UNDEFINED, fuelUsed, a.memPeak)
+  }
+}

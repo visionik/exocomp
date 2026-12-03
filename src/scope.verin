@@ -1,0 +1,777 @@
+/// Closed static lexical scope & upvalue resolver (SPEC Sections 2.4 & 4.1).
+///
+/// Resolves every identifier in an AstPool to a static local slot, closure upvalue,
+/// or fixed ROM/global binding. Zero dynamic scope chains at runtime.
+unit scope
+
+use ./lexer
+use ./parser
+
+interface {
+  const NO_SCOPE: int = 4294967295 // 0xffffffff
+
+  // Resolution kinds
+  const RES_NONE: int = 0
+  const RES_LOCAL: int = 1
+  const RES_UPVAL: int = 2
+  const RES_GLOBAL: int = 3
+
+  // Resolution flags
+  const FLAG_CONST: int = 1
+  const FLAG_CAPTURED: int = 2
+  const FLAG_LET_TDZ: int = 4
+
+  // Fixed ROM / built-in global IDs
+  const GLOB_UNDECLARED: int = 0
+  const GLOB_UNDEFINED: int = 1
+  const GLOB_NAN: int = 2
+  const GLOB_INFINITY: int = 3
+  const GLOB_MATH: int = 4
+  const GLOB_OBJECT: int = 5
+  const GLOB_ARRAY: int = 6
+  const GLOB_JSON: int = 7
+  const GLOB_NUMBER: int = 8
+  const GLOB_STRING: int = 9
+  const GLOB_BOOLEAN: int = 10
+  const GLOB_ERROR: int = 11
+  const GLOB_TYPE_ERROR: int = 12
+  const GLOB_REF_ERROR: int = 13
+  const GLOB_RANGE_ERROR: int = 14
+  const GLOB_SYNTAX_ERROR: int = 15
+  const GLOB_IS_NAN: int = 16
+  const GLOB_IS_FINITE: int = 17
+  const GLOB_PARSE_INT: int = 18
+  const GLOB_PARSE_FLOAT: int = 19
+  const GLOB_PROXY: int = 20
+  const GLOB_REFLECT: int = 21
+  const GLOB_CONSOLE: int = 22
+  const GLOB_REGEXP: int = 23
+  const GLOB_MAP: int = 24
+  const GLOB_SET: int = 25
+  const GLOB_ARRAY_BUFFER: int = 26
+  const GLOB_UINT8_ARRAY: int = 27
+  const GLOB_INT32_ARRAY: int = 28
+  const GLOB_FLOAT64_ARRAY: int = 29
+  const GLOB_DATA_VIEW: int = 30
+  const GLOB_TEXT_ENCODER: int = 31
+  const GLOB_TEXT_DECODER: int = 32
+  const GLOB_URL: int = 33
+  const GLOB_URL_SEARCH_PARAMS: int = 34
+  const GLOB_SYMBOL: int = 35
+  const GLOB_DATE: int = 36
+  const GLOB_PROMISE: int = 37
+  const GLOB_TOOLS: int = 38
+  const GLOB_GLOBAL_THIS: int = 39
+  const GLOB_UINT16_ARRAY: int = 40
+  const GLOB_UINT32_ARRAY: int = 41
+  const GLOB_INT8_ARRAY: int = 42
+  const GLOB_INT16_ARRAY: int = 43
+  const GLOB_FLOAT32_ARRAY: int = 44
+  const GLOB_ENCODE_URI_COMP: int = 45
+  const GLOB_DECODE_URI_COMP: int = 46
+
+  /// Static scope and upvalue resolution tables for an AstPool.
+  struct ScopeInfo {
+    resKind: u8[]
+    resSlot: u32[]
+    resFlags: u8[]
+    nodeFnId: u32[]
+
+    fnAstNode: u32[]
+    fnParent: u32[]
+    fnLocalCount: u32[]
+    fnParamCount: u32[]
+    fnIsArrow: u8[]
+    fnIsAsync: u8[]
+    fnIsGen: u8[]
+    fnHasCaptured: u8[]
+    fnUpvalOff: u32[]
+    fnUpvalCount: u32[]
+    fnCount: int
+
+    upvalIsLocal: u8[]
+    upvalIndex: u32[]
+    upvalCount: int
+
+    errKind: int
+    errMsg: str
+    errLine: int
+    errCol: int
+
+    invariant self.fnCount >= 0
+    invariant self.upvalCount >= 0
+  }
+
+  /// Statically resolve all lexical bindings and closure upvalues for `ast`.
+  pure fn resolve(ast: parser.AstPool): ScopeInfo
+}
+
+impl {
+  const ST_CUR_FN: int = 0
+  const ST_DEPTH: int = 1
+  const ST_SYMS: int = 2
+  const ST_FNS: int = 3
+  const ST_UV_TOTAL: int = 4
+  const ST_ERR_KIND: int = 5
+  const ST_ERR_LINE: int = 6
+  const ST_ERR_COL: int = 7
+
+  struct ResCtx {
+    ast: parser.AstPool
+    st: i32[]
+    errBytes: u8[]
+
+    resKind: u8[]
+    resSlot: u32[]
+    resFlags: u8[]
+    nodeFnId: u32[]
+
+    fnAstNode: u32[]
+    fnParent: u32[]
+    fnLocalCount: u32[]
+    fnParamCount: u32[]
+    fnIsArrow: u8[]
+    fnIsAsync: u8[]
+    fnIsGen: u8[]
+    fnHasCaptured: u8[]
+    fnUpvalOff: u32[]
+    fnUpvalCount: u32[]
+
+    symName: u32[]
+    symFnId: u32[]
+    symDepth: u32[]
+    symSlot: u32[]
+    symKind: u8[]
+    symCaptured: u8[]
+
+    fnUvHead: u32[]
+    fnUvCount: u32[]
+    uvNext: u32[]
+    uvIsLocal: u8[]
+    uvIndex: u32[]
+    uvName: u32[]
+    uvIsConst: u8[]
+  }
+
+  fn failScope(ctx: ResCtx, kind: int, msg: str, nodeId: int) {
+    if (ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { return }
+    ctx.st[ST_ERR_KIND] = kind
+    if nodeId != parser.NO_NODE && nodeId < ctx.ast.nodeCount {
+      ctx.st[ST_ERR_LINE] = ctx.ast.line[nodeId]
+      ctx.st[ST_ERR_COL] = ctx.ast.col[nodeId]
+    }
+    for i in 0..msg.len {
+      ctx.errBytes.push(msg.byte(i))
+    }
+  }
+
+  pure fn lookupGlobal(ast: parser.AstPool, nameId: int): int {
+    if ast.nameIs(nameId, "undefined") { return GLOB_UNDEFINED }
+    if ast.nameIs(nameId, "NaN") { return GLOB_NAN }
+    if ast.nameIs(nameId, "Infinity") { return GLOB_INFINITY }
+    if ast.nameIs(nameId, "Math") { return GLOB_MATH }
+    if ast.nameIs(nameId, "Object") { return GLOB_OBJECT }
+    if ast.nameIs(nameId, "Array") { return GLOB_ARRAY }
+    if ast.nameIs(nameId, "JSON") { return GLOB_JSON }
+    if ast.nameIs(nameId, "Number") { return GLOB_NUMBER }
+    if ast.nameIs(nameId, "String") { return GLOB_STRING }
+    if ast.nameIs(nameId, "Boolean") { return GLOB_BOOLEAN }
+    if ast.nameIs(nameId, "Error") { return GLOB_ERROR }
+    if ast.nameIs(nameId, "TypeError") { return GLOB_TYPE_ERROR }
+    if ast.nameIs(nameId, "ReferenceError") { return GLOB_REF_ERROR }
+    if ast.nameIs(nameId, "RangeError") { return GLOB_RANGE_ERROR }
+    if ast.nameIs(nameId, "SyntaxError") { return GLOB_SYNTAX_ERROR }
+    if ast.nameIs(nameId, "isNaN") { return GLOB_IS_NAN }
+    if ast.nameIs(nameId, "isFinite") { return GLOB_IS_FINITE }
+    if ast.nameIs(nameId, "parseInt") { return GLOB_PARSE_INT }
+    if ast.nameIs(nameId, "parseFloat") { return GLOB_PARSE_FLOAT }
+    if ast.nameIs(nameId, "Proxy") { return GLOB_PROXY }
+    if ast.nameIs(nameId, "Reflect") { return GLOB_REFLECT }
+    if ast.nameIs(nameId, "console") { return GLOB_CONSOLE }
+    if ast.nameIs(nameId, "RegExp") { return GLOB_REGEXP }
+    if ast.nameIs(nameId, "Map") { return GLOB_MAP }
+    if ast.nameIs(nameId, "Set") { return GLOB_SET }
+    if ast.nameIs(nameId, "ArrayBuffer") { return GLOB_ARRAY_BUFFER }
+    if ast.nameIs(nameId, "Uint8Array") { return GLOB_UINT8_ARRAY }
+    if ast.nameIs(nameId, "Int32Array") { return GLOB_INT32_ARRAY }
+    if ast.nameIs(nameId, "Float64Array") { return GLOB_FLOAT64_ARRAY }
+    if ast.nameIs(nameId, "DataView") { return GLOB_DATA_VIEW }
+    if ast.nameIs(nameId, "TextEncoder") { return GLOB_TEXT_ENCODER }
+    if ast.nameIs(nameId, "TextDecoder") { return GLOB_TEXT_DECODER }
+    if ast.nameIs(nameId, "URL") { return GLOB_URL }
+    if ast.nameIs(nameId, "URLSearchParams") { return GLOB_URL_SEARCH_PARAMS }
+    if ast.nameIs(nameId, "Symbol") { return GLOB_SYMBOL }
+    if ast.nameIs(nameId, "Date") { return GLOB_DATE }
+    if ast.nameIs(nameId, "Promise") { return GLOB_PROMISE }
+    if ast.nameIs(nameId, "tools") { return GLOB_TOOLS }
+    if ast.nameIs(nameId, "globalThis") { return GLOB_GLOBAL_THIS }
+    if ast.nameIs(nameId, "Uint16Array") { return GLOB_UINT16_ARRAY }
+    if ast.nameIs(nameId, "Uint32Array") { return GLOB_UINT32_ARRAY }
+    if ast.nameIs(nameId, "Int8Array") { return GLOB_INT8_ARRAY }
+    if ast.nameIs(nameId, "Int16Array") { return GLOB_INT16_ARRAY }
+    if ast.nameIs(nameId, "Float32Array") { return GLOB_FLOAT32_ARRAY }
+    if ast.nameIs(nameId, "encodeURIComponent") { return GLOB_ENCODE_URI_COMP }
+    if ast.nameIs(nameId, "decodeURIComponent") { return GLOB_DECODE_URI_COMP }
+    return GLOB_UNDECLARED
+  }
+
+  fn allocFn(ctx: ResCtx, astNode: int, parentFn: int, paramCount: int, isArrow: int): int {
+    fid = ctx.st[ST_FNS]
+    ctx.fnAstNode.push(astNode)
+    ctx.fnParent.push(parentFn)
+    ctx.fnLocalCount.push(isArrow == 1 ? 0 : 1)
+    ctx.fnParamCount.push(paramCount)
+    ctx.fnIsArrow.push(isArrow)
+    fl = (astNode != parser.NO_NODE && astNode < ctx.ast.nodeCount) ? ctx.ast.flags[astNode] : 0
+    ctx.fnIsAsync.push(fl.and(parser.NF_ASYNC) != 0 ? 1 : 0)
+    ctx.fnIsGen.push(fl.and(parser.NF_GEN) != 0 ? 1 : 0)
+    ctx.fnHasCaptured.push(0)
+    ctx.fnUpvalOff.push(0)
+    ctx.fnUpvalCount.push(0)
+    ctx.st[ST_FNS] = fid + 1
+    ctx.fnUvHead.push(NO_SCOPE)
+    ctx.fnUvCount.push(0)
+    if astNode != parser.NO_NODE && astNode < ctx.ast.nodeCount {
+      ctx.nodeFnId[astNode] = fid
+    }
+    return fid
+  }
+
+  fn declareSym(ctx: ResCtx, nameId: int, symKind: int, nodeId: int): int {
+    if nameId == parser.NO_NODE { return 0 }
+    curFn = ctx.st[ST_CUR_FN]
+    curDepth = ctx.st[ST_DEPTH]
+    symCount = ctx.st[ST_SYMS]
+    i = symCount - 1
+    while i >= 0 {
+      if ctx.symFnId[i] != curFn || ctx.symDepth[i] < curDepth {
+        break
+      }
+      if ctx.ast.nameEquals(ctx.symName[i], nameId) {
+        if symKind == 0 && ctx.symKind[i] == 0 {
+          return ctx.symSlot[i]
+        }
+        if symKind == 4 && ctx.symKind[i] == 4 {
+          return ctx.symSlot[i]
+        }
+        failScope(ctx, parser.ERR_SYNTAX, "Identifier has already been declared", nodeId)
+        return ctx.symSlot[i]
+      }
+      i -= 1
+    }
+    slot = ctx.fnLocalCount[curFn]
+    ctx.fnLocalCount[curFn] = slot + 1
+    if symCount < ctx.symName.len {
+      ctx.symName[symCount] = nameId
+      ctx.symFnId[symCount] = curFn
+      ctx.symDepth[symCount] = curDepth
+      ctx.symSlot[symCount] = slot
+      ctx.symKind[symCount] = symKind
+      ctx.symCaptured[symCount] = 0
+    } else {
+      ctx.symName.push(nameId)
+      ctx.symFnId.push(curFn)
+      ctx.symDepth.push(curDepth)
+      ctx.symSlot.push(slot)
+      ctx.symKind.push(symKind)
+      ctx.symCaptured.push(0)
+    }
+    ctx.st[ST_SYMS] = symCount + 1
+    return slot
+  }
+
+  fn addFnUpval(ctx: ResCtx, fnId: int, isLocal: int, idx: int, nameId: int, isConst: int): int {
+    cur = ctx.fnUvHead[fnId]
+    pos = ctx.fnUvCount[fnId] - 1
+    while cur != NO_SCOPE {
+      if ctx.uvIsLocal[cur] == isLocal && ctx.uvIndex[cur] == idx {
+        return pos
+      }
+      cur = ctx.uvNext[cur]
+      pos -= 1
+    }
+    uvSlot = ctx.fnUvCount[fnId]
+    id = ctx.st[ST_UV_TOTAL]
+    ctx.uvNext.push(ctx.fnUvHead[fnId])
+    ctx.uvIsLocal.push(isLocal)
+    ctx.uvIndex.push(idx)
+    ctx.uvName.push(nameId)
+    ctx.uvIsConst.push(isConst)
+    ctx.fnUvHead[fnId] = id
+    ctx.fnUvCount[fnId] = uvSlot + 1
+    ctx.st[ST_UV_TOTAL] = id + 1
+    return uvSlot
+  }
+
+  pure fn findLocalInFn(ctx: ResCtx, targetFn: int, nameId: int): int {
+    i = ctx.st[ST_SYMS] - 1
+    while i >= 0 {
+      if ctx.symFnId[i] == targetFn && ctx.ast.nameEquals(ctx.symName[i], nameId) {
+        return i
+      }
+      i -= 1
+    }
+    return -1
+  }
+
+  fn resolveUpval(ctx: ResCtx, fnId: int, nameId: int, outConst: u8[]): int {
+    parent = ctx.fnParent[fnId]
+    if parent == NO_SCOPE { return -1 }
+
+    locIdx = findLocalInFn(ctx, parent, nameId)
+    if locIdx >= 0 {
+      ctx.symCaptured[locIdx] = 1
+      ctx.fnHasCaptured[parent] = 1
+      ic = ctx.symKind[locIdx] == 2 ? 1 : 0
+      outConst[0] = ic
+      return addFnUpval(ctx, fnId, 1, ctx.symSlot[locIdx], nameId, ic)
+    }
+
+    parentUv = resolveUpval(ctx, parent, nameId, outConst)
+    if parentUv >= 0 {
+      return addFnUpval(ctx, fnId, 0, parentUv, nameId, outConst[0])
+    }
+    return -1
+  }
+
+  fn resolveIdentNode(ctx: ResCtx, nodeId: int, nameId: int) {
+    curFn = ctx.st[ST_CUR_FN]
+    locIdx = findLocalInFn(ctx, curFn, nameId)
+    if locIdx >= 0 {
+      ctx.resKind[nodeId] = RES_LOCAL
+      ctx.resSlot[nodeId] = ctx.symSlot[locIdx]
+      fl = ctx.symKind[locIdx] == 2 ? FLAG_CONST : 0
+      ctx.resFlags[nodeId] = fl
+      return
+    }
+    outC = u8[1]
+    uv = resolveUpval(ctx, curFn, nameId, outC)
+    if uv >= 0 {
+      ctx.resKind[nodeId] = RES_UPVAL
+      ctx.resSlot[nodeId] = uv
+      ctx.resFlags[nodeId] = outC[0] == 1 ? FLAG_CONST : 0
+      return
+    }
+    g = lookupGlobal(ctx.ast, nameId)
+    ctx.resKind[nodeId] = RES_GLOBAL
+    ctx.resSlot[nodeId] = g
+    ctx.resFlags[nodeId] = FLAG_CONST
+  }
+
+  fn hoistVarsDeep(ctx: ResCtx, nodeId: int) {
+    if (nodeId == parser.NO_NODE) { return }
+    k = ctx.ast.kind[nodeId]
+    a = ctx.ast.a[nodeId]
+    b = ctx.ast.b[nodeId]
+    c = ctx.ast.c[nodeId]
+    d = ctx.ast.d[nodeId]
+    if k == parser.NK_VAR_DECL && a == parser.VAR_VAR {
+      if b != parser.NO_NODE {
+        slot = declareSym(ctx, b, 0, nodeId)
+        ctx.resKind[nodeId] = RES_LOCAL
+        ctx.resSlot[nodeId] = slot
+      }
+    } else if k == parser.NK_BLOCK {
+      for i in 0..b { hoistVarsDeep(ctx, ctx.ast.children[a + i]) }
+    } else if k == parser.NK_IF {
+      hoistVarsDeep(ctx, b)
+      hoistVarsDeep(ctx, c)
+    } else if k == parser.NK_WHILE {
+      hoistVarsDeep(ctx, b)
+    } else if k == parser.NK_DO_WHILE {
+      hoistVarsDeep(ctx, a)
+    } else if k == parser.NK_FOR {
+      hoistVarsDeep(ctx, a)
+      hoistVarsDeep(ctx, d)
+    } else if k == parser.NK_TRY {
+      hoistVarsDeep(ctx, a)
+      hoistVarsDeep(ctx, c)
+      hoistVarsDeep(ctx, d)
+    } else if k == parser.NK_SWITCH {
+      for i in 0..c {
+        cn = ctx.ast.children[b + i]
+        sOff = ctx.ast.b[cn]
+        sLen = ctx.ast.c[cn]
+        for j in 0..sLen { hoistVarsDeep(ctx, ctx.ast.children[sOff + j]) }
+      }
+    }
+  }
+
+  fn hoistDecls(ctx: ResCtx, off: int, length: int) {
+    for i in 0..length {
+      st = ctx.ast.children[off + i]
+      if (st == parser.NO_NODE) { continue }
+      k = ctx.ast.kind[st]
+      if k == parser.NK_FUNC_DECL {
+        nm = ctx.ast.a[st]
+        slot = declareSym(ctx, nm, 4, st)
+        ctx.resKind[st] = RES_LOCAL
+        ctx.resSlot[st] = slot
+      } else if ctx.st[ST_DEPTH] == 0 {
+        hoistVarsDeep(ctx, st)
+      }
+    }
+  }
+
+  fn resolveFunc(ctx: ResCtx, nodeId: int, nameId: int, pOff: int, pLen: int, bodyNode: int, isArrow: int, isExprBody: int) {
+    savedFn = ctx.st[ST_CUR_FN]
+    savedDepth = ctx.st[ST_DEPTH]
+    savedSymCount = ctx.st[ST_SYMS]
+    fid = allocFn(ctx, nodeId, savedFn, pLen, isArrow)
+    ctx.st[ST_CUR_FN] = fid
+    ctx.st[ST_DEPTH] = 0
+
+    // Declare parameters FIRST so param i ALWAYS occupies slot paramBase + i!
+    for i in 0..pLen {
+      pNode = ctx.ast.children[pOff + i]
+      pName = ctx.ast.a[pNode]
+      pSlot = declareSym(ctx, pName, 3, pNode)
+      ctx.resKind[pNode] = RES_LOCAL
+      ctx.resSlot[pNode] = pSlot
+      defE = ctx.ast.b[pNode]
+      if defE != parser.NO_NODE {
+        resolveNode(ctx, defE)
+      }
+    }
+
+    // Named function expression self-binding placed AFTER parameters
+    if nameId != parser.NO_NODE && ctx.ast.kind[nodeId] == parser.NK_FUNC_EXPR {
+      nSlot = declareSym(ctx, nameId, 2, nodeId)
+      ctx.resKind[nodeId] = RES_LOCAL
+      ctx.resSlot[nodeId] = nSlot
+    }
+
+    if isExprBody == 1 {
+      resolveNode(ctx, bodyNode)
+    } else if bodyNode != parser.NO_NODE {
+      bOff = ctx.ast.a[bodyNode]
+      bLen = ctx.ast.b[bodyNode]
+      hoistDecls(ctx, bOff, bLen)
+      for i in 0..bLen {
+        resolveNode(ctx, ctx.ast.children[bOff + i])
+      }
+    }
+
+    ctx.st[ST_SYMS] = savedSymCount
+    ctx.st[ST_CUR_FN] = savedFn
+    ctx.st[ST_DEPTH] = savedDepth
+  }
+
+  fn resolvePatternDecl(ctx: ResCtx, patNode: int, symKind: int) {
+    pk = ctx.ast.kind[patNode]
+    if pk == parser.NK_ARRAY_PAT {
+      off = ctx.ast.a[patNode]
+      ln = ctx.ast.b[patNode]
+      for i in 0..ln {
+        el = ctx.ast.children[off + i]
+        if (el == parser.NO_NODE) { continue }
+        nm = ctx.ast.a[el]
+        slot = declareSym(ctx, nm, symKind, el)
+        ctx.resKind[el] = RES_LOCAL
+        ctx.resSlot[el] = slot
+        ctx.resFlags[el] = symKind == 2 ? FLAG_CONST : 0
+        if ctx.ast.b[el] != parser.NO_NODE {
+          resolveNode(ctx, ctx.ast.b[el])
+        }
+      }
+    } else if pk == parser.NK_OBJECT_PAT {
+      off = ctx.ast.a[patNode]
+      ln = ctx.ast.b[patNode]
+      for i in 0..ln {
+        pr = ctx.ast.children[off + i]
+        localNm = ctx.ast.b[pr]
+        slot = declareSym(ctx, localNm, symKind, pr)
+        ctx.resKind[pr] = RES_LOCAL
+        ctx.resSlot[pr] = slot
+        ctx.resFlags[pr] = symKind == 2 ? FLAG_CONST : 0
+        if ctx.ast.c[pr] != parser.NO_NODE {
+          resolveNode(ctx, ctx.ast.c[pr])
+        }
+      }
+    }
+  }
+
+  fn resolveNode(ctx: ResCtx, nodeId: int) {
+    if (nodeId == parser.NO_NODE || ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { return }
+    k = ctx.ast.kind[nodeId]
+    a = ctx.ast.a[nodeId]
+    b = ctx.ast.b[nodeId]
+    c = ctx.ast.c[nodeId]
+    d = ctx.ast.d[nodeId]
+
+    match k {
+      1 => { // NK_PROGRAM
+        hoistDecls(ctx, a, b)
+        for i in 0..b {
+          resolveNode(ctx, ctx.ast.children[a + i])
+        }
+      }
+      2 => { // NK_BLOCK
+        if c == 1 {
+          for i in 0..b {
+            resolveNode(ctx, ctx.ast.children[a + i])
+          }
+        } else {
+          savedSyms = ctx.st[ST_SYMS]
+          ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
+          hoistDecls(ctx, a, b)
+          for i in 0..b {
+            resolveNode(ctx, ctx.ast.children[a + i])
+          }
+          ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+          ctx.st[ST_SYMS] = savedSyms
+        }
+      }
+      3 | 13 | 14 | 30 | 31 | 32 | 33 | 34 | 55 => {}
+      4 | 12 | 15 | 52 => { resolveNode(ctx, a) }
+      5 => { // NK_VAR_DECL
+        symK = a == parser.VAR_CONST ? 2 : (a == parser.VAR_LET ? 1 : 0)
+        if d != parser.NO_NODE {
+          resolveNode(ctx, c)
+          resolvePatternDecl(ctx, d, symK)
+        } else {
+          if a != parser.VAR_VAR {
+            slot = declareSym(ctx, b, symK, nodeId)
+            ctx.resKind[nodeId] = RES_LOCAL
+            ctx.resSlot[nodeId] = slot
+            ctx.resFlags[nodeId] = a == parser.VAR_CONST ? FLAG_CONST : 0
+          }
+          resolveNode(ctx, c)
+        }
+      }
+      35 => { resolveIdentNode(ctx, nodeId, a) } // NK_IDENT
+      6 => { // NK_IF
+        resolveNode(ctx, a)
+        resolveNode(ctx, b)
+        resolveNode(ctx, c)
+      }
+      7 | 8 => { // NK_WHILE / NK_DO_WHILE
+        resolveNode(ctx, a)
+        resolveNode(ctx, b)
+      }
+      9 => { // NK_FOR
+        savedSyms = ctx.st[ST_SYMS]
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
+        resolveNode(ctx, a)
+        resolveNode(ctx, b)
+        resolveNode(ctx, c)
+        resolveNode(ctx, d)
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        ctx.st[ST_SYMS] = savedSyms
+      }
+      10 | 11 => { // NK_FOR_OF / NK_FOR_IN
+        resolveNode(ctx, c)
+        savedSyms = ctx.st[ST_SYMS]
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
+        symK = a == parser.VAR_CONST ? 2 : (a == parser.VAR_LET ? 1 : 0)
+        slot = declareSym(ctx, b, symK, nodeId)
+        ctx.resKind[nodeId] = RES_LOCAL
+        ctx.resSlot[nodeId] = slot
+        ctx.resFlags[nodeId] = a == parser.VAR_CONST ? FLAG_CONST : 0
+        resolveNode(ctx, d)
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        ctx.st[ST_SYMS] = savedSyms
+      }
+      16 => { // NK_TRY
+        resolveNode(ctx, a)
+        if c != parser.NO_NODE {
+          savedSyms = ctx.st[ST_SYMS]
+          ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
+          if b != parser.NO_NODE {
+            cSlot = declareSym(ctx, b, 1, nodeId)
+            ctx.resKind[nodeId] = RES_LOCAL
+            ctx.resSlot[nodeId] = cSlot
+          }
+          resolveNode(ctx, c)
+          ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+          ctx.st[ST_SYMS] = savedSyms
+        }
+        resolveNode(ctx, d)
+      }
+      17 => { // NK_SWITCH
+        resolveNode(ctx, a)
+        savedSyms = ctx.st[ST_SYMS]
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
+        for i in 0..c {
+          caseN = ctx.ast.children[b + i]
+          resolveNode(ctx, ctx.ast.a[caseN])
+          sOff = ctx.ast.b[caseN]
+          sLen = ctx.ast.c[caseN]
+          for j in 0..sLen {
+            resolveNode(ctx, ctx.ast.children[sOff + j])
+          }
+        }
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        ctx.st[ST_SYMS] = savedSyms
+      }
+      19 => { resolveFunc(ctx, nodeId, parser.NO_NODE, b, c, d, 0, 0) }
+      49 => { resolveFunc(ctx, nodeId, a, b, c, d, 0, 0) }
+      50 => { resolveFunc(ctx, nodeId, parser.NO_NODE, a, b, c, 1, d) }
+      22 => { // NK_ENUM_DECL
+        slot = declareSym(ctx, a, 2, nodeId)
+        ctx.resKind[nodeId] = RES_LOCAL
+        ctx.resSlot[nodeId] = slot
+        ctx.resFlags[nodeId] = FLAG_CONST
+        for i in 0..c {
+          propN = ctx.ast.children[b + i]
+          resolveNode(ctx, ctx.ast.c[propN])
+        }
+      }
+      21 => { // NK_CLASS_DECL
+        slot = declareSym(ctx, a, 1, nodeId)
+        ctx.resKind[nodeId] = RES_LOCAL
+        ctx.resSlot[nodeId] = slot
+        resolveNode(ctx, b)
+        for i in 0..d {
+          mProp = ctx.ast.children[c + i]
+          resolveNode(ctx, ctx.ast.c[mProp])
+        }
+      }
+      36 | 39 | 51 => {
+        for i in 0..b { resolveNode(ctx, ctx.ast.children[a + i]) }
+      }
+      37 => {
+        for i in 0..b {
+          pNode = ctx.ast.children[a + i]
+          if ctx.ast.kind[pNode] == parser.NK_SPREAD {
+            resolveNode(ctx, ctx.ast.a[pNode])
+          } else {
+            if ctx.ast.d[pNode] == 1 { resolveNode(ctx, ctx.ast.b[pNode]) }
+            resolveNode(ctx, ctx.ast.c[pNode])
+          }
+        }
+      }
+      40 | 41 => { resolveNode(ctx, b) }
+      42 | 43 | 45 => { resolveNode(ctx, b); resolveNode(ctx, c) }
+      44 => { resolveNode(ctx, a); resolveNode(ctx, b); resolveNode(ctx, c) }
+      46 => { resolveNode(ctx, a); if c == 1 { resolveNode(ctx, b) } }
+      47 | 48 => {
+        resolveNode(ctx, a)
+        for i in 0..c { resolveNode(ctx, ctx.ast.children[b + i]) }
+      }
+      57 => { // NK_AWAIT
+        if ctx.st[ST_CUR_FN] == 0 { ctx.fnIsAsync[0] = 1 }
+        resolveNode(ctx, a)
+      }
+      58 => { // NK_YIELD
+        resolveNode(ctx, a)
+      }
+      _ => {}
+    }
+  }
+
+  pure fn bytesToStr(buf: u8[]): str {
+    if buf.len == 0 { return "" }
+    sb = str.builder(cap: buf.len)
+    for i in 0..buf.len { sb.push.byte(buf[i]) }
+    return sb.str()
+  }
+
+  fn resolve {
+    nNodes = ast.nodeCount
+    resK = u8[nNodes]
+    resS = u32[nNodes]
+    resF = u8[nNodes]
+    nFn = u32[nNodes]
+    for i in 0..nNodes { nFn[i] = NO_SCOPE }
+
+    if ast.errKind != parser.ERR_NONE || ast.rootNode == parser.NO_NODE {
+      return ScopeInfo {
+        resKind: resK, resSlot: resS, resFlags: resF, nodeFnId: nFn,
+        fnAstNode: u32[](cap: 4), fnParent: u32[](cap: 4), fnLocalCount: u32[](cap: 4),
+        fnParamCount: u32[](cap: 4), fnIsArrow: u8[](cap: 4), fnIsAsync: u8[](cap: 4), fnIsGen: u8[](cap: 4), fnHasCaptured: u8[](cap: 4),
+        fnUpvalOff: u32[](cap: 4), fnUpvalCount: u32[](cap: 4), fnCount: 0,
+        upvalIsLocal: u8[](cap: 4), upvalIndex: u32[](cap: 4), upvalCount: 0,
+        errKind: ast.errKind, errMsg: ast.errMsg, errLine: ast.errLine, errCol: ast.errCol,
+      }
+    }
+
+    ctx = ResCtx {
+      ast: ast,
+      st: i32[8],
+      errBytes: u8[](cap: 64),
+      resKind: resK,
+      resSlot: resS,
+      resFlags: resF,
+      nodeFnId: nFn,
+      fnAstNode: u32[](cap: 16),
+      fnParent: u32[](cap: 16),
+      fnLocalCount: u32[](cap: 16),
+      fnParamCount: u32[](cap: 16),
+      fnIsArrow: u8[](cap: 16),
+      fnIsAsync: u8[](cap: 16),
+      fnIsGen: u8[](cap: 16),
+      fnHasCaptured: u8[](cap: 16),
+      fnUpvalOff: u32[](cap: 16),
+      fnUpvalCount: u32[](cap: 16),
+      symName: u32[](cap: 64),
+      symFnId: u32[](cap: 64),
+      symDepth: u32[](cap: 64),
+      symSlot: u32[](cap: 64),
+      symKind: u8[](cap: 64),
+      symCaptured: u8[](cap: 64),
+      fnUvHead: u32[](cap: 16),
+      fnUvCount: u32[](cap: 16),
+      uvNext: u32[](cap: 32),
+      uvIsLocal: u8[](cap: 32),
+      uvIndex: u32[](cap: 32),
+      uvName: u32[](cap: 32),
+      uvIsConst: u8[](cap: 32),
+    }
+
+    allocFn(ctx, ast.rootNode, NO_SCOPE, 0, 0)
+    resolveNode(ctx, ast.rootNode)
+
+    fnCount = ctx.st[ST_FNS]
+    flatIsLocal = u8[](cap: 32)
+    flatIndex = u32[](cap: 32)
+    uvCount = 0
+
+    for f in 0..fnCount {
+      cnt = ctx.fnUvCount[f]
+      off = uvCount
+      ctx.fnUpvalOff[f] = off
+      ctx.fnUpvalCount[f] = cnt
+      if cnt > 0 {
+        for j in 0..cnt {
+          flatIsLocal.push(0)
+          flatIndex.push(0)
+        }
+        cur = ctx.fnUvHead[f]
+        pos = cnt - 1
+        while cur != NO_SCOPE {
+          flatIsLocal[off + pos] = ctx.uvIsLocal[cur]
+          flatIndex[off + pos] = ctx.uvIndex[cur]
+          cur = ctx.uvNext[cur]
+          pos -= 1
+        }
+        uvCount += cnt
+      }
+    }
+
+    return ScopeInfo {
+      resKind: ctx.resKind,
+      resSlot: ctx.resSlot,
+      resFlags: ctx.resFlags,
+      nodeFnId: ctx.nodeFnId,
+      fnAstNode: ctx.fnAstNode,
+      fnParent: ctx.fnParent,
+      fnLocalCount: ctx.fnLocalCount,
+      fnParamCount: ctx.fnParamCount,
+      fnIsArrow: ctx.fnIsArrow,
+      fnIsAsync: ctx.fnIsAsync,
+      fnIsGen: ctx.fnIsGen,
+      fnHasCaptured: ctx.fnHasCaptured,
+      fnUpvalOff: ctx.fnUpvalOff,
+      fnUpvalCount: ctx.fnUpvalCount,
+      fnCount: fnCount,
+      upvalIsLocal: flatIsLocal,
+      upvalIndex: flatIndex,
+      upvalCount: uvCount,
+      errKind: ctx.st[ST_ERR_KIND],
+      errMsg: bytesToStr(ctx.errBytes),
+      errLine: ctx.st[ST_ERR_LINE],
+      errCol: ctx.st[ST_ERR_COL],
+    }
+  }
+}

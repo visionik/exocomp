@@ -1,0 +1,251 @@
+/// Pure-Verin ES2023+ Map and Set slabs (SPEC Section 7.1).
+///
+/// Preserves exact ES2015+ insertion order and SameValueZero key equality
+/// (`NaN` equals `NaN`, `-0` equals `+0`, `Smi(5)` equals `5.0`).
+unit collections
+
+use ../val
+
+interface {
+  const ENTRY_LIVE: int = 1
+  const ENTRY_DELETED: int = 2
+
+  /// Flat SoA slab holding all Map and Set instances for an Isolate.
+  struct CollectionSlab {
+    // Map descriptors (indexed by mapHandle)
+    mapHead: u32[]    // first entry index or NO_IDX
+    mapTail: u32[]    // last entry index or NO_IDX
+    mapSize: u32[]
+    mapCount: int
+
+    // Shared linked entry pool (insertion-order doubly/singly linked per collection)
+    entKeyHi: u32[]
+    entKeyLo: u32[]
+    entValHi: u32[]
+    entValLo: u32[]
+    entNext: u32[]
+    entState: u8[]
+    entCount: int
+
+    // Set descriptors (indexed by setHandle; reuses entry pool with val=undefined)
+    setHead: u32[]
+    setTail: u32[]
+    setSize: u32[]
+    setCount: int
+
+    invariant self.mapCount >= 0
+    invariant self.setCount >= 0
+
+    /// Create an empty CollectionSlab.
+    pure fn new(): CollectionSlab
+
+    // Map operations
+    fn allocMap(var self): int
+    pure fn mapHas(self, handle: int, kHi: int, kLo: int): bool
+    pure fn mapGet(self, handle: int, kHi: int, kLo: int): val.JSVal
+    fn mapSet(var self, handle: int, kHi: int, kLo: int, vHi: int, vLo: int)
+    fn mapDelete(var self, handle: int, kHi: int, kLo: int): bool
+    fn mapClear(var self, handle: int)
+    pure fn mapGetSize(self, handle: int): int
+
+    // Set operations
+    fn allocSet(var self): int
+    pure fn setHas(self, handle: int, kHi: int, kLo: int): bool
+    fn setAdd(var self, handle: int, kHi: int, kLo: int)
+    fn setDelete(var self, handle: int, kHi: int, kLo: int): bool
+    fn setClear(var self, handle: int)
+    pure fn setGetSize(self, handle: int): int
+  }
+
+  /// Construct a fresh CollectionSlab (top-level helper for cross-unit calls).
+  pure fn newSlab(): CollectionSlab
+}
+
+impl {
+  fn newSlab {
+    return CollectionSlab.new()
+  }
+  const NO_IDX: int = 4294967295 // 0xffffffff
+
+  /// ECMAScript SameValueZero equality for Map/Set keys.
+  pure fn sameValueZero(h1: int, l1: int, h2: int, l2: int): bool {
+    if val.strictEqFast(h1, l1, h2, l2) { return true }
+    return val.isNanVal(h1, l1) && val.isNanVal(h2, l2)
+  }
+
+  fn CollectionSlab.new {
+    return CollectionSlab {
+      mapHead: u32[](cap: 16),
+      mapTail: u32[](cap: 16),
+      mapSize: u32[](cap: 16),
+      mapCount: 0,
+      entKeyHi: u32[](cap: 64),
+      entKeyLo: u32[](cap: 64),
+      entValHi: u32[](cap: 64),
+      entValLo: u32[](cap: 64),
+      entNext: u32[](cap: 64),
+      entState: u8[](cap: 64),
+      entCount: 0,
+      setHead: u32[](cap: 16),
+      setTail: u32[](cap: 16),
+      setSize: u32[](cap: 16),
+      setCount: 0,
+    }
+  }
+
+  fn CollectionSlab.allocMap {
+    id = self.mapCount
+    self.mapHead.push(NO_IDX)
+    self.mapTail.push(NO_IDX)
+    self.mapSize.push(0)
+    self.mapCount += 1
+    return id
+  }
+
+  fn CollectionSlab.mapHas {
+    cur = self.mapHead[handle]
+    while cur != NO_IDX {
+      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
+        return true
+      }
+      cur = self.entNext[cur]
+    }
+    return false
+  }
+
+  fn CollectionSlab.mapGet {
+    cur = self.mapHead[handle]
+    while cur != NO_IDX {
+      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
+        return val.mkTagged(self.entValHi[cur], self.entValLo[cur])
+      }
+      cur = self.entNext[cur]
+    }
+    return val.mkUndefined()
+  }
+
+  fn CollectionSlab.mapSet {
+    cur = self.mapHead[handle]
+    while cur != NO_IDX {
+      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
+        self.entValHi[cur] = vHi
+        self.entValLo[cur] = vLo
+        return
+      }
+      cur = self.entNext[cur]
+    }
+    // Canonicalize -0 key to +0 per ECMA-262
+    rkHi = kHi; rkLo = kLo
+    if val.isNegZero(kHi, kLo) { rkHi = val.HI_SMI; rkLo = 0 }
+    eid = self.entCount
+    self.entKeyHi.push(rkHi)
+    self.entKeyLo.push(rkLo)
+    self.entValHi.push(vHi)
+    self.entValLo.push(vLo)
+    self.entNext.push(NO_IDX)
+    self.entState.push(ENTRY_LIVE)
+    self.entCount += 1
+    if self.mapHead[handle] == NO_IDX {
+      self.mapHead[handle] = eid
+      self.mapTail[handle] = eid
+    } else {
+      self.entNext[self.mapTail[handle]] = eid
+      self.mapTail[handle] = eid
+    }
+    self.mapSize[handle] = self.mapSize[handle] + 1
+  }
+
+  fn CollectionSlab.mapDelete {
+    cur = self.mapHead[handle]
+    while cur != NO_IDX {
+      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
+        self.entState[cur] = ENTRY_DELETED
+        self.mapSize[handle] = self.mapSize[handle] - 1
+        return true
+      }
+      cur = self.entNext[cur]
+    }
+    return false
+  }
+
+  fn CollectionSlab.mapClear {
+    self.mapHead[handle] = NO_IDX
+    self.mapTail[handle] = NO_IDX
+    self.mapSize[handle] = 0
+  }
+
+  fn CollectionSlab.mapGetSize {
+    return self.mapSize[handle]
+  }
+
+  fn CollectionSlab.allocSet {
+    id = self.setCount
+    self.setHead.push(NO_IDX)
+    self.setTail.push(NO_IDX)
+    self.setSize.push(0)
+    self.setCount += 1
+    return id
+  }
+
+  fn CollectionSlab.setHas {
+    cur = self.setHead[handle]
+    while cur != NO_IDX {
+      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
+        return true
+      }
+      cur = self.entNext[cur]
+    }
+    return false
+  }
+
+  fn CollectionSlab.setAdd {
+    cur = self.setHead[handle]
+    while cur != NO_IDX {
+      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
+        return
+      }
+      cur = self.entNext[cur]
+    }
+    rkHi = kHi; rkLo = kLo
+    if val.isNegZero(kHi, kLo) { rkHi = val.HI_SMI; rkLo = 0 }
+    eid = self.entCount
+    self.entKeyHi.push(rkHi)
+    self.entKeyLo.push(rkLo)
+    self.entValHi.push(val.HI_PRIM)
+    self.entValLo.push(val.PRIM_UNDEFINED)
+    self.entNext.push(NO_IDX)
+    self.entState.push(ENTRY_LIVE)
+    self.entCount += 1
+    if self.setHead[handle] == NO_IDX {
+      self.setHead[handle] = eid
+      self.setTail[handle] = eid
+    } else {
+      self.entNext[self.setTail[handle]] = eid
+      self.setTail[handle] = eid
+    }
+    self.setSize[handle] = self.setSize[handle] + 1
+  }
+
+  fn CollectionSlab.setDelete {
+    cur = self.setHead[handle]
+    while cur != NO_IDX {
+      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
+        self.entState[cur] = ENTRY_DELETED
+        self.setSize[handle] = self.setSize[handle] - 1
+        return true
+      }
+      cur = self.entNext[cur]
+    }
+    return false
+  }
+
+  fn CollectionSlab.setClear {
+    self.setHead[handle] = NO_IDX
+    self.setTail[handle] = NO_IDX
+    self.setSize[handle] = 0
+  }
+
+  fn CollectionSlab.setGetSize {
+    return self.setSize[handle]
+  }
+}

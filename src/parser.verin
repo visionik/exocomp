@@ -1,0 +1,2185 @@
+/// Unified strict ES2023+ & TypeScript parser producing flat DOD AST slabs
+/// plus a preserved Type Sidecar (SPEC Sections 2.1-2.4).
+///
+/// Rejects `eval`, `Function`/`new Function`, `with`, `arguments.callee`,
+/// dynamic `import()`, and `__proto__` mutation at compile time.
+unit parser
+
+use ./lexer
+
+interface {
+  const NO_NODE: int = 4294967295 // 0xffffffff
+
+  // Error kinds
+  const ERR_NONE: int = 0
+  const ERR_SYNTAX: int = 1
+  const ERR_FORBIDDEN: int = 2
+
+  // AST Node kinds
+  const NK_PROGRAM: int = 1
+  const NK_BLOCK: int = 2
+  const NK_EMPTY: int = 3
+  const NK_EXPR_STMT: int = 4
+  const NK_VAR_DECL: int = 5     // a=kind(0=var,1=let,2=const), b=nameId, c=initNode, d=patternNode(NO_NODE if simple)
+  const NK_IF: int = 6           // a=cond, b=thenStmt, c=elseStmt(or NO_NODE)
+  const NK_WHILE: int = 7        // a=cond, b=body
+  const NK_DO_WHILE: int = 8     // a=body, b=cond
+  const NK_FOR: int = 9          // a=init, b=cond, c=update, d=body
+  const NK_FOR_OF: int = 10      // a=varKind, b=nameId, c=iterExpr, d=body
+  const NK_FOR_IN: int = 11      // a=varKind, b=nameId, c=objExpr, d=body
+  const NK_RETURN: int = 12      // a=expr(or NO_NODE)
+  const NK_BREAK: int = 13
+  const NK_CONTINUE: int = 14
+  const NK_THROW: int = 15       // a=expr
+  const NK_TRY: int = 16         // a=tryBlock, b=catchNameId(or NO_NODE), c=catchBlock(or NO_NODE), d=finallyBlock(or NO_NODE)
+  const NK_SWITCH: int = 17      // a=discriminant, b=casesOff, c=casesLen
+  const NK_SWITCH_CASE: int = 18 // a=testExpr(or NO_NODE for default), b=stmtsOff, c=stmtsLen
+  const NK_FUNC_DECL: int = 19   // a=nameId(or NO_NODE), b=paramsOff, c=paramsLen, d=bodyBlock
+  const NK_PARAM: int = 20       // a=nameId, b=defaultExpr(or NO_NODE), c=isRest(0/1)
+  const NK_CLASS_DECL: int = 21  // a=nameId, b=superExpr(or NO_NODE), c=methodsOff, d=methodsLen
+  const NK_ENUM_DECL: int = 22   // a=nameId, b=membersOff, c=membersLen
+
+  // Expression nodes
+  const NK_NUM_LIT: int = 30     // a=numPoolIdx
+  const NK_STR_LIT: int = 31     // a=nameId
+  const NK_BOOL_LIT: int = 32    // a=0/1
+  const NK_NULL_LIT: int = 33
+  const NK_THIS: int = 34
+  const NK_IDENT: int = 35       // a=nameId
+  const NK_ARRAY_LIT: int = 36   // a=elemsOff, b=elemsLen
+  const NK_OBJECT_LIT: int = 37  // a=propsOff, b=propsLen
+  const NK_PROP_INIT: int = 38   // a=keyNameId(or NO_NODE if computed), b=keyExpr(if computed), c=valExpr, d=isComputed(0/1)
+  const NK_TEMPLATE: int = 39    // a=partsOff, b=partsLen
+  const NK_UNARY: int = 40       // a=op(TK_*), b=operand
+  const NK_UPDATE: int = 41      // a=op(TK_PLUSPLUS/TK_MINUSMINUS), b=operand, c=isPrefix(0/1)
+  const NK_BINARY: int = 42      // a=op(TK_*), b=left, c=right
+  const NK_LOGICAL: int = 43     // a=op(TK_AND/TK_OR/TK_QQ), b=left, c=right
+  const NK_COND: int = 44        // a=cond, b=thenExpr, c=elseExpr
+  const NK_ASSIGN: int = 45      // a=op(TK_ASSIGN or compound), b=left, c=right
+  const NK_MEMBER: int = 46      // a=obj, b=propNameId(if !computed) or propExpr(if computed), c=isComputed(0/1), d=isOptional(0/1)
+  const NK_CALL: int = 47        // a=callee, b=argsOff, c=argsLen, d=isOptional(0/1)
+  const NK_NEW: int = 48         // a=callee, b=argsOff, c=argsLen
+  const NK_FUNC_EXPR: int = 49   // a=nameId(or NO_NODE), b=paramsOff, c=paramsLen, d=bodyBlock
+  const NK_ARROW_FN: int = 50    // a=paramsOff, b=paramsLen, c=bodyNode, d=isExprBody(0/1)
+  const NK_SEQ: int = 51         // a=exprsOff, b=exprsLen
+  const NK_SPREAD: int = 52      // a=expr
+  const NK_ARRAY_PAT: int = 53   // a=elemsOff, b=elemsLen
+  const NK_OBJECT_PAT: int = 54  // a=propsOff, b=propsLen
+  const NK_SUPER: int = 55
+  const NK_REGEX_LIT: int = 56   // a=patNameId, b=flagsNameId
+  const NK_AWAIT: int = 57       // a=expr
+  const NK_YIELD: int = 58       // a=expr(or NO_NODE), b=isDelegate(0/1)
+
+  // Node flags (stored in AstPool.flags[nodeId])
+  const NF_ASYNC: int = 1
+  const NF_GEN: int = 2
+  const NF_STATIC: int = 4
+  const NF_GETTER: int = 8
+  const NF_SETTER: int = 16
+
+  // Var decl kinds
+  const VAR_VAR: int = 0
+  const VAR_LET: int = 1
+  const VAR_CONST: int = 2
+
+  // Type Sidecar kinds (SPEC Section 2.3.2)
+  const TY_ANY: int = 0
+  const TY_NUMBER: int = 1
+  const TY_STRING: int = 2
+  const TY_BOOLEAN: int = 3
+  const TY_VOID: int = 4
+  const TY_NULL: int = 5
+  const TY_UNDEFINED: int = 6
+  const TY_NEVER: int = 7
+  const TY_UNKNOWN: int = 8
+  const TY_ARRAY: int = 9
+  const TY_OBJECT: int = 10
+  const TY_NAMED: int = 11
+  const TY_UNION: int = 12
+  const TY_FUNC: int = 13
+
+  /// Flat DOD AST slab + Type Sidecar produced by parse().
+  struct AstPool {
+    kind: u32[]
+    a: u32[]
+    b: u32[]
+    c: u32[]
+    d: u32[]
+    line: u32[]
+    col: u32[]
+    flags: u8[]
+    nodeCount: int
+
+    children: u32[]
+    numHi: u32[]
+    numLo: u32[]
+    nameBytes: u8[]
+    nameOff: u32[]
+    nameLen: u32[]
+    nameCount: int
+
+    // TypeScript Type Sidecar (SPEC Section 2.3.2)
+    typeOwner: u32[]
+    typeKind: u32[]
+    typeName: u32[]
+    typeCount: int
+
+    rootNode: int
+    errKind: int
+    errMsg: str
+    errLine: int
+    errCol: int
+
+    invariant self.nodeCount >= 0
+    invariant self.typeCount >= 0
+
+    /// Extract a name/string from the AST name pool as a Verin str.
+    pure fn getName(self, nameId: int): str
+    /// Compare two AST name IDs for exact byte equality.
+    pure fn nameEquals(self, id1: int, id2: int): bool
+    /// Compare an AST name ID against a Verin str literal.
+    pure fn nameIs(self, nameId: int, s: str): bool
+  }
+
+  /// Parse strict JS/TS source into an AstPool with Type Sidecar.
+  pure fn parse(src: str): AstPool
+}
+
+impl {
+  // Mutable parser cursor slots stored in ctx.st: i32[8] (3-engine reference-safe!)
+  const ST_POS: int = 0
+  const ST_DEPTH: int = 1
+  const ST_NODES: int = 2
+  const ST_NAMES: int = 3
+  const ST_TYPES: int = 4
+  const ST_ERR_KIND: int = 5
+  const ST_ERR_LINE: int = 6
+  const ST_ERR_COL: int = 7
+
+  struct ParseCtx {
+    ts: lexer.TokenStream
+    st: i32[]
+    errBytes: u8[]
+    kind: u32[]
+    a: u32[]
+    b: u32[]
+    c: u32[]
+    d: u32[]
+    line: u32[]
+    col: u32[]
+    flags: u8[]
+    children: u32[]
+    numHi: u32[]
+    numLo: u32[]
+    nameBytes: u8[]
+    nameOff: u32[]
+    nameLen: u32[]
+    typeOwner: u32[]
+    typeKind: u32[]
+    typeName: u32[]
+  }
+
+  fn AstPool.getName {
+    if nameId == NO_NODE || nameId >= self.nameCount { return "" }
+    off = self.nameOff[nameId]
+    ln = self.nameLen[nameId]
+    if ln == 0 { return "" }
+    sb = str.builder(cap: ln)
+    for i in 0..ln {
+      sb.push.byte(self.nameBytes[off + i])
+    }
+    return sb.str()
+  }
+
+  fn AstPool.nameEquals {
+    if id1 == id2 { return true }
+    if id1 == NO_NODE || id2 == NO_NODE { return false }
+    n1 = self.nameLen[id1]
+    if n1 != self.nameLen[id2] { return false }
+    o1 = self.nameOff[id1]
+    o2 = self.nameOff[id2]
+    for i in 0..n1 {
+      if self.nameBytes[o1 + i] != self.nameBytes[o2 + i] { return false }
+    }
+    return true
+  }
+
+  fn AstPool.nameIs {
+    if nameId == NO_NODE || nameId >= self.nameCount { return false }
+    n = s.len
+    if self.nameLen[nameId] != n { return false }
+    off = self.nameOff[nameId]
+    for i in 0..n {
+      if self.nameBytes[off + i] != s.byte(i) { return false }
+    }
+    return true
+  }
+
+  pure fn ctxNameIs(ctx: ParseCtx, nameId: int, s: str): bool {
+    if nameId == NO_NODE || nameId >= ctx.st[ST_NAMES] { return false }
+    n = s.len
+    if ctx.nameLen[nameId] != n { return false }
+    off = ctx.nameOff[nameId]
+    for i in 0..n {
+      if ctx.nameBytes[off + i] != s.byte(i) { return false }
+    }
+    return true
+  }
+
+  fn setErr(ctx: ParseCtx, ek: int, msg: str) {
+    if (ctx.st[ST_ERR_KIND] != ERR_NONE) { return }
+    p = ctx.st[ST_POS]
+    idx = p < ctx.ts.count ? p : ctx.ts.count - 1
+    ctx.st[ST_ERR_KIND] = ek
+    ctx.st[ST_ERR_LINE] = ctx.ts.line[idx]
+    ctx.st[ST_ERR_COL] = ctx.ts.col[idx]
+    for i in 0..msg.len {
+      ctx.errBytes.push(msg.byte(i))
+    }
+  }
+
+  fn failSyntax(ctx: ParseCtx, msg: str) {
+    setErr(ctx, ERR_SYNTAX, msg)
+  }
+
+  fn failForbidden(ctx: ParseCtx, msg: str) {
+    setErr(ctx, ERR_FORBIDDEN, msg)
+  }
+
+  pure fn curKind(ctx: ParseCtx): int {
+    return ctx.ts.kind[ctx.st[ST_POS]]
+  }
+
+  pure fn peekKind(ctx: ParseCtx, delta: int): int {
+    idx = ctx.st[ST_POS] + delta
+    if idx >= ctx.ts.count { return lexer.TK_EOF }
+    return ctx.ts.kind[idx]
+  }
+
+  pure fn curTextIs(ctx: ParseCtx, s: str): bool {
+    return ctx.ts.textIs(ctx.st[ST_POS], s)
+  }
+
+  fn adv(ctx: ParseCtx, delta: int) {
+    ctx.st[ST_POS] = ctx.st[ST_POS] + delta
+  }
+
+  fn addNode(ctx: ParseCtx, k: int, a: int, b: int, c: int, d: int, lineNo: int, colNo: int): int {
+    id = ctx.st[ST_NODES]
+    ctx.kind.push(k)
+    ctx.a.push(a)
+    ctx.b.push(b)
+    ctx.c.push(c)
+    ctx.d.push(d)
+    ctx.line.push(lineNo)
+    ctx.col.push(colNo)
+    ctx.flags.push(0)
+    ctx.st[ST_NODES] = id + 1
+    return id
+  }
+
+  fn addNameStr(ctx: ParseCtx, s: str): int {
+    id = ctx.st[ST_NAMES]
+    off = ctx.nameBytes.len
+    n = s.len
+    for i in 0..n {
+      ctx.nameBytes.push(s.byte(i))
+    }
+    ctx.nameOff.push(off)
+    ctx.nameLen.push(n)
+    ctx.st[ST_NAMES] = id + 1
+    return id
+  }
+
+  fn addTokenName(ctx: ParseCtx, tokIdx: int): int {
+    st = ctx.ts.start[tokIdx]
+    ln = ctx.ts.length[tokIdx]
+    id = ctx.st[ST_NAMES]
+    off = ctx.nameBytes.len
+    for i in 0..ln {
+      ctx.nameBytes.push(ctx.ts.src.byte(st + i))
+    }
+    ctx.nameOff.push(off)
+    ctx.nameLen.push(ln)
+    ctx.st[ST_NAMES] = id + 1
+    return id
+  }
+
+  fn addDecodedStr(ctx: ParseCtx, tokIdx: int): int {
+    si = ctx.ts.extra[tokIdx]
+    sOff = ctx.ts.strOff[si]
+    sLen = ctx.ts.strLen[si]
+    id = ctx.st[ST_NAMES]
+    off = ctx.nameBytes.len
+    for i in 0..sLen {
+      ctx.nameBytes.push(ctx.ts.strBytes[sOff + i])
+    }
+    ctx.nameOff.push(off)
+    ctx.nameLen.push(sLen)
+    ctx.st[ST_NAMES] = id + 1
+    return id
+  }
+
+  fn addNumHalves(ctx: ParseCtx, hi: int, lo: int): int {
+    id = ctx.numHi.len
+    ctx.numHi.push(hi)
+    ctx.numLo.push(lo)
+    return id
+  }
+
+  fn addNum(ctx: ParseCtx, f: float): int {
+    return addNumHalves(ctx, f64.bitsHi(f), f64.bitsLo(f))
+  }
+
+  fn appendChildren(ctx: ParseCtx, items: u32[]): int {
+    off = ctx.children.len
+    for i in 0..items.len {
+      ctx.children.push(items[i])
+    }
+    return off
+  }
+
+  fn recordType(ctx: ParseCtx, ownerNode: int, tyKind: int, tyName: int) {
+    ctx.typeOwner.push(ownerNode)
+    ctx.typeKind.push(tyKind)
+    ctx.typeName.push(tyName)
+    ctx.st[ST_TYPES] = ctx.st[ST_TYPES] + 1
+  }
+
+  fn expect(ctx: ParseCtx, tk: int, msg: str): bool {
+    if curKind(ctx) == tk {
+      adv(ctx, 1)
+      return true
+    }
+    failSyntax(ctx, msg)
+    return false
+  }
+
+  fn consumeSemi(ctx: ParseCtx) {
+    if curKind(ctx) == lexer.TK_SEMI {
+      adv(ctx, 1)
+      return
+    }
+    k = curKind(ctx)
+    if k == lexer.TK_EOF || k == lexer.TK_RBRACE || ctx.ts.hadNewline[ctx.st[ST_POS]] == 1 {
+      return
+    }
+    failSyntax(ctx, "Expected ';'")
+  }
+
+  pure fn isPropNameTok(k: int): bool {
+    return k == lexer.TK_IDENT || k >= lexer.TK_LET
+  }
+
+  // ==========================================================================
+  // TypeScript Type Annotation Parser -> Type Sidecar
+  // ==========================================================================
+  fn skipBalancedAngles(ctx: ParseCtx) {
+    if (curKind(ctx) != lexer.TK_LT) { return }
+    adv(ctx, 1)
+    angleDepth = 1
+    while ctx.st[ST_POS] < ctx.ts.count && angleDepth > 0 {
+      k = curKind(ctx)
+      if k == lexer.TK_EOF { failSyntax(ctx, "Unterminated type arguments"); return }
+      if k == lexer.TK_LT { angleDepth += 1; adv(ctx, 1) }
+      else if k == lexer.TK_GT { angleDepth -= 1; adv(ctx, 1) }
+      else if k == lexer.TK_SHR {
+        if angleDepth >= 2 { angleDepth -= 2; adv(ctx, 1) }
+        else { angleDepth = 0; adv(ctx, 1) }
+      } else if k == lexer.TK_USHR {
+        if angleDepth >= 3 { angleDepth -= 3; adv(ctx, 1) }
+        else { angleDepth = 0; adv(ctx, 1) }
+      } else if k == lexer.TK_LPAREN {
+        adv(ctx, 1)
+        d = 1
+        while ctx.st[ST_POS] < ctx.ts.count && d > 0 {
+          if curKind(ctx) == lexer.TK_LPAREN { d += 1 }
+          else if curKind(ctx) == lexer.TK_RPAREN { d -= 1 }
+          else if (curKind(ctx) == lexer.TK_EOF) { break }
+          adv(ctx, 1)
+        }
+      } else if k == lexer.TK_LBRACE {
+        adv(ctx, 1)
+        d = 1
+        while ctx.st[ST_POS] < ctx.ts.count && d > 0 {
+          if curKind(ctx) == lexer.TK_LBRACE { d += 1 }
+          else if curKind(ctx) == lexer.TK_RBRACE { d -= 1 }
+          else if (curKind(ctx) == lexer.TK_EOF) { break }
+          adv(ctx, 1)
+        }
+      } else {
+        adv(ctx, 1)
+      }
+    }
+  }
+
+  fn parseTypeExpr(ctx: ParseCtx, ownerNode: int): int {
+    tyKind = TY_ANY
+    tyName = NO_NODE
+    if ctx.st[ST_DEPTH] > 64 { failSyntax(ctx, "Type nesting too deep"); return TY_ANY }
+    ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
+
+    if curKind(ctx) == lexer.TK_PIPE || curKind(ctx) == lexer.TK_AMP {
+      adv(ctx, 1)
+    }
+
+    tyKind = parsePrimaryType(ctx, ownerNode)
+    if tyKind == TY_NAMED && ctx.st[ST_NAMES] > 0 {
+      tyName = ctx.st[ST_NAMES] - 1
+    }
+
+    while curKind(ctx) == lexer.TK_LBRACK && peekKind(ctx, 1) == lexer.TK_RBRACK {
+      adv(ctx, 2)
+      tyKind = TY_ARRAY
+    }
+
+    isUnion = false
+    while curKind(ctx) == lexer.TK_PIPE || curKind(ctx) == lexer.TK_AMP {
+      adv(ctx, 1)
+      parsePrimaryType(ctx, NO_NODE)
+      while curKind(ctx) == lexer.TK_LBRACK && peekKind(ctx, 1) == lexer.TK_RBRACK {
+        adv(ctx, 2)
+      }
+      isUnion = true
+    }
+    if isUnion { tyKind = TY_UNION }
+
+    if curKind(ctx) == lexer.TK_EXTENDS {
+      adv(ctx, 1)
+      parseTypeExpr(ctx, NO_NODE)
+      if curKind(ctx) == lexer.TK_QUESTION {
+        adv(ctx, 1)
+        parseTypeExpr(ctx, NO_NODE)
+        if curKind(ctx) == lexer.TK_COLON {
+          adv(ctx, 1)
+          parseTypeExpr(ctx, NO_NODE)
+        }
+      }
+    }
+
+    ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+    if ownerNode != NO_NODE {
+      recordType(ctx, ownerNode, tyKind, tyName)
+    }
+    return tyKind
+  }
+
+  fn parsePrimaryType(ctx: ParseCtx, ownerNode: int): int {
+    k = curKind(ctx)
+    if k == lexer.TK_IDENT && (curTextIs(ctx, "readonly") || curTextIs(ctx, "keyof")) {
+      adv(ctx, 1)
+      return parsePrimaryType(ctx, ownerNode)
+    }
+    if k == lexer.TK_TYPEOF {
+      adv(ctx, 1)
+      if curKind(ctx) == lexer.TK_IDENT { adv(ctx, 1) }
+      while curKind(ctx) == lexer.TK_DOT {
+        adv(ctx, 1)
+        if isPropNameTok(curKind(ctx)) { adv(ctx, 1) }
+      }
+      return TY_NAMED
+    }
+    if k == lexer.TK_LPAREN {
+      adv(ctx, 1)
+      d = 1
+      while ctx.st[ST_POS] < ctx.ts.count && d > 0 {
+        ck = curKind(ctx)
+        if ck == lexer.TK_LPAREN { d += 1 }
+        else if ck == lexer.TK_RPAREN { d -= 1 }
+        else if ck == lexer.TK_EOF { failSyntax(ctx, "Unterminated parenthesized type"); return TY_ANY }
+        adv(ctx, 1)
+      }
+      if curKind(ctx) == lexer.TK_ARROW {
+        adv(ctx, 1)
+        parseTypeExpr(ctx, NO_NODE)
+        return TY_FUNC
+      }
+      return TY_ANY
+    }
+    if k == lexer.TK_LBRACE {
+      adv(ctx, 1)
+      d = 1
+      while ctx.st[ST_POS] < ctx.ts.count && d > 0 {
+        ck = curKind(ctx)
+        if ck == lexer.TK_LBRACE { d += 1 }
+        else if ck == lexer.TK_RBRACE { d -= 1 }
+        else if ck == lexer.TK_EOF { failSyntax(ctx, "Unterminated object type"); return TY_OBJECT }
+        adv(ctx, 1)
+      }
+      return TY_OBJECT
+    }
+    if k == lexer.TK_LBRACK {
+      adv(ctx, 1)
+      d = 1
+      while ctx.st[ST_POS] < ctx.ts.count && d > 0 {
+        ck = curKind(ctx)
+        if ck == lexer.TK_LBRACK { d += 1 }
+        else if ck == lexer.TK_RBRACK { d -= 1 }
+        else if ck == lexer.TK_EOF { failSyntax(ctx, "Unterminated tuple type"); return TY_ARRAY }
+        adv(ctx, 1)
+      }
+      return TY_ARRAY
+    }
+    if k == lexer.TK_LT {
+      skipBalancedAngles(ctx)
+      return parsePrimaryType(ctx, ownerNode)
+    }
+    if k == lexer.TK_STR || k == lexer.TK_TMPL_NO_SUB { adv(ctx, 1); return TY_STRING }
+    if k == lexer.TK_NUM { adv(ctx, 1); return TY_NUMBER }
+    if k == lexer.TK_MINUS && peekKind(ctx, 1) == lexer.TK_NUM { adv(ctx, 2); return TY_NUMBER }
+    if k == lexer.TK_TRUE || k == lexer.TK_FALSE { adv(ctx, 1); return TY_BOOLEAN }
+    if k == lexer.TK_NULL { adv(ctx, 1); return TY_NULL }
+    if k == lexer.TK_VOID { adv(ctx, 1); return TY_VOID }
+
+    if k == lexer.TK_IDENT {
+      tokIdx = ctx.st[ST_POS]
+      adv(ctx, 1)
+      while curKind(ctx) == lexer.TK_DOT && isPropNameTok(peekKind(ctx, 1)) {
+        adv(ctx, 2)
+      }
+      if curKind(ctx) == lexer.TK_LT {
+        skipBalancedAngles(ctx)
+      }
+      if ctx.ts.textIs(tokIdx, "number") { return TY_NUMBER }
+      if ctx.ts.textIs(tokIdx, "string") { return TY_STRING }
+      if ctx.ts.textIs(tokIdx, "boolean") { return TY_BOOLEAN }
+      if ctx.ts.textIs(tokIdx, "undefined") { return TY_UNDEFINED }
+      if ctx.ts.textIs(tokIdx, "never") { return TY_NEVER }
+      if ctx.ts.textIs(tokIdx, "unknown") { return TY_UNKNOWN }
+      if ctx.ts.textIs(tokIdx, "any") { return TY_ANY }
+      if ctx.ts.textIs(tokIdx, "object") { return TY_OBJECT }
+      addTokenName(ctx, tokIdx)
+      return TY_NAMED
+    }
+
+    failSyntax(ctx, "Expected type annotation")
+    return TY_ANY
+  }
+
+  // ==========================================================================
+  // Expressions
+  // ==========================================================================
+  fn checkForbiddenIdent(ctx: ParseCtx, tokIdx: int): bool {
+    if ctx.ts.textIs(tokIdx, "eval") {
+      failForbidden(ctx, "'eval' is forbidden in Exocomp")
+      return true
+    }
+    if ctx.ts.textIs(tokIdx, "Function") || ctx.ts.textIs(tokIdx, "AsyncFunction") || ctx.ts.textIs(tokIdx, "GeneratorFunction") {
+      failForbidden(ctx, "'Function' constructor is forbidden in Exocomp")
+      return true
+    }
+    return false
+  }
+
+  fn parseExpr(ctx: ParseCtx): int {
+    first = parseAssign(ctx)
+    if curKind(ctx) != lexer.TK_COMMA { return first }
+    items = u32[](cap: 4)
+    items.push(first)
+    while curKind(ctx) == lexer.TK_COMMA {
+      adv(ctx, 1)
+      items.push(parseAssign(ctx))
+    }
+    off = appendChildren(ctx, items)
+    return addNode(ctx, NK_SEQ, off, items.len, 0, 0, ctx.line[first], ctx.col[first])
+  }
+
+  pure fn isAssignOp(k: int): bool {
+    return k >= lexer.TK_ASSIGN && k <= lexer.TK_QQEQ
+  }
+
+  pure fn looksLikeArrow(ctx: ParseCtx): bool {
+    k = curKind(ctx)
+    if k == lexer.TK_IDENT && peekKind(ctx, 1) == lexer.TK_ARROW {
+      return true
+    }
+    if k != lexer.TK_LPAREN { return false }
+    p = ctx.st[ST_POS] + 1
+    depth = 1
+    while p < ctx.ts.count && depth > 0 {
+      pk = ctx.ts.kind[p]
+      if pk == lexer.TK_LPAREN { depth += 1 }
+      else if pk == lexer.TK_RPAREN { depth -= 1 }
+      else if pk == lexer.TK_EOF { return false }
+      p += 1
+    }
+    if depth != 0 { return false }
+    if p < ctx.ts.count && ctx.ts.kind[p] == lexer.TK_ARROW {
+      return true
+    }
+    if p < ctx.ts.count && ctx.ts.kind[p] == lexer.TK_COLON {
+      p += 1
+      d = 0
+      while p < ctx.ts.count {
+        pk = ctx.ts.kind[p]
+        if pk == lexer.TK_LPAREN || pk == lexer.TK_LBRACK || pk == lexer.TK_LBRACE { d += 1 }
+        else if pk == lexer.TK_RPAREN || pk == lexer.TK_RBRACK || pk == lexer.TK_RBRACE {
+          if d == 0 { return false }
+          d -= 1
+        } else if d == 0 && pk == lexer.TK_ARROW {
+          return true
+        } else if d == 0 && (pk == lexer.TK_SEMI || pk == lexer.TK_EOF || pk == lexer.TK_COMMA) {
+          return false
+        }
+        p += 1
+      }
+    }
+    return false
+  }
+
+  fn parseArrowFn(ctx: ParseCtx): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    params = u32[](cap: 4)
+    if curKind(ctx) == lexer.TK_IDENT {
+      if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+      nm = addTokenName(ctx, ctx.st[ST_POS])
+      adv(ctx, 1)
+      pNode = addNode(ctx, NK_PARAM, nm, NO_NODE, 0, 0, ln, cl)
+      params.push(pNode)
+    } else {
+      expect(ctx, lexer.TK_LPAREN, "Expected '('")
+      while curKind(ctx) != lexer.TK_RPAREN && curKind(ctx) != lexer.TK_EOF {
+        pNode = parseParam(ctx)
+        params.push(pNode)
+        if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+      }
+      expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+      if curKind(ctx) == lexer.TK_COLON {
+        adv(ctx, 1)
+        parseTypeExpr(ctx, NO_NODE)
+      }
+    }
+    expect(ctx, lexer.TK_ARROW, "Expected '=>'")
+    pOff = appendChildren(ctx, params)
+    if curKind(ctx) == lexer.TK_LBRACE {
+      body = parseBlock(ctx)
+      return addNode(ctx, NK_ARROW_FN, pOff, params.len, body, 0, ln, cl)
+    }
+    exprBody = parseAssign(ctx)
+    return addNode(ctx, NK_ARROW_FN, pOff, params.len, exprBody, 1, ln, cl)
+  }
+
+  fn parseAssign(ctx: ParseCtx): int {
+    if ctx.st[ST_ERR_KIND] != ERR_NONE { return NO_NODE }
+    if curKind(ctx) == lexer.TK_YIELD {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      isDel = 0
+      arg = NO_NODE
+      if curKind(ctx) == lexer.TK_STAR && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 {
+        isDel = 1
+        adv(ctx, 1)
+        arg = parseAssign(ctx)
+      } else {
+        nk = curKind(ctx)
+        if nk != lexer.TK_SEMI && nk != lexer.TK_RBRACE && nk != lexer.TK_RPAREN && nk != lexer.TK_RBRACK && nk != lexer.TK_COMMA && nk != lexer.TK_COLON && nk != lexer.TK_EOF && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 {
+          arg = parseAssign(ctx)
+        }
+      }
+      return addNode(ctx, NK_YIELD, arg, isDel, 0, 0, ln, cl)
+    }
+    if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "async") && ctx.st[ST_POS] + 1 < ctx.ts.count && ctx.ts.hadNewline[ctx.st[ST_POS] + 1] == 0 {
+      savePos = ctx.st[ST_POS]
+      adv(ctx, 1)
+      if curKind(ctx) == lexer.TK_LT && peekKind(ctx, 1) == lexer.TK_IDENT {
+        skipBalancedAngles(ctx)
+      }
+      if ctx.st[ST_ERR_KIND] == ERR_NONE && looksLikeArrow(ctx) {
+        fnN = parseArrowFn(ctx)
+        if fnN != NO_NODE { ctx.flags[fnN] = ctx.flags[fnN].or(NF_ASYNC) }
+        return fnN
+      }
+      ctx.st[ST_POS] = savePos
+      ctx.st[ST_ERR_KIND] = ERR_NONE
+    }
+    if looksLikeArrow(ctx) {
+      return parseArrowFn(ctx)
+    }
+    if curKind(ctx) == lexer.TK_LT && peekKind(ctx, 1) == lexer.TK_IDENT {
+      savePos = ctx.st[ST_POS]
+      skipBalancedAngles(ctx)
+      if ctx.st[ST_ERR_KIND] == ERR_NONE && looksLikeArrow(ctx) {
+        return parseArrowFn(ctx)
+      }
+      ctx.st[ST_POS] = savePos
+      ctx.st[ST_ERR_KIND] = ERR_NONE
+    }
+
+    lhs = parseConditional(ctx)
+    k = curKind(ctx)
+    if isAssignOp(k) {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      rhs = parseAssign(ctx)
+      // Security invariant (SPEC 2.4): reject obj.__proto__ = ... at compile time!
+      if lhs != NO_NODE && ctx.kind[lhs] == NK_MEMBER {
+        isComp = ctx.c[lhs]
+        if isComp == 0 && ctxNameIs(ctx, ctx.b[lhs], "__proto__") {
+          failForbidden(ctx, "'__proto__' mutation is forbidden in Exocomp")
+          return NO_NODE
+        }
+        if isComp == 1 && ctx.kind[ctx.b[lhs]] == NK_STR_LIT && ctxNameIs(ctx, ctx.a[ctx.b[lhs]], "__proto__") {
+          failForbidden(ctx, "'__proto__' mutation is forbidden in Exocomp")
+          return NO_NODE
+        }
+      }
+      return addNode(ctx, NK_ASSIGN, k, lhs, rhs, 0, ln, cl)
+    }
+    return lhs
+  }
+
+  fn parseConditional(ctx: ParseCtx): int {
+    cond = parseNullish(ctx)
+    if curKind(ctx) == lexer.TK_QUESTION {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      thenE = parseAssign(ctx)
+      expect(ctx, lexer.TK_COLON, "Expected ':' in conditional expression")
+      elseE = parseAssign(ctx)
+      return addNode(ctx, NK_COND, cond, thenE, elseE, 0, ln, cl)
+    }
+    return cond
+  }
+
+  fn parseNullish(ctx: ParseCtx): int {
+    lhs = parseLogicalOr(ctx)
+    while curKind(ctx) == lexer.TK_QQ {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      rhs = parseLogicalOr(ctx)
+      lhs = addNode(ctx, NK_LOGICAL, lexer.TK_QQ, lhs, rhs, 0, ln, cl)
+    }
+    return lhs
+  }
+
+  fn parseLogicalOr(ctx: ParseCtx): int {
+    lhs = parseLogicalAnd(ctx)
+    while curKind(ctx) == lexer.TK_OR {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      rhs = parseLogicalAnd(ctx)
+      lhs = addNode(ctx, NK_LOGICAL, lexer.TK_OR, lhs, rhs, 0, ln, cl)
+    }
+    return lhs
+  }
+
+  fn parseLogicalAnd(ctx: ParseCtx): int {
+    lhs = parseBitOr(ctx)
+    while curKind(ctx) == lexer.TK_AND {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      rhs = parseBitOr(ctx)
+      lhs = addNode(ctx, NK_LOGICAL, lexer.TK_AND, lhs, rhs, 0, ln, cl)
+    }
+    return lhs
+  }
+
+  fn parseBitOr(ctx: ParseCtx): int {
+    lhs = parseBitXor(ctx)
+    while curKind(ctx) == lexer.TK_PIPE {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      rhs = parseBitXor(ctx)
+      lhs = addNode(ctx, NK_BINARY, lexer.TK_PIPE, lhs, rhs, 0, ln, cl)
+    }
+    return lhs
+  }
+
+  fn parseBitXor(ctx: ParseCtx): int {
+    lhs = parseBitAnd(ctx)
+    while curKind(ctx) == lexer.TK_CARET {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      rhs = parseBitAnd(ctx)
+      lhs = addNode(ctx, NK_BINARY, lexer.TK_CARET, lhs, rhs, 0, ln, cl)
+    }
+    return lhs
+  }
+
+  fn parseBitAnd(ctx: ParseCtx): int {
+    lhs = parseEquality(ctx)
+    while curKind(ctx) == lexer.TK_AMP {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      rhs = parseEquality(ctx)
+      lhs = addNode(ctx, NK_BINARY, lexer.TK_AMP, lhs, rhs, 0, ln, cl)
+    }
+    return lhs
+  }
+
+  fn parseEquality(ctx: ParseCtx): int {
+    lhs = parseRelational(ctx)
+    while true {
+      k = curKind(ctx)
+      if k == lexer.TK_EQ || k == lexer.TK_NEQ || k == lexer.TK_EQEQ || k == lexer.TK_NEQEQ {
+        ln = ctx.ts.line[ctx.st[ST_POS]]
+        cl = ctx.ts.col[ctx.st[ST_POS]]
+        adv(ctx, 1)
+        rhs = parseRelational(ctx)
+        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
+      } else {
+        break
+      }
+    }
+    return lhs
+  }
+
+  fn parseRelational(ctx: ParseCtx): int {
+    lhs = parseShift(ctx)
+    while true {
+      k = curKind(ctx)
+      if k == lexer.TK_LT || k == lexer.TK_LE || k == lexer.TK_GT || k == lexer.TK_GE || k == lexer.TK_IN || k == lexer.TK_INSTANCEOF {
+        ln = ctx.ts.line[ctx.st[ST_POS]]
+        cl = ctx.ts.col[ctx.st[ST_POS]]
+        adv(ctx, 1)
+        rhs = parseShift(ctx)
+        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
+      } else if k == lexer.TK_IDENT && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 && (curTextIs(ctx, "as") || curTextIs(ctx, "satisfies")) {
+        adv(ctx, 1)
+        if curKind(ctx) == lexer.TK_CONST {
+          adv(ctx, 1)
+          recordType(ctx, lhs, TY_ANY, NO_NODE)
+        } else {
+          parseTypeExpr(ctx, lhs)
+        }
+      } else {
+        break
+      }
+    }
+    return lhs
+  }
+
+  fn parseShift(ctx: ParseCtx): int {
+    lhs = parseAdditive(ctx)
+    while true {
+      k = curKind(ctx)
+      if k == lexer.TK_SHL || k == lexer.TK_SHR || k == lexer.TK_USHR {
+        ln = ctx.ts.line[ctx.st[ST_POS]]
+        cl = ctx.ts.col[ctx.st[ST_POS]]
+        adv(ctx, 1)
+        rhs = parseAdditive(ctx)
+        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
+      } else {
+        break
+      }
+    }
+    return lhs
+  }
+
+  fn parseAdditive(ctx: ParseCtx): int {
+    lhs = parseMultiplicative(ctx)
+    while true {
+      k = curKind(ctx)
+      if k == lexer.TK_PLUS || k == lexer.TK_MINUS {
+        ln = ctx.ts.line[ctx.st[ST_POS]]
+        cl = ctx.ts.col[ctx.st[ST_POS]]
+        adv(ctx, 1)
+        rhs = parseMultiplicative(ctx)
+        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
+      } else {
+        break
+      }
+    }
+    return lhs
+  }
+
+  fn parseMultiplicative(ctx: ParseCtx): int {
+    lhs = parseExponent(ctx)
+    while true {
+      k = curKind(ctx)
+      if k == lexer.TK_STAR || k == lexer.TK_SLASH || k == lexer.TK_PERCENT {
+        ln = ctx.ts.line[ctx.st[ST_POS]]
+        cl = ctx.ts.col[ctx.st[ST_POS]]
+        adv(ctx, 1)
+        rhs = parseExponent(ctx)
+        lhs = addNode(ctx, NK_BINARY, k, lhs, rhs, 0, ln, cl)
+      } else {
+        break
+      }
+    }
+    return lhs
+  }
+
+  fn parseExponent(ctx: ParseCtx): int {
+    lhs = parseUnary(ctx)
+    if curKind(ctx) == lexer.TK_STARSTAR {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      rhs = parseExponent(ctx)
+      return addNode(ctx, NK_BINARY, lexer.TK_STARSTAR, lhs, rhs, 0, ln, cl)
+    }
+    return lhs
+  }
+
+  fn parseUnary(ctx: ParseCtx): int {
+    k = curKind(ctx)
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    if k == lexer.TK_AWAIT {
+      adv(ctx, 1)
+      opnd = parseUnary(ctx)
+      return addNode(ctx, NK_AWAIT, opnd, 0, 0, 0, ln, cl)
+    }
+    if k == lexer.TK_BANG || k == lexer.TK_TILDE || k == lexer.TK_PLUS || k == lexer.TK_MINUS || k == lexer.TK_TYPEOF || k == lexer.TK_VOID || k == lexer.TK_DELETE {
+      adv(ctx, 1)
+      opnd = parseUnary(ctx)
+      return addNode(ctx, NK_UNARY, k, opnd, 0, 0, ln, cl)
+    }
+    if k == lexer.TK_PLUSPLUS || k == lexer.TK_MINUSMINUS {
+      adv(ctx, 1)
+      opnd = parseUnary(ctx)
+      return addNode(ctx, NK_UPDATE, k, opnd, 1, 0, ln, cl)
+    }
+    return parsePostfix(ctx)
+  }
+
+  fn parsePostfix(ctx: ParseCtx): int {
+    expr = parseCallAndMember(ctx, true)
+    while curKind(ctx) == lexer.TK_BANG && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 {
+      adv(ctx, 1)
+    }
+    k = curKind(ctx)
+    if (k == lexer.TK_PLUSPLUS || k == lexer.TK_MINUSMINUS) && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      return addNode(ctx, NK_UPDATE, k, expr, 0, 0, ln, cl)
+    }
+    return expr
+  }
+
+  fn parseArgList(ctx: ParseCtx): u32[] {
+    args = u32[](cap: 4)
+    expect(ctx, lexer.TK_LPAREN, "Expected '('")
+    while curKind(ctx) != lexer.TK_RPAREN && curKind(ctx) != lexer.TK_EOF {
+      if curKind(ctx) == lexer.TK_DOTDOTDOT {
+        ln = ctx.ts.line[ctx.st[ST_POS]]
+        cl = ctx.ts.col[ctx.st[ST_POS]]
+        adv(ctx, 1)
+        sp = parseAssign(ctx)
+        args.push(addNode(ctx, NK_SPREAD, sp, 0, 0, 0, ln, cl))
+      } else {
+        args.push(parseAssign(ctx))
+      }
+      if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+    }
+    expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+    return args
+  }
+
+  fn parseCallAndMember(ctx: ParseCtx, allowCalls: bool): int {
+    if curKind(ctx) == lexer.TK_NEW {
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      adv(ctx, 1)
+      callee = parseCallAndMember(ctx, false)
+      if curKind(ctx) == lexer.TK_LT {
+        saveP = ctx.st[ST_POS]
+        skipBalancedAngles(ctx)
+        if curKind(ctx) != lexer.TK_LPAREN {
+          ctx.st[ST_POS] = saveP
+          ctx.st[ST_ERR_KIND] = ERR_NONE
+        }
+      }
+      args = u32[](cap: 4)
+      if curKind(ctx) == lexer.TK_LPAREN {
+        args = parseArgList(ctx)
+      }
+      off = appendChildren(ctx, args)
+      expr = addNode(ctx, NK_NEW, callee, off, args.len, 0, ln, cl)
+      return parseCallAndMemberTail(ctx, expr, allowCalls)
+    }
+    expr = parsePrimary(ctx)
+    return parseCallAndMemberTail(ctx, expr, allowCalls)
+  }
+
+  fn parseCallAndMemberTail(ctx: ParseCtx, exprIn: int, allowCalls: bool): int {
+    expr = exprIn
+    while ctx.st[ST_ERR_KIND] == ERR_NONE {
+      k = curKind(ctx)
+      ln = ctx.ts.line[ctx.st[ST_POS]]
+      cl = ctx.ts.col[ctx.st[ST_POS]]
+      if k == lexer.TK_DOT {
+        adv(ctx, 1)
+        if !isPropNameTok(curKind(ctx)) {
+          failSyntax(ctx, "Expected property name after '.'")
+          return expr
+        }
+        if expr != NO_NODE && ctx.kind[expr] == NK_IDENT && ctxNameIs(ctx, ctx.a[expr], "arguments") {
+          if curTextIs(ctx, "callee") || curTextIs(ctx, "caller") {
+            failForbidden(ctx, "'arguments.callee'/'caller' is forbidden in Exocomp")
+            return NO_NODE
+          }
+        }
+        propId = addTokenName(ctx, ctx.st[ST_POS])
+        adv(ctx, 1)
+        expr = addNode(ctx, NK_MEMBER, expr, propId, 0, 0, ln, cl)
+      } else if k == lexer.TK_QDOT {
+        adv(ctx, 1)
+        if curKind(ctx) == lexer.TK_LBRACK {
+          adv(ctx, 1)
+          idxE = parseExpr(ctx)
+          expect(ctx, lexer.TK_RBRACK, "Expected ']'")
+          expr = addNode(ctx, NK_MEMBER, expr, idxE, 1, 1, ln, cl)
+        } else if allowCalls && curKind(ctx) == lexer.TK_LPAREN {
+          args = parseArgList(ctx)
+          off = appendChildren(ctx, args)
+          expr = addNode(ctx, NK_CALL, expr, off, args.len, 1, ln, cl)
+        } else if isPropNameTok(curKind(ctx)) {
+          propId = addTokenName(ctx, ctx.st[ST_POS])
+          adv(ctx, 1)
+          expr = addNode(ctx, NK_MEMBER, expr, propId, 0, 1, ln, cl)
+        } else {
+          failSyntax(ctx, "Expected property, '[', or '(' after '?.'")
+          return expr
+        }
+      } else if k == lexer.TK_LBRACK {
+        adv(ctx, 1)
+        idxE = parseExpr(ctx)
+        expect(ctx, lexer.TK_RBRACK, "Expected ']'")
+        expr = addNode(ctx, NK_MEMBER, expr, idxE, 1, 0, ln, cl)
+      } else if allowCalls && k == lexer.TK_LPAREN {
+        args = parseArgList(ctx)
+        off = appendChildren(ctx, args)
+        expr = addNode(ctx, NK_CALL, expr, off, args.len, 0, ln, cl)
+      } else if allowCalls && k == lexer.TK_LT {
+        saveP = ctx.st[ST_POS]
+        skipBalancedAngles(ctx)
+        if ctx.st[ST_ERR_KIND] == ERR_NONE && curKind(ctx) == lexer.TK_LPAREN {
+          args = parseArgList(ctx)
+          off = appendChildren(ctx, args)
+          expr = addNode(ctx, NK_CALL, expr, off, args.len, 0, ln, cl)
+        } else {
+          ctx.st[ST_POS] = saveP
+          ctx.st[ST_ERR_KIND] = ERR_NONE
+          break
+        }
+      } else {
+        break
+      }
+    }
+    return expr
+  }
+
+  fn parsePrimary(ctx: ParseCtx): int {
+    if ctx.st[ST_DEPTH] > 128 { failSyntax(ctx, "Expression nesting too deep"); return NO_NODE }
+    ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
+    k = curKind(ctx)
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    res = NO_NODE
+
+    if k == lexer.TK_NUM {
+      ex = ctx.ts.extra[ctx.st[ST_POS]]
+      ni = addNumHalves(ctx, ctx.ts.numHi[ex], ctx.ts.numLo[ex])
+      adv(ctx, 1)
+      res = addNode(ctx, NK_NUM_LIT, ni, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_REGEX {
+      si = ctx.ts.extra[ctx.st[ST_POS]]
+      sOff = ctx.ts.strOff[si]
+      sLen = ctx.ts.strLen[si]
+      sepIdx = sLen
+      for j in 0..sLen {
+        if ctx.ts.strBytes[sOff + j] == 0 { sepIdx = j; break }
+      }
+      patId = ctx.st[ST_NAMES]
+      pOff = ctx.nameBytes.len
+      for j in 0..sepIdx { ctx.nameBytes.push(ctx.ts.strBytes[sOff + j]) }
+      ctx.nameOff.push(pOff)
+      ctx.nameLen.push(sepIdx)
+      ctx.st[ST_NAMES] = patId + 1
+      flgId = ctx.st[ST_NAMES]
+      fOff = ctx.nameBytes.len
+      fLen = 0
+      if sepIdx + 1 < sLen {
+        for j in (sepIdx + 1)..sLen {
+          ctx.nameBytes.push(ctx.ts.strBytes[sOff + j])
+          fLen += 1
+        }
+      }
+      ctx.nameOff.push(fOff)
+      ctx.nameLen.push(fLen)
+      ctx.st[ST_NAMES] = flgId + 1
+      adv(ctx, 1)
+      res = addNode(ctx, NK_REGEX_LIT, patId, flgId, 0, 0, ln, cl)
+    } else if k == lexer.TK_STR || k == lexer.TK_TMPL_NO_SUB {
+      sid = addDecodedStr(ctx, ctx.st[ST_POS])
+      adv(ctx, 1)
+      res = addNode(ctx, NK_STR_LIT, sid, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_TMPL_HEAD {
+      parts = u32[](cap: 8)
+      headId = addDecodedStr(ctx, ctx.st[ST_POS])
+      parts.push(addNode(ctx, NK_STR_LIT, headId, 0, 0, 0, ln, cl))
+      adv(ctx, 1)
+      while true {
+        parts.push(parseExpr(ctx))
+        tk = curKind(ctx)
+        if tk == lexer.TK_TMPL_MID {
+          midId = addDecodedStr(ctx, ctx.st[ST_POS])
+          parts.push(addNode(ctx, NK_STR_LIT, midId, 0, 0, 0, ctx.ts.line[ctx.st[ST_POS]], ctx.ts.col[ctx.st[ST_POS]]))
+          adv(ctx, 1)
+        } else if tk == lexer.TK_TMPL_TAIL {
+          tailId = addDecodedStr(ctx, ctx.st[ST_POS])
+          parts.push(addNode(ctx, NK_STR_LIT, tailId, 0, 0, 0, ctx.ts.line[ctx.st[ST_POS]], ctx.ts.col[ctx.st[ST_POS]]))
+          adv(ctx, 1)
+          break
+        } else {
+          failSyntax(ctx, "Expected template literal continuation")
+          break
+        }
+      }
+      off = appendChildren(ctx, parts)
+      res = addNode(ctx, NK_TEMPLATE, off, parts.len, 0, 0, ln, cl)
+    } else if k == lexer.TK_TRUE {
+      adv(ctx, 1)
+      res = addNode(ctx, NK_BOOL_LIT, 1, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_FALSE {
+      adv(ctx, 1)
+      res = addNode(ctx, NK_BOOL_LIT, 0, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_NULL {
+      adv(ctx, 1)
+      res = addNode(ctx, NK_NULL_LIT, 0, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_THIS {
+      adv(ctx, 1)
+      res = addNode(ctx, NK_THIS, 0, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_SUPER {
+      adv(ctx, 1)
+      res = addNode(ctx, NK_SUPER, 0, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_IMPORT {
+      failForbidden(ctx, "Dynamic import() is forbidden in Exocomp")
+      ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+      return NO_NODE
+    } else if k == lexer.TK_IDENT && curTextIs(ctx, "async") && peekKind(ctx, 1) == lexer.TK_FUNCTION && ctx.ts.hadNewline[ctx.st[ST_POS] + 1] == 0 {
+      adv(ctx, 1)
+      res = parseFunction(ctx, false, true)
+    } else if k == lexer.TK_IDENT {
+      if checkForbiddenIdent(ctx, ctx.st[ST_POS]) {
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        return NO_NODE
+      }
+      nid = addTokenName(ctx, ctx.st[ST_POS])
+      adv(ctx, 1)
+      res = addNode(ctx, NK_IDENT, nid, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_LPAREN {
+      adv(ctx, 1)
+      res = parseExpr(ctx)
+      expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+    } else if k == lexer.TK_LBRACK {
+      adv(ctx, 1)
+      elems = u32[](cap: 8)
+      while curKind(ctx) != lexer.TK_RBRACK && curKind(ctx) != lexer.TK_EOF {
+        if curKind(ctx) == lexer.TK_COMMA {
+          elems.push(NO_NODE)
+          adv(ctx, 1)
+          continue
+        }
+        if curKind(ctx) == lexer.TK_DOTDOTDOT {
+          sln = ctx.ts.line[ctx.st[ST_POS]]
+          scl = ctx.ts.col[ctx.st[ST_POS]]
+          adv(ctx, 1)
+          elems.push(addNode(ctx, NK_SPREAD, parseAssign(ctx), 0, 0, 0, sln, scl))
+        } else {
+          elems.push(parseAssign(ctx))
+        }
+        if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+      }
+      expect(ctx, lexer.TK_RBRACK, "Expected ']'")
+      off = appendChildren(ctx, elems)
+      res = addNode(ctx, NK_ARRAY_LIT, off, elems.len, 0, 0, ln, cl)
+    } else if k == lexer.TK_LBRACE {
+      res = parseObjectLit(ctx)
+    } else if k == lexer.TK_FUNCTION {
+      res = parseFunction(ctx, false, false)
+    } else {
+      failSyntax(ctx, "Unexpected token in expression")
+    }
+
+    ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+    return res
+  }
+
+  fn parseObjectLit(ctx: ParseCtx): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    expect(ctx, lexer.TK_LBRACE, "Expected '{'")
+    props = u32[](cap: 8)
+    while curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF {
+      pln = ctx.ts.line[ctx.st[ST_POS]]
+      pcl = ctx.ts.col[ctx.st[ST_POS]]
+      if curKind(ctx) == lexer.TK_DOTDOTDOT {
+        adv(ctx, 1)
+        sp = parseAssign(ctx)
+        props.push(addNode(ctx, NK_SPREAD, sp, 0, 0, 0, pln, pcl))
+      } else if curKind(ctx) == lexer.TK_LBRACK {
+        adv(ctx, 1)
+        keyE = parseAssign(ctx)
+        expect(ctx, lexer.TK_RBRACK, "Expected ']'")
+        if curKind(ctx) == lexer.TK_LPAREN {
+          mFn = parseMethodTail(ctx, NO_NODE, pln, pcl)
+          props.push(addNode(ctx, NK_PROP_INIT, NO_NODE, keyE, mFn, 1, pln, pcl))
+        } else {
+          expect(ctx, lexer.TK_COLON, "Expected ':'")
+          valE = parseAssign(ctx)
+          props.push(addNode(ctx, NK_PROP_INIT, NO_NODE, keyE, valE, 1, pln, pcl))
+        }
+      } else if curKind(ctx) == lexer.TK_STR {
+        keyId = addDecodedStr(ctx, ctx.st[ST_POS])
+        adv(ctx, 1)
+        expect(ctx, lexer.TK_COLON, "Expected ':'")
+        valE = parseAssign(ctx)
+        props.push(addNode(ctx, NK_PROP_INIT, keyId, NO_NODE, valE, 0, pln, pcl))
+      } else if curKind(ctx) == lexer.TK_NUM {
+        keyId = addTokenName(ctx, ctx.st[ST_POS])
+        adv(ctx, 1)
+        expect(ctx, lexer.TK_COLON, "Expected ':'")
+        valE = parseAssign(ctx)
+        props.push(addNode(ctx, NK_PROP_INIT, keyId, NO_NODE, valE, 0, pln, pcl))
+      } else if isPropNameTok(curKind(ctx)) {
+        isGet = false
+        isSet = false
+        isAsyncM = false
+        isGenM = false
+        if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "get") && (isPropNameTok(peekKind(ctx, 1)) || peekKind(ctx, 1) == lexer.TK_LBRACK) {
+          isGet = true
+          adv(ctx, 1)
+        } else if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "set") && (isPropNameTok(peekKind(ctx, 1)) || peekKind(ctx, 1) == lexer.TK_LBRACK) {
+          isSet = true
+          adv(ctx, 1)
+        } else if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "async") && (isPropNameTok(peekKind(ctx, 1)) || peekKind(ctx, 1) == lexer.TK_STAR || peekKind(ctx, 1) == lexer.TK_LBRACK) {
+          isAsyncM = true
+          adv(ctx, 1)
+          if curKind(ctx) == lexer.TK_STAR { isGenM = true; adv(ctx, 1) }
+        }
+        keyTok = ctx.st[ST_POS]
+        keyId = addTokenName(ctx, keyTok)
+        adv(ctx, 1)
+        if !isGet && !isSet && !isAsyncM && curKind(ctx) == lexer.TK_COLON {
+          adv(ctx, 1)
+          if ctx.ts.textIs(keyTok, "__proto__") {
+            failForbidden(ctx, "'__proto__' mutation is forbidden in Exocomp")
+            return NO_NODE
+          }
+          valE = parseAssign(ctx)
+          props.push(addNode(ctx, NK_PROP_INIT, keyId, NO_NODE, valE, 0, pln, pcl))
+        } else if curKind(ctx) == lexer.TK_LPAREN || curKind(ctx) == lexer.TK_LT {
+          if curKind(ctx) == lexer.TK_LT { skipBalancedAngles(ctx) }
+          mFn = parseMethodTail(ctx, keyId, pln, pcl)
+          if isAsyncM { ctx.flags[mFn] = ctx.flags[mFn].or(NF_ASYNC) }
+          if isGenM { ctx.flags[mFn] = ctx.flags[mFn].or(NF_GEN) }
+          pNode = addNode(ctx, NK_PROP_INIT, keyId, NO_NODE, mFn, 0, pln, pcl)
+          if isGet { ctx.flags[pNode] = NF_GETTER }
+          else if isSet { ctx.flags[pNode] = NF_SETTER }
+          props.push(pNode)
+        } else {
+          if checkForbiddenIdent(ctx, keyTok) { return NO_NODE }
+          valE = addNode(ctx, NK_IDENT, keyId, 0, 0, 0, pln, pcl)
+          props.push(addNode(ctx, NK_PROP_INIT, keyId, NO_NODE, valE, 0, pln, pcl))
+        }
+      } else if curKind(ctx) == lexer.TK_STAR {
+        adv(ctx, 1)
+        keyTok = ctx.st[ST_POS]
+        keyId = addTokenName(ctx, keyTok)
+        adv(ctx, 1)
+        if curKind(ctx) == lexer.TK_LT { skipBalancedAngles(ctx) }
+        mFn = parseMethodTail(ctx, keyId, pln, pcl)
+        ctx.flags[mFn] = ctx.flags[mFn].or(NF_GEN)
+        props.push(addNode(ctx, NK_PROP_INIT, keyId, NO_NODE, mFn, 0, pln, pcl))
+      } else {
+        failSyntax(ctx, "Expected property name in object literal")
+        break
+      }
+      if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+    }
+    expect(ctx, lexer.TK_RBRACE, "Expected '}'")
+    off = appendChildren(ctx, props)
+    return addNode(ctx, NK_OBJECT_LIT, off, props.len, 0, 0, ln, cl)
+  }
+
+  fn parseParam(ctx: ParseCtx): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    while curKind(ctx) == lexer.TK_IDENT && (curTextIs(ctx, "public") || curTextIs(ctx, "private") || curTextIs(ctx, "protected") || curTextIs(ctx, "readonly")) {
+      adv(ctx, 1)
+    }
+    isRest = 0
+    if curKind(ctx) == lexer.TK_DOTDOTDOT {
+      isRest = 1
+      adv(ctx, 1)
+    }
+    if curKind(ctx) != lexer.TK_IDENT {
+      failSyntax(ctx, "Expected parameter name")
+      return NO_NODE
+    }
+    if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+    nm = addTokenName(ctx, ctx.st[ST_POS])
+    adv(ctx, 1)
+    if curKind(ctx) == lexer.TK_QUESTION { adv(ctx, 1) }
+    pNode = addNode(ctx, NK_PARAM, nm, NO_NODE, isRest, 0, ln, cl)
+    if curKind(ctx) == lexer.TK_COLON {
+      adv(ctx, 1)
+      parseTypeExpr(ctx, pNode)
+    }
+    if curKind(ctx) == lexer.TK_ASSIGN {
+      adv(ctx, 1)
+      defVal = parseAssign(ctx)
+      ctx.b[pNode] = defVal
+    }
+    return pNode
+  }
+
+  fn parseMethodTail(ctx: ParseCtx, nameId: int, ln: int, cl: int): int {
+    params = u32[](cap: 4)
+    expect(ctx, lexer.TK_LPAREN, "Expected '('")
+    while curKind(ctx) != lexer.TK_RPAREN && curKind(ctx) != lexer.TK_EOF {
+      params.push(parseParam(ctx))
+      if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+    }
+    expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+    if curKind(ctx) == lexer.TK_COLON {
+      adv(ctx, 1)
+      parseTypeExpr(ctx, NO_NODE)
+    }
+    body = parseBlock(ctx)
+    pOff = appendChildren(ctx, params)
+    return addNode(ctx, NK_FUNC_EXPR, nameId, pOff, params.len, body, ln, cl)
+  }
+
+  fn parseFunction(ctx: ParseCtx, isDecl: bool, isAsync: bool): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    expect(ctx, lexer.TK_FUNCTION, "Expected 'function'")
+    isGen = false
+    if curKind(ctx) == lexer.TK_STAR {
+      isGen = true
+      adv(ctx, 1)
+    }
+    nameId = NO_NODE
+    if curKind(ctx) == lexer.TK_IDENT {
+      if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+      nameId = addTokenName(ctx, ctx.st[ST_POS])
+      adv(ctx, 1)
+    } else if isDecl {
+      failSyntax(ctx, "Function declaration requires a name")
+      return NO_NODE
+    }
+    if curKind(ctx) == lexer.TK_LT {
+      skipBalancedAngles(ctx)
+    }
+    params = u32[](cap: 4)
+    expect(ctx, lexer.TK_LPAREN, "Expected '('")
+    while curKind(ctx) != lexer.TK_RPAREN && curKind(ctx) != lexer.TK_EOF {
+      params.push(parseParam(ctx))
+      if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+    }
+    expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+    fnNode = addNode(ctx, isDecl ? NK_FUNC_DECL : NK_FUNC_EXPR, nameId, 0, params.len, NO_NODE, ln, cl)
+    fl = (isAsync ? NF_ASYNC : 0) + (isGen ? NF_GEN : 0)
+    ctx.flags[fnNode] = fl
+    if curKind(ctx) == lexer.TK_COLON {
+      adv(ctx, 1)
+      parseTypeExpr(ctx, fnNode)
+    }
+    pOff = appendChildren(ctx, params)
+    body = parseBlock(ctx)
+    ctx.b[fnNode] = pOff
+    ctx.d[fnNode] = body
+    return fnNode
+  }
+
+  // ==========================================================================
+  // Statements & TypeScript Declarations
+  // ==========================================================================
+  fn parseBlock(ctx: ParseCtx): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    expect(ctx, lexer.TK_LBRACE, "Expected '{'")
+    stmts = u32[](cap: 8)
+    while curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF && ctx.st[ST_ERR_KIND] == ERR_NONE {
+      st = parseStmt(ctx)
+      if st != NO_NODE { stmts.push(st) }
+    }
+    expect(ctx, lexer.TK_RBRACE, "Expected '}'")
+    off = appendChildren(ctx, stmts)
+    return addNode(ctx, NK_BLOCK, off, stmts.len, 0, 0, ln, cl)
+  }
+
+  fn parseVarDecl(ctx: ParseCtx, vKind: int, needSemi: bool): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    adv(ctx, 1)
+    decls = u32[](cap: 2)
+    while ctx.st[ST_ERR_KIND] == ERR_NONE {
+      dln = ctx.ts.line[ctx.st[ST_POS]]
+      dcl = ctx.ts.col[ctx.st[ST_POS]]
+      if curKind(ctx) == lexer.TK_LBRACK {
+        adv(ctx, 1)
+        patElems = u32[](cap: 4)
+        while curKind(ctx) != lexer.TK_RBRACK && curKind(ctx) != lexer.TK_EOF {
+          if curKind(ctx) == lexer.TK_COMMA {
+            patElems.push(NO_NODE)
+            adv(ctx, 1)
+            continue
+          }
+          if curKind(ctx) == lexer.TK_DOTDOTDOT {
+            adv(ctx, 1)
+            if curKind(ctx) != lexer.TK_IDENT { failSyntax(ctx, "Expected rest identifier"); break }
+            rn = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1)
+            patElems.push(addNode(ctx, NK_PARAM, rn, NO_NODE, 1, 0, dln, dcl))
+          } else if curKind(ctx) == lexer.TK_IDENT {
+            if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+            en = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1)
+            defE = NO_NODE
+            if curKind(ctx) == lexer.TK_ASSIGN { adv(ctx, 1); defE = parseAssign(ctx) }
+            patElems.push(addNode(ctx, NK_PARAM, en, defE, 0, 0, dln, dcl))
+          } else {
+            failSyntax(ctx, "Expected identifier in array pattern"); break
+          }
+          if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+        }
+        expect(ctx, lexer.TK_RBRACK, "Expected ']'")
+        pOff = appendChildren(ctx, patElems)
+        patNode = addNode(ctx, NK_ARRAY_PAT, pOff, patElems.len, 0, 0, dln, dcl)
+        if curKind(ctx) == lexer.TK_COLON { adv(ctx, 1); parseTypeExpr(ctx, patNode) }
+        expect(ctx, lexer.TK_ASSIGN, "Destructuring declaration requires initializer")
+        initE = parseAssign(ctx)
+        decls.push(addNode(ctx, NK_VAR_DECL, vKind, NO_NODE, initE, patNode, dln, dcl))
+      } else if curKind(ctx) == lexer.TK_LBRACE {
+        adv(ctx, 1)
+        patProps = u32[](cap: 4)
+        while curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF {
+          if !isPropNameTok(curKind(ctx)) { failSyntax(ctx, "Expected property name in object pattern"); break }
+          keyId = addTokenName(ctx, ctx.st[ST_POS])
+          localId = keyId
+          adv(ctx, 1)
+          if curKind(ctx) == lexer.TK_COLON {
+            adv(ctx, 1)
+            if curKind(ctx) != lexer.TK_IDENT { failSyntax(ctx, "Expected identifier after ':'"); break }
+            if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+            localId = addTokenName(ctx, ctx.st[ST_POS])
+            adv(ctx, 1)
+          }
+          defE = NO_NODE
+          if curKind(ctx) == lexer.TK_ASSIGN { adv(ctx, 1); defE = parseAssign(ctx) }
+          patProps.push(addNode(ctx, NK_PROP_INIT, keyId, localId, defE, 0, dln, dcl))
+          if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+        }
+        expect(ctx, lexer.TK_RBRACE, "Expected '}'")
+        pOff = appendChildren(ctx, patProps)
+        patNode = addNode(ctx, NK_OBJECT_PAT, pOff, patProps.len, 0, 0, dln, dcl)
+        if curKind(ctx) == lexer.TK_COLON { adv(ctx, 1); parseTypeExpr(ctx, patNode) }
+        expect(ctx, lexer.TK_ASSIGN, "Destructuring declaration requires initializer")
+        initE = parseAssign(ctx)
+        decls.push(addNode(ctx, NK_VAR_DECL, vKind, NO_NODE, initE, patNode, dln, dcl))
+      } else {
+        if curKind(ctx) != lexer.TK_IDENT {
+          failSyntax(ctx, "Expected variable name")
+          return NO_NODE
+        }
+        if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+        nm = addTokenName(ctx, ctx.st[ST_POS])
+        adv(ctx, 1)
+        if curKind(ctx) == lexer.TK_BANG { adv(ctx, 1) }
+        vNode = addNode(ctx, NK_VAR_DECL, vKind, nm, NO_NODE, NO_NODE, dln, dcl)
+        if curKind(ctx) == lexer.TK_COLON {
+          adv(ctx, 1)
+          parseTypeExpr(ctx, vNode)
+        }
+        if curKind(ctx) == lexer.TK_ASSIGN {
+          adv(ctx, 1)
+          initVal = parseAssign(ctx)
+          ctx.c[vNode] = initVal
+        } else if vKind == VAR_CONST {
+          failSyntax(ctx, "Missing initializer in const declaration")
+          return NO_NODE
+        }
+        decls.push(vNode)
+      }
+      if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+    }
+    if needSemi { consumeSemi(ctx) }
+    if decls.len == 1 { return decls[0] }
+    off = appendChildren(ctx, decls)
+    return addNode(ctx, NK_BLOCK, off, decls.len, 1, 0, ln, cl)
+  }
+
+  fn parseEnumDecl(ctx: ParseCtx): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    expect(ctx, lexer.TK_ENUM, "Expected 'enum'")
+    if curKind(ctx) != lexer.TK_IDENT {
+      failSyntax(ctx, "Expected enum name")
+      return NO_NODE
+    }
+    if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+    enumName = addTokenName(ctx, ctx.st[ST_POS])
+    adv(ctx, 1)
+    expect(ctx, lexer.TK_LBRACE, "Expected '{' in enum")
+    props = u32[](cap: 8)
+    nextVal = 0
+    while curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF {
+      mln = ctx.ts.line[ctx.st[ST_POS]]
+      mcl = ctx.ts.col[ctx.st[ST_POS]]
+      if !isPropNameTok(curKind(ctx)) {
+        failSyntax(ctx, "Expected enum member name")
+        break
+      }
+      mKey = addTokenName(ctx, ctx.st[ST_POS])
+      adv(ctx, 1)
+      valNode = NO_NODE
+      if curKind(ctx) == lexer.TK_ASSIGN {
+        adv(ctx, 1)
+        valNode = parseAssign(ctx)
+        if valNode != NO_NODE && ctx.kind[valNode] == NK_NUM_LIT {
+          ni0 = ctx.a[valNode]
+          nextVal = int(f64.fromHalves(ctx.numLo[ni0], ctx.numHi[ni0])) + 1
+        }
+      } else {
+        ni = addNum(ctx, nextVal + 0.0)
+        valNode = addNode(ctx, NK_NUM_LIT, ni, 0, 0, 0, mln, mcl)
+        nextVal += 1
+      }
+      props.push(addNode(ctx, NK_PROP_INIT, mKey, NO_NODE, valNode, 0, mln, mcl))
+      if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+    }
+    expect(ctx, lexer.TK_RBRACE, "Expected '}' after enum")
+    off = appendChildren(ctx, props)
+    return addNode(ctx, NK_ENUM_DECL, enumName, off, props.len, 0, ln, cl)
+  }
+
+  fn parseClassDecl(ctx: ParseCtx): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    expect(ctx, lexer.TK_CLASS, "Expected 'class'")
+    if curKind(ctx) != lexer.TK_IDENT {
+      failSyntax(ctx, "Expected class name")
+      return NO_NODE
+    }
+    if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+    className = addTokenName(ctx, ctx.st[ST_POS])
+    adv(ctx, 1)
+    if curKind(ctx) == lexer.TK_LT { skipBalancedAngles(ctx) }
+    superExpr = NO_NODE
+    if curKind(ctx) == lexer.TK_EXTENDS {
+      adv(ctx, 1)
+      superExpr = parseCallAndMember(ctx, false)
+      if curKind(ctx) == lexer.TK_LT { skipBalancedAngles(ctx) }
+    }
+    if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "implements") {
+      adv(ctx, 1)
+      while ctx.st[ST_POS] < ctx.ts.count && curKind(ctx) != lexer.TK_LBRACE && curKind(ctx) != lexer.TK_EOF {
+        adv(ctx, 1)
+      }
+    }
+    expect(ctx, lexer.TK_LBRACE, "Expected '{' in class body")
+    methods = u32[](cap: 8)
+    fieldInitStmts = u32[](cap: 4)
+    hasCtor = false
+    ctorMethodIdx = -1
+
+    while curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF && ctx.st[ST_ERR_KIND] == ERR_NONE {
+      if curKind(ctx) == lexer.TK_SEMI { adv(ctx, 1); continue }
+      mln = ctx.ts.line[ctx.st[ST_POS]]
+      mcl = ctx.ts.col[ctx.st[ST_POS]]
+      isStatic = false
+      isAsyncM = false
+      isGenM = false
+      isGet = false
+      isSet = false
+      while curKind(ctx) == lexer.TK_IDENT && (curTextIs(ctx, "public") || curTextIs(ctx, "private") || curTextIs(ctx, "protected") || curTextIs(ctx, "readonly") || curTextIs(ctx, "override") || curTextIs(ctx, "static") || curTextIs(ctx, "abstract") || curTextIs(ctx, "declare")) {
+        if curTextIs(ctx, "static") { isStatic = true }
+        adv(ctx, 1)
+      }
+      if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "async") && (isPropNameTok(peekKind(ctx, 1)) || peekKind(ctx, 1) == lexer.TK_STAR) {
+        isAsyncM = true
+        adv(ctx, 1)
+      }
+      if curKind(ctx) == lexer.TK_STAR {
+        isGenM = true
+        adv(ctx, 1)
+      }
+      if !isAsyncM && !isGenM && curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "get") && isPropNameTok(peekKind(ctx, 1)) {
+        isGet = true
+        adv(ctx, 1)
+      } else if !isAsyncM && !isGenM && curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "set") && isPropNameTok(peekKind(ctx, 1)) {
+        isSet = true
+        adv(ctx, 1)
+      }
+      if !isPropNameTok(curKind(ctx)) {
+        failSyntax(ctx, "Expected class member name")
+        break
+      }
+      mTok = ctx.st[ST_POS]
+      mName = addTokenName(ctx, mTok)
+      adv(ctx, 1)
+      if curKind(ctx) == lexer.TK_LT { skipBalancedAngles(ctx) }
+
+      if curKind(ctx) == lexer.TK_LPAREN {
+        isCtor = !isStatic && !isGet && !isSet && ctx.ts.textIs(mTok, "constructor")
+        params = u32[](cap: 4)
+        paramPropNames = u32[](cap: 4)
+        adv(ctx, 1)
+        while curKind(ctx) != lexer.TK_RPAREN && curKind(ctx) != lexer.TK_EOF {
+          pln = ctx.ts.line[ctx.st[ST_POS]]
+          pcl = ctx.ts.col[ctx.st[ST_POS]]
+          isParamProp = false
+          while curKind(ctx) == lexer.TK_IDENT && (curTextIs(ctx, "public") || curTextIs(ctx, "private") || curTextIs(ctx, "protected") || curTextIs(ctx, "readonly")) {
+            isParamProp = true
+            adv(ctx, 1)
+          }
+          isRest = 0
+          if curKind(ctx) == lexer.TK_DOTDOTDOT { isRest = 1; adv(ctx, 1) }
+          if curKind(ctx) != lexer.TK_IDENT { failSyntax(ctx, "Expected parameter name"); break }
+          pn = addTokenName(ctx, ctx.st[ST_POS])
+          adv(ctx, 1)
+          if curKind(ctx) == lexer.TK_QUESTION { adv(ctx, 1) }
+          pNode = addNode(ctx, NK_PARAM, pn, NO_NODE, isRest, 0, pln, pcl)
+          if curKind(ctx) == lexer.TK_COLON { adv(ctx, 1); parseTypeExpr(ctx, pNode) }
+          if curKind(ctx) == lexer.TK_ASSIGN { adv(ctx, 1); ctx.b[pNode] = parseAssign(ctx) }
+          params.push(pNode)
+          if isCtor && isParamProp {
+            paramPropNames.push(pn)
+          }
+          if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+        }
+        expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+        if curKind(ctx) == lexer.TK_COLON { adv(ctx, 1); parseTypeExpr(ctx, NO_NODE) }
+        body = parseBlock(ctx)
+
+        // Lower TS parameter properties: prepend `this.x = x;` to constructor body!
+        if isCtor && paramPropNames.len > 0 {
+          newStmts = u32[](cap: paramPropNames.len + ctx.b[body])
+          for pi in 0..paramPropNames.len {
+            pnm = paramPropNames[pi]
+            thisN = addNode(ctx, NK_THIS, 0, 0, 0, 0, mln, mcl)
+            memN = addNode(ctx, NK_MEMBER, thisN, pnm, 0, 0, mln, mcl)
+            idN = addNode(ctx, NK_IDENT, pnm, 0, 0, 0, mln, mcl)
+            asN = addNode(ctx, NK_ASSIGN, lexer.TK_ASSIGN, memN, idN, 0, mln, mcl)
+            newStmts.push(addNode(ctx, NK_EXPR_STMT, asN, 0, 0, 0, mln, mcl))
+          }
+          oldOff = ctx.a[body]
+          oldLen = ctx.b[body]
+          for si in 0..oldLen {
+            newStmts.push(ctx.children[oldOff + si])
+          }
+          nOff = appendChildren(ctx, newStmts)
+          ctx.a[body] = nOff
+          ctx.b[body] = newStmts.len
+        }
+
+        pOff = appendChildren(ctx, params)
+        mFn = addNode(ctx, NK_FUNC_EXPR, mName, pOff, params.len, body, mln, mcl)
+        if isAsyncM { ctx.flags[mFn] = ctx.flags[mFn].or(NF_ASYNC) }
+        if isGenM { ctx.flags[mFn] = ctx.flags[mFn].or(NF_GEN) }
+        if isCtor {
+          hasCtor = true
+          ctorMethodIdx = methods.len
+        }
+        pNode = addNode(ctx, NK_PROP_INIT, mName, NO_NODE, mFn, isCtor ? 1 : 0, mln, mcl)
+        mFlags = (isStatic ? NF_STATIC : 0) + (isGet ? NF_GETTER : 0) + (isSet ? NF_SETTER : 0)
+        ctx.flags[pNode] = mFlags
+        methods.push(pNode)
+      } else {
+        if curKind(ctx) == lexer.TK_QUESTION || curKind(ctx) == lexer.TK_BANG { adv(ctx, 1) }
+        if curKind(ctx) == lexer.TK_COLON { adv(ctx, 1); parseTypeExpr(ctx, NO_NODE) }
+        if curKind(ctx) == lexer.TK_ASSIGN {
+          adv(ctx, 1)
+          valE = parseAssign(ctx)
+          if isStatic {
+            pNode = addNode(ctx, NK_PROP_INIT, mName, NO_NODE, valE, 0, mln, mcl)
+            ctx.flags[pNode] = NF_STATIC
+            methods.push(pNode)
+          } else {
+            thisN = addNode(ctx, NK_THIS, 0, 0, 0, 0, mln, mcl)
+            memN = addNode(ctx, NK_MEMBER, thisN, mName, 0, 0, mln, mcl)
+            asN = addNode(ctx, NK_ASSIGN, lexer.TK_ASSIGN, memN, valE, 0, mln, mcl)
+            fieldInitStmts.push(addNode(ctx, NK_EXPR_STMT, asN, 0, 0, 0, mln, mcl))
+          }
+        }
+        consumeSemi(ctx)
+      }
+    }
+    expect(ctx, lexer.TK_RBRACE, "Expected '}' after class body")
+
+    if fieldInitStmts.len > 0 {
+      if hasCtor {
+        cProp = methods[ctorMethodIdx]
+        cFn = ctx.c[cProp]
+        cBody = ctx.d[cFn]
+        oldOff = ctx.a[cBody]
+        oldLen = ctx.b[cBody]
+        merged = u32[](cap: fieldInitStmts.len + oldLen)
+        for fi in 0..fieldInitStmts.len { merged.push(fieldInitStmts[fi]) }
+        for si in 0..oldLen { merged.push(ctx.children[oldOff + si]) }
+        mOff = appendChildren(ctx, merged)
+        ctx.a[cBody] = mOff
+        ctx.b[cBody] = merged.len
+      } else {
+        fOff = appendChildren(ctx, fieldInitStmts)
+        cBody = addNode(ctx, NK_BLOCK, fOff, fieldInitStmts.len, 0, 0, ln, cl)
+        cName = addNameStr(ctx, "constructor")
+        cFn = addNode(ctx, NK_FUNC_EXPR, cName, 0, 0, cBody, ln, cl)
+        methods.push(addNode(ctx, NK_PROP_INIT, cName, NO_NODE, cFn, 1, ln, cl))
+      }
+    } else if !hasCtor && superExpr == NO_NODE {
+      // Synthesize empty default constructor for non-derived classes
+      cBody = addNode(ctx, NK_BLOCK, 0, 0, 0, 0, ln, cl)
+      cName = addNameStr(ctx, "constructor")
+      cFn = addNode(ctx, NK_FUNC_EXPR, cName, 0, 0, cBody, ln, cl)
+      methods.push(addNode(ctx, NK_PROP_INIT, cName, NO_NODE, cFn, 1, ln, cl))
+    }
+
+    off = appendChildren(ctx, methods)
+    return addNode(ctx, NK_CLASS_DECL, className, superExpr, off, methods.len, ln, cl)
+  }
+
+  fn parseStmt(ctx: ParseCtx): int {
+    if ctx.st[ST_ERR_KIND] != ERR_NONE { return NO_NODE }
+    if ctx.st[ST_DEPTH] > 128 { failSyntax(ctx, "Statement nesting too deep"); return NO_NODE }
+    ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
+    k = curKind(ctx)
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    res = NO_NODE
+
+    if k == lexer.TK_WITH {
+      failForbidden(ctx, "'with' statement is forbidden in Exocomp")
+      ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+      return NO_NODE
+    }
+
+    // TypeScript erasable declarations: `type`, `interface`, `declare`
+    if k == lexer.TK_IDENT && curTextIs(ctx, "type") && peekKind(ctx, 1) == lexer.TK_IDENT && ctx.ts.hadNewline[ctx.st[ST_POS] + 1] == 0 {
+      adv(ctx, 1)
+      tName = addTokenName(ctx, ctx.st[ST_POS])
+      adv(ctx, 1)
+      if curKind(ctx) == lexer.TK_LT { skipBalancedAngles(ctx) }
+      if curKind(ctx) == lexer.TK_ASSIGN {
+        adv(ctx, 1)
+        dummy = addNode(ctx, NK_EMPTY, tName, 0, 0, 0, ln, cl)
+        parseTypeExpr(ctx, dummy)
+        consumeSemi(ctx)
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        return NO_NODE
+      }
+    }
+    if k == lexer.TK_IDENT && curTextIs(ctx, "interface") && peekKind(ctx, 1) == lexer.TK_IDENT && ctx.ts.hadNewline[ctx.st[ST_POS] + 1] == 0 {
+      adv(ctx, 1)
+      iName = addTokenName(ctx, ctx.st[ST_POS])
+      adv(ctx, 1)
+      if curKind(ctx) == lexer.TK_LT { skipBalancedAngles(ctx) }
+      while curKind(ctx) != lexer.TK_LBRACE && curKind(ctx) != lexer.TK_EOF { adv(ctx, 1) }
+      if curKind(ctx) == lexer.TK_LBRACE {
+        adv(ctx, 1)
+        d = 1
+        while ctx.st[ST_POS] < ctx.ts.count && d > 0 {
+          if curKind(ctx) == lexer.TK_LBRACE { d += 1 }
+          else if curKind(ctx) == lexer.TK_RBRACE { d -= 1 }
+          else if (curKind(ctx) == lexer.TK_EOF) { break }
+          adv(ctx, 1)
+        }
+      }
+      recordType(ctx, NO_NODE, TY_OBJECT, iName)
+      ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+      return NO_NODE
+    }
+    if k == lexer.TK_IDENT && curTextIs(ctx, "declare") && ctx.ts.hadNewline[ctx.st[ST_POS] + 1] == 0 {
+      adv(ctx, 1)
+      while curKind(ctx) != lexer.TK_SEMI && curKind(ctx) != lexer.TK_EOF {
+        if curKind(ctx) == lexer.TK_LBRACE {
+          adv(ctx, 1)
+          d = 1
+          while ctx.st[ST_POS] < ctx.ts.count && d > 0 {
+            if curKind(ctx) == lexer.TK_LBRACE { d += 1 }
+            else if curKind(ctx) == lexer.TK_RBRACE { d -= 1 }
+            adv(ctx, 1)
+          }
+          break
+        }
+        adv(ctx, 1)
+      }
+      if curKind(ctx) == lexer.TK_SEMI { adv(ctx, 1) }
+      ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+      return NO_NODE
+    }
+
+    if k == lexer.TK_CONST && peekKind(ctx, 1) == lexer.TK_ENUM {
+      adv(ctx, 1)
+      res = parseEnumDecl(ctx)
+      ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+      return res
+    }
+
+    if k == lexer.TK_EXPORT {
+      adv(ctx, 1)
+      if curKind(ctx) == lexer.TK_DEFAULT { adv(ctx, 1) }
+      res = parseStmt(ctx)
+      ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+      return res
+    }
+    if k == lexer.TK_IDENT && curTextIs(ctx, "async") && peekKind(ctx, 1) == lexer.TK_FUNCTION && ctx.ts.hadNewline[ctx.st[ST_POS] + 1] == 0 {
+      adv(ctx, 1)
+      res = parseFunction(ctx, true, true)
+      ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+      return res
+    }
+    if k == lexer.TK_SEMI {
+      adv(ctx, 1)
+      res = addNode(ctx, NK_EMPTY, 0, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_LBRACE {
+      res = parseBlock(ctx)
+    } else if k == lexer.TK_VAR {
+      res = parseVarDecl(ctx, VAR_VAR, true)
+    } else if k == lexer.TK_LET {
+      res = parseVarDecl(ctx, VAR_LET, true)
+    } else if k == lexer.TK_CONST {
+      res = parseVarDecl(ctx, VAR_CONST, true)
+    } else if k == lexer.TK_FUNCTION {
+      res = parseFunction(ctx, true, false)
+    } else if k == lexer.TK_ENUM {
+      res = parseEnumDecl(ctx)
+    } else if k == lexer.TK_CLASS {
+      res = parseClassDecl(ctx)
+    } else if k == lexer.TK_IF {
+      adv(ctx, 1)
+      expect(ctx, lexer.TK_LPAREN, "Expected '(' after 'if'")
+      cond = parseExpr(ctx)
+      expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+      thenS = parseStmt(ctx)
+      elseS = NO_NODE
+      if curKind(ctx) == lexer.TK_ELSE {
+        adv(ctx, 1)
+        elseS = parseStmt(ctx)
+      }
+      res = addNode(ctx, NK_IF, cond, thenS, elseS, 0, ln, cl)
+    } else if k == lexer.TK_WHILE {
+      adv(ctx, 1)
+      expect(ctx, lexer.TK_LPAREN, "Expected '(' after 'while'")
+      cond = parseExpr(ctx)
+      expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+      body = parseStmt(ctx)
+      res = addNode(ctx, NK_WHILE, cond, body, 0, 0, ln, cl)
+    } else if k == lexer.TK_DO {
+      adv(ctx, 1)
+      body = parseStmt(ctx)
+      expect(ctx, lexer.TK_WHILE, "Expected 'while' after 'do' body")
+      expect(ctx, lexer.TK_LPAREN, "Expected '('")
+      cond = parseExpr(ctx)
+      expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+      consumeSemi(ctx)
+      res = addNode(ctx, NK_DO_WHILE, body, cond, 0, 0, ln, cl)
+    } else if k == lexer.TK_FOR {
+      res = parseForStmt(ctx)
+    } else if k == lexer.TK_SWITCH {
+      res = parseSwitchStmt(ctx)
+    } else if k == lexer.TK_RETURN {
+      adv(ctx, 1)
+      valE = NO_NODE
+      rk = curKind(ctx)
+      if rk != lexer.TK_SEMI && rk != lexer.TK_RBRACE && rk != lexer.TK_EOF && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 {
+        valE = parseExpr(ctx)
+      }
+      consumeSemi(ctx)
+      res = addNode(ctx, NK_RETURN, valE, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_BREAK {
+      adv(ctx, 1)
+      consumeSemi(ctx)
+      res = addNode(ctx, NK_BREAK, 0, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_CONTINUE {
+      adv(ctx, 1)
+      consumeSemi(ctx)
+      res = addNode(ctx, NK_CONTINUE, 0, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_THROW {
+      adv(ctx, 1)
+      if ctx.ts.hadNewline[ctx.st[ST_POS]] == 1 {
+        failSyntax(ctx, "Illegal newline after 'throw'")
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        return NO_NODE
+      }
+      valE = parseExpr(ctx)
+      consumeSemi(ctx)
+      res = addNode(ctx, NK_THROW, valE, 0, 0, 0, ln, cl)
+    } else if k == lexer.TK_TRY {
+      adv(ctx, 1)
+      tryBlk = parseBlock(ctx)
+      catchName = NO_NODE
+      catchBlk = NO_NODE
+      finBlk = NO_NODE
+      if curKind(ctx) == lexer.TK_CATCH {
+        adv(ctx, 1)
+        if curKind(ctx) == lexer.TK_LPAREN {
+          adv(ctx, 1)
+          if curKind(ctx) == lexer.TK_IDENT {
+            if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1; return NO_NODE }
+            catchName = addTokenName(ctx, ctx.st[ST_POS])
+            adv(ctx, 1)
+            if curKind(ctx) == lexer.TK_COLON { adv(ctx, 1); parseTypeExpr(ctx, NO_NODE) }
+          }
+          expect(ctx, lexer.TK_RPAREN, "Expected ')' after catch parameter")
+        }
+        catchBlk = parseBlock(ctx)
+      }
+      if curKind(ctx) == lexer.TK_FINALLY {
+        adv(ctx, 1)
+        finBlk = parseBlock(ctx)
+      }
+      if catchBlk == NO_NODE && finBlk == NO_NODE {
+        failSyntax(ctx, "Missing catch or finally after try")
+      }
+      res = addNode(ctx, NK_TRY, tryBlk, catchName, catchBlk, finBlk, ln, cl)
+    } else {
+      e = parseExpr(ctx)
+      consumeSemi(ctx)
+      res = addNode(ctx, NK_EXPR_STMT, e, 0, 0, 0, ln, cl)
+    }
+
+    ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+    return res
+  }
+
+  fn parseForStmt(ctx: ParseCtx): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    expect(ctx, lexer.TK_FOR, "Expected 'for'")
+    expect(ctx, lexer.TK_LPAREN, "Expected '(' after 'for'")
+
+    k = curKind(ctx)
+    if (k == lexer.TK_LET || k == lexer.TK_CONST || k == lexer.TK_VAR) && (peekKind(ctx, 1) == lexer.TK_LBRACK || peekKind(ctx, 1) == lexer.TK_LBRACE) {
+      // Check destructuring for..of: `for (const [k, v] of iterable)`
+      saveP = ctx.st[ST_POS]
+      vk = k == lexer.TK_CONST ? VAR_CONST : (k == lexer.TK_LET ? VAR_LET : VAR_VAR)
+      adv(ctx, 1)
+      patNode = NO_NODE
+      if curKind(ctx) == lexer.TK_LBRACK {
+        adv(ctx, 1)
+        patElems = u32[](cap: 4)
+        while curKind(ctx) != lexer.TK_RBRACK && curKind(ctx) != lexer.TK_EOF {
+          if curKind(ctx) == lexer.TK_COMMA { patElems.push(NO_NODE); adv(ctx, 1); continue }
+          if curKind(ctx) == lexer.TK_DOTDOTDOT {
+            adv(ctx, 1)
+            rn = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1)
+            patElems.push(addNode(ctx, NK_PARAM, rn, NO_NODE, 1, 0, ln, cl))
+          } else if curKind(ctx) == lexer.TK_IDENT {
+            en = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1)
+            defE = NO_NODE
+            if curKind(ctx) == lexer.TK_ASSIGN { adv(ctx, 1); defE = parseAssign(ctx) }
+            patElems.push(addNode(ctx, NK_PARAM, en, defE, 0, 0, ln, cl))
+          } else { break }
+          if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+        }
+        if curKind(ctx) == lexer.TK_RBRACK { adv(ctx, 1) }
+        pOff = appendChildren(ctx, patElems)
+        patNode = addNode(ctx, NK_ARRAY_PAT, pOff, patElems.len, 0, 0, ln, cl)
+      } else if curKind(ctx) == lexer.TK_LBRACE {
+        adv(ctx, 1)
+        patProps = u32[](cap: 4)
+        while curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF {
+          if !isPropNameTok(curKind(ctx)) { break }
+          keyId = addTokenName(ctx, ctx.st[ST_POS])
+          localId = keyId
+          adv(ctx, 1)
+          if curKind(ctx) == lexer.TK_COLON {
+            adv(ctx, 1)
+            localId = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1)
+          }
+          defE = NO_NODE
+          if curKind(ctx) == lexer.TK_ASSIGN { adv(ctx, 1); defE = parseAssign(ctx) }
+          patProps.push(addNode(ctx, NK_PROP_INIT, keyId, localId, defE, 0, ln, cl))
+          if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+        }
+        if curKind(ctx) == lexer.TK_RBRACE { adv(ctx, 1) }
+        pOff = appendChildren(ctx, patProps)
+        patNode = addNode(ctx, NK_OBJECT_PAT, pOff, patProps.len, 0, 0, ln, cl)
+      }
+      if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "of") {
+        adv(ctx, 1)
+        iterE = parseExpr(ctx)
+        expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+        body = parseStmt(ctx)
+        tmpName = addNameStr(ctx, "__forOfItem")
+        tmpRef = addNode(ctx, NK_IDENT, tmpName, 0, 0, 0, ln, cl)
+        destrDecl = addNode(ctx, NK_VAR_DECL, vk, NO_NODE, tmpRef, patNode, ln, cl)
+        wrapped = u32[](cap: 2)
+        wrapped.push(destrDecl)
+        wrapped.push(body)
+        wOff = appendChildren(ctx, wrapped)
+        wrapBlock = addNode(ctx, NK_BLOCK, wOff, 2, 0, 0, ln, cl)
+        return addNode(ctx, NK_FOR_OF, VAR_LET, tmpName, iterE, wrapBlock, ln, cl)
+      }
+      ctx.st[ST_POS] = saveP
+    }
+    if (k == lexer.TK_LET || k == lexer.TK_CONST || k == lexer.TK_VAR) && peekKind(ctx, 1) == lexer.TK_IDENT {
+      p2 = peekKind(ctx, 2)
+      isOf = p2 == lexer.TK_IDENT && ctx.ts.textIs(ctx.st[ST_POS] + 2, "of")
+      isIn = p2 == lexer.TK_IN
+      if isOf || isIn {
+        vk = k == lexer.TK_CONST ? VAR_CONST : (k == lexer.TK_LET ? VAR_LET : VAR_VAR)
+        adv(ctx, 1)
+        if checkForbiddenIdent(ctx, ctx.st[ST_POS]) { return NO_NODE }
+        nm = addTokenName(ctx, ctx.st[ST_POS])
+        adv(ctx, 2)
+        iterE = parseExpr(ctx)
+        expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+        body = parseStmt(ctx)
+        return addNode(ctx, isOf ? NK_FOR_OF : NK_FOR_IN, vk, nm, iterE, body, ln, cl)
+      }
+    }
+
+    initN = NO_NODE
+    if curKind(ctx) == lexer.TK_SEMI {
+      adv(ctx, 1)
+    } else if curKind(ctx) == lexer.TK_VAR {
+      initN = parseVarDecl(ctx, VAR_VAR, false)
+      expect(ctx, lexer.TK_SEMI, "Expected ';' in for loop")
+    } else if curKind(ctx) == lexer.TK_LET {
+      initN = parseVarDecl(ctx, VAR_LET, false)
+      expect(ctx, lexer.TK_SEMI, "Expected ';' in for loop")
+    } else if curKind(ctx) == lexer.TK_CONST {
+      initN = parseVarDecl(ctx, VAR_CONST, false)
+      expect(ctx, lexer.TK_SEMI, "Expected ';' in for loop")
+    } else {
+      initN = parseExpr(ctx)
+      expect(ctx, lexer.TK_SEMI, "Expected ';' in for loop")
+    }
+
+    condN = NO_NODE
+    if curKind(ctx) != lexer.TK_SEMI {
+      condN = parseExpr(ctx)
+    }
+    expect(ctx, lexer.TK_SEMI, "Expected ';' after for condition")
+
+    updN = NO_NODE
+    if curKind(ctx) != lexer.TK_RPAREN {
+      updN = parseExpr(ctx)
+    }
+    expect(ctx, lexer.TK_RPAREN, "Expected ')' after for clauses")
+    body = parseStmt(ctx)
+    return addNode(ctx, NK_FOR, initN, condN, updN, body, ln, cl)
+  }
+
+  fn parseSwitchStmt(ctx: ParseCtx): int {
+    ln = ctx.ts.line[ctx.st[ST_POS]]
+    cl = ctx.ts.col[ctx.st[ST_POS]]
+    expect(ctx, lexer.TK_SWITCH, "Expected 'switch'")
+    expect(ctx, lexer.TK_LPAREN, "Expected '('")
+    disc = parseExpr(ctx)
+    expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+    expect(ctx, lexer.TK_LBRACE, "Expected '{'")
+    cases = u32[](cap: 8)
+    while curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF && ctx.st[ST_ERR_KIND] == ERR_NONE {
+      cln = ctx.ts.line[ctx.st[ST_POS]]
+      ccl = ctx.ts.col[ctx.st[ST_POS]]
+      testE = NO_NODE
+      if curKind(ctx) == lexer.TK_CASE {
+        adv(ctx, 1)
+        testE = parseExpr(ctx)
+        expect(ctx, lexer.TK_COLON, "Expected ':' after case")
+      } else if curKind(ctx) == lexer.TK_DEFAULT {
+        adv(ctx, 1)
+        expect(ctx, lexer.TK_COLON, "Expected ':' after default")
+      } else {
+        failSyntax(ctx, "Expected 'case' or 'default'")
+        break
+      }
+      stmts = u32[](cap: 4)
+      while curKind(ctx) != lexer.TK_CASE && curKind(ctx) != lexer.TK_DEFAULT && curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF && ctx.st[ST_ERR_KIND] == ERR_NONE {
+        st = parseStmt(ctx)
+        if st != NO_NODE { stmts.push(st) }
+      }
+      sOff = appendChildren(ctx, stmts)
+      cases.push(addNode(ctx, NK_SWITCH_CASE, testE, sOff, stmts.len, 0, cln, ccl))
+    }
+    expect(ctx, lexer.TK_RBRACE, "Expected '}'")
+    cOff = appendChildren(ctx, cases)
+    return addNode(ctx, NK_SWITCH, disc, cOff, cases.len, 0, ln, cl)
+  }
+
+  pure fn bytesToStr(buf: u8[]): str {
+    if buf.len == 0 { return "" }
+    sb = str.builder(cap: buf.len)
+    for i in 0..buf.len { sb.push.byte(buf[i]) }
+    return sb.str()
+  }
+
+  fn parse {
+    ts = lexer.lex(src)
+    ctx = ParseCtx {
+      ts: ts,
+      st: i32[8],
+      errBytes: u8[](cap: 64),
+      kind: u32[](cap: 128),
+      a: u32[](cap: 128),
+      b: u32[](cap: 128),
+      c: u32[](cap: 128),
+      d: u32[](cap: 128),
+      line: u32[](cap: 128),
+      col: u32[](cap: 128),
+      flags: u8[](cap: 128),
+      children: u32[](cap: 256),
+      numHi: u32[](cap: 32),
+      numLo: u32[](cap: 32),
+      nameBytes: u8[](cap: 512),
+      nameOff: u32[](cap: 64),
+      nameLen: u32[](cap: 64),
+      typeOwner: u32[](cap: 32),
+      typeKind: u32[](cap: 32),
+      typeName: u32[](cap: 32),
+    }
+
+    if ts.errMsg != "" {
+      return AstPool {
+        kind: ctx.kind, a: ctx.a, b: ctx.b, c: ctx.c, d: ctx.d, line: ctx.line, col: ctx.col, flags: ctx.flags,
+        nodeCount: 0, children: ctx.children, numHi: ctx.numHi, numLo: ctx.numLo,
+        nameBytes: ctx.nameBytes, nameOff: ctx.nameOff, nameLen: ctx.nameLen, nameCount: 0,
+        typeOwner: ctx.typeOwner, typeKind: ctx.typeKind, typeName: ctx.typeName, typeCount: 0,
+        rootNode: NO_NODE, errKind: ERR_SYNTAX, errMsg: ts.errMsg, errLine: ts.errLine, errCol: ts.errCol,
+      }
+    }
+
+    stmts = u32[](cap: 16)
+    while curKind(ctx) != lexer.TK_EOF && ctx.st[ST_ERR_KIND] == ERR_NONE {
+      st = parseStmt(ctx)
+      if st != NO_NODE { stmts.push(st) }
+    }
+    off = appendChildren(ctx, stmts)
+    root = addNode(ctx, NK_PROGRAM, off, stmts.len, 0, 0, 1, 1)
+
+    return AstPool {
+      kind: ctx.kind,
+      a: ctx.a,
+      b: ctx.b,
+      c: ctx.c,
+      d: ctx.d,
+      line: ctx.line,
+      col: ctx.col,
+      flags: ctx.flags,
+      nodeCount: ctx.st[ST_NODES],
+      children: ctx.children,
+      numHi: ctx.numHi,
+      numLo: ctx.numLo,
+      nameBytes: ctx.nameBytes,
+      nameOff: ctx.nameOff,
+      nameLen: ctx.nameLen,
+      nameCount: ctx.st[ST_NAMES],
+      typeOwner: ctx.typeOwner,
+      typeKind: ctx.typeKind,
+      typeName: ctx.typeName,
+      typeCount: ctx.st[ST_TYPES],
+      rootNode: root,
+      errKind: ctx.st[ST_ERR_KIND],
+      errMsg: bytesToStr(ctx.errBytes),
+      errLine: ctx.st[ST_ERR_LINE],
+      errCol: ctx.st[ST_ERR_COL],
+    }
+  }
+}

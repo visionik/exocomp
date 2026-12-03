@@ -1,0 +1,1636 @@
+/// Bounded per-isolate u32 arena slabs, UTF-8 string interner, frozen ROM intrinsics,
+/// objects/arrays/closures/upvalues/proxies, and tracing mark-sweep GC (SPEC Sections 3.2-3.6 & 11).
+unit arena
+
+use ./val
+use ./shape
+use ./stdlib/collections
+use ./stdlib/typed_array
+
+interface {
+  const NULL_HANDLE: int = 4294967295 // 0xffffffff (null prototype / empty free list)
+
+  // Object / slab flag bits
+  const FLAG_EXTENSIBLE: int = 1
+  const FLAG_SEALED: int = 2
+  const FLAG_FROZEN: int = 4
+  const FLAG_GC_MARK: int = 8
+  const FLAG_FREE: int = 16
+  const FLAG_HAS_ACCESSORS: int = 32
+
+  // Mutation error codes
+  const OK: int = 0
+  const ERR_ROM_IMMUTABLE: int = 1
+  const ERR_FROZEN: int = 2
+  const ERR_NOT_EXTENSIBLE: int = 3
+  const ERR_OOM: int = 4
+
+  // Standard ROM string indices (handle = idx + val.ROM_BIT)
+  const ROM_STR_EMPTY: int = 0
+  const ROM_STR_UNDEFINED: int = 1
+  const ROM_STR_OBJECT: int = 2
+  const ROM_STR_BOOLEAN: int = 3
+  const ROM_STR_NUMBER: int = 4
+  const ROM_STR_STRING: int = 5
+  const ROM_STR_FUNCTION: int = 6
+  const ROM_STR_SYMBOL: int = 7
+  const ROM_STR_LENGTH: int = 8
+  const ROM_STR_MESSAGE: int = 9
+  const ROM_STR_NAME: int = 10
+  const ROM_STR_ERROR: int = 11
+  const ROM_STR_TYPE_ERROR: int = 12
+  const ROM_STR_REF_ERROR: int = 13
+  const ROM_STR_RANGE_ERROR: int = 14
+  const ROM_STR_SYNTAX_ERROR: int = 15
+  const ROM_STR_TRUE: int = 16
+  const ROM_STR_FALSE: int = 17
+  const ROM_STR_NULL: int = 18
+  const ROM_STR_NAN: int = 19
+  const ROM_STR_INF: int = 20
+  const ROM_STR_NEG_INF: int = 21
+  const ROM_STR_PROTOTYPE: int = 22
+  const ROM_STR_CONSTRUCTOR: int = 23
+
+  // Standard ROM frozen object indices (handle = idx + val.ROM_BIT)
+  const ROM_OBJ_OBJECT_PROTO: int = 0
+  const ROM_OBJ_ARRAY_PROTO: int = 1
+  const ROM_OBJ_FUNCTION_PROTO: int = 2
+  const ROM_OBJ_ERROR_PROTO: int = 3
+
+  /// Bounded per-isolate heap arena with flat typed slabs and mark-sweep GC.
+  struct Arena {
+    // Memory cap accounting
+    memBytes: int
+    memPeak: int
+    maxMemoryBytes: int
+    oom: bool
+    gcRuns: int
+
+    // Shapes & Inline Caches
+    shapes: shape.ShapeTable
+    ics: shape.IcTable
+
+    // Frozen ROM strings (bit 31 == 1 handles)
+    romStrBytes: u8[]
+    romStrOff: u32[]
+    romStrLen: u32[]
+    romStrHash: u32[]
+    romStrCount: int
+
+    // Frozen ROM objects (bit 31 == 1 handles; immutable!)
+    romObjShape: u32[]
+    romObjProto: u32[]
+    romObjSlotsOff: u32[]
+    romObjSlotsLen: u32[]
+    romSlotHi: u32[]
+    romSlotLo: u32[]
+    romObjCount: int
+
+    // Per-isolate interned UTF-8 string slab (bit 31 == 0 handles)
+    strBytes: u8[]
+    strOff: u32[]
+    strLen: u32[]
+    strHash: u32[]
+    strCount: int
+    // Open-addressed intern table storing (handle + 1); 0 = empty; cap is power of 2
+    internBuckets: u32[]
+    internCap: int
+    internUsed: int
+
+    // Ordinary Object slab (SoA per SPEC Section 11)
+    objShape: u32[]
+    objProto: u32[]
+    objSlotsOff: u32[]
+    objSlotsLen: u32[]
+    objSlotsCap: u32[]
+    objFlags: u8[]
+    objNextFree: u32[]
+    objFreeHead: int
+    objCount: int
+    slotHi: u32[]
+    slotLo: u32[]
+
+    // Dense Array slab
+    arrOff: u32[]
+    arrLen: u32[]
+    arrCap: u32[]
+    arrFlags: u8[]
+    arrNextFree: u32[]
+    arrFreeHead: int
+    arrCount: int
+    arrElemHi: u32[]
+    arrElemLo: u32[]
+
+    // Closure & Upvalue slabs
+    closFnId: u32[]
+    closUpvalOff: u32[]
+    closUpvalCount: u32[]
+    closFlags: u8[]
+    closNextFree: u32[]
+    closFreeHead: int
+    closCount: int
+    closUpvalIds: u32[]
+
+    upvalHi: u32[]
+    upvalLo: u32[]
+    upvalIsOpen: u8[]
+    upvalRegIdx: u32[]
+    upvalFlags: u8[]
+    upvalNextFree: u32[]
+    upvalFreeHead: int
+    upvalCount: int
+
+    // Proxy slab (SPEC Section 3.5 & 11)
+    proxyTargetHi: u32[]
+    proxyTargetLo: u32[]
+    proxyHandlerHi: u32[]
+    proxyHandlerLo: u32[]
+    proxyRevoked: u8[]
+    proxyCount: int
+
+    // Phase 2 Stdlib slabs: Map/Set, ArrayBuffer/TypedArray/DataView, RegExp, Symbol, Date, URL, BoundFn, Accessors
+    cols: collections.CollectionSlab
+    bufs: typed_array.BufferSlab
+
+    rePatHandle: u32[]
+    reFlagsHandle: u32[]
+    reFlagsBits: u32[]
+    reLastIndex: i32[]
+    reCount: int
+
+    symDesc: u32[]
+    symCount: int
+    symForKey: u32[]
+    symForId: u32[]
+    symForCount: int
+
+    dateMsHi: u32[]
+    dateMsLo: u32[]
+    dateCount: int
+
+    urlHref: u32[]
+    urlProto: u32[]
+    urlHost: u32[]
+    urlHostname: u32[]
+    urlPort: u32[]
+    urlPathname: u32[]
+    urlSearch: u32[]
+    urlHash: u32[]
+    urlOrigin: u32[]
+    urlParamsId: u32[]
+    urlCount: int
+
+    spCount: int
+    spEntryOwner: u32[]
+    spEntryKey: u32[]
+    spEntryVal: u32[]
+    spEntryDel: u8[]
+    spEntryCount: int
+
+    boundFnHi: u32[]
+    boundFnLo: u32[]
+    boundThisHi: u32[]
+    boundThisLo: u32[]
+    boundArgsArr: u32[]
+    boundCount: int
+
+    accObj: u32[]
+    accKey: u32[]
+    accGetHi: u32[]
+    accGetLo: u32[]
+    accSetHi: u32[]
+    accSetLo: u32[]
+    accCount: int
+
+    // Deterministic virtual clock & PRNG (SPEC Section 6.5)
+    virtualTimeMs: int
+    rngState: int
+
+    // Phase 3 Async / Promise / Generator / Tool call slabs
+    promState: u8[]
+    promValHi: u32[]
+    promValLo: u32[]
+    promCount: int
+
+    reactPromId: u32[]
+    reactOnFulHi: u32[]
+    reactOnFulLo: u32[]
+    reactOnRejHi: u32[]
+    reactOnRejLo: u32[]
+    reactChildProm: u32[]
+    reactFrameId: i32[]
+    reactFired: u8[]
+    reactCount: int
+
+    frameFnId: u32[]
+    frameClosId: u32[]
+    framePc: u32[]
+    frameRegOff: u32[]
+    frameRegCount: u32[]
+    frameDstReg: u32[]
+    framePromId: i32[]
+    frameDone: u8[]
+    frameIsGen: u8[]
+    frameThisHi: u32[]
+    frameThisLo: u32[]
+    frameCount: int
+    frameRegsHi: u32[]
+    frameRegsLo: u32[]
+
+    toolNameHandle: u32[]
+    toolArgsJsonHandle: u32[]
+    toolPromId: u32[]
+    toolResolved: u8[]
+    toolCount: int
+
+    // Iterative GC mark worklist (zero host stack recursion)
+    gcWorkHi: u32[]
+    gcWorkLo: u32[]
+
+    invariant self.memBytes >= 0
+    invariant self.maxMemoryBytes > 0
+    invariant self.objCount >= 0
+    invariant self.arrCount >= 0
+    invariant self.proxyCount >= 0
+
+    /// Initialize a bounded Isolate Arena with frozen ROM intrinsics.
+    pure fn new(maxMemoryBytes: int): Arena
+
+    /// Debit `bytes` against `maxMemoryBytes`; returns false and sets `self.oom = true` on overflow.
+    fn chargeMem(var self, bytes: int): bool
+
+    // String interning & operations
+    fn internStr(var self, s: str): int
+    fn internSlice(var self, buf: u8[], off: int, length: int): int
+    pure fn strLength(self, handle: int): int
+    pure fn strByteAt(self, handle: int, idx: int): int
+    pure fn strToVerin(self, handle: int): str
+    pure fn strCompare(self, h1: int, h2: int): int
+    fn strConcat(var self, h1: int, h2: int): int
+
+    // Object operations
+    fn allocIcSlot(var self, keyHandle: int): int
+    fn allocObj(var self, protoHandle: int, shapeHint: int): int
+    pure fn getObjPropByKey(self, objHandle: int, keyHandle: int): val.JSVal
+    pure fn hasOwnProp(self, objHandle: int, keyHandle: int): bool
+    fn setObjProp(var self, objHandle: int, keyHandle: int, vHi: int, vLo: int): int
+    fn getPropIC(var self, objHandle: int, icSlot: int): val.JSVal
+    fn setPropIC(var self, objHandle: int, icSlot: int, vHi: int, vLo: int): int
+    fn freezeObj(var self, objHandle: int): int
+    pure fn isObjFrozen(self, objHandle: int): bool
+    fn sealObj(var self, objHandle: int): int
+    pure fn isObjSealed(self, objHandle: int): bool
+    fn preventExtObj(var self, objHandle: int): int
+    pure fn isObjExtensible(self, objHandle: int): bool
+    fn setObjProto(var self, objHandle: int, protoHandle: int): int
+    fn delObjProp(var self, objHandle: int, keyHandle: int): int
+    fn defineAccessor(var self, objHandle: int, keyHandle: int, gHi: int, gLo: int, sHi: int, sLo: int): int
+    pure fn findAccessor(self, objHandle: int, keyHandle: int): int
+
+    // Array operations
+    fn allocArr(var self, initialCap: int): int
+    pure fn arrLength(self, arrHandle: int): int
+    pure fn getArrElem(self, arrHandle: int, idx: int): val.JSVal
+    fn setArrElem(var self, arrHandle: int, idx: int, vHi: int, vLo: int): int
+    fn arrPush(var self, arrHandle: int, vHi: int, vLo: int): int
+    fn arrPop(var self, arrHandle: int): val.JSVal
+
+    // Closure & Upvalue operations
+    fn allocUpval(var self, isOpen: bool, regIdx: int, vHi: int, vLo: int): int
+    fn allocClosure(var self, fnId: int, upvalCount: int): int
+
+    // Proxy operations
+    fn allocProxy(var self, tHi: int, tLo: int, hHi: int, hLo: int): int
+
+    // Phase 2 & 3 allocators (RegExp, Symbol, Date, URL, URLSearchParams, BoundFn, Promise, Frame, ToolCall, PRNG)
+    fn allocRegex(var self, patH: int, flgH: int, flgBits: int): int
+    fn allocSymbol(var self, descH: int): int
+    fn symbolFor(var self, keyH: int): int
+    fn allocDate(var self, msHi: int, msLo: int): int
+    fn allocUrl(var self, hrefH: int, protoH: int, hostH: int, hnH: int, portH: int, pathH: int, searchH: int, hashH: int, origH: int, spId: int): int
+    fn allocUrlParams(var self): int
+    fn spAppend(var self, spId: int, kH: int, vH: int)
+    fn spSet(var self, spId: int, kH: int, vH: int)
+    fn spDelete(var self, spId: int, kH: int)
+    pure fn spGet(self, spId: int, kH: int): int
+    pure fn spHas(self, spId: int, kH: int): bool
+    fn allocBoundFn(var self, fnHi: int, fnLo: int, thisHi: int, thisLo: int, argsArr: int): int
+    fn nextRngU32(var self): int
+    fn allocPromise(var self): int
+    fn allocFrame(var self, fnId: int, closId: int, pc: int, regCount: int, dstReg: int, promId: int, isGen: int, thisHi: int, thisLo: int): int
+    fn allocToolCall(var self, nameH: int, argsJsonH: int, promId: int): int
+
+    // Mark-Sweep GC
+    fn gcResetMarks(var self)
+    fn gcMarkRoot(var self, vHi: int, vLo: int)
+    fn gcDrainWorklist(var self)
+    fn gcSweep(var self): int
+  }
+}
+
+impl {
+  pure fn fnv1aStr(s: str): int {
+    h = 2166136261 // FNV offset basis (32-bit)
+    n = s.len
+    for i in 0..n {
+      h = h.xor(s.byte(i))
+      // FNV prime 16777619 = 2^24 + 2^8 + 0x93 (exact 32-bit wrap via wrap.mul)
+      h = h.wrap.mul(16777619)
+    }
+    return h
+  }
+
+  pure fn fnv1aSlice(buf: u8[], off: int, length: int): int {
+    h = 2166136261
+    for i in 0..length {
+      h = h.xor(buf[off + i])
+      h = h.wrap.mul(16777619)
+    }
+    return h
+  }
+
+  pure fn matchHandleStr(a: Arena, handle: int, s: str): bool {
+    n = s.len
+    if val.isRomHandle(handle) {
+      idx = val.handleIndex(handle)
+      if a.romStrLen[idx] != n { return false }
+      off = a.romStrOff[idx]
+      for i in 0..n {
+        if a.romStrBytes[off + i] != s.byte(i) { return false }
+      }
+      return true
+    }
+    if a.strLen[handle] != n { return false }
+    off = a.strOff[handle]
+    for i in 0..n {
+      if a.strBytes[off + i] != s.byte(i) { return false }
+    }
+    return true
+  }
+
+  pure fn matchHandleSlice(a: Arena, handle: int, buf: u8[], bOff: int, length: int): bool {
+    if val.isRomHandle(handle) {
+      idx = val.handleIndex(handle)
+      if a.romStrLen[idx] != length { return false }
+      off = a.romStrOff[idx]
+      for i in 0..length {
+        if a.romStrBytes[off + i] != buf[bOff + i] { return false }
+      }
+      return true
+    }
+    if a.strLen[handle] != length { return false }
+    off = a.strOff[handle]
+    for i in 0..length {
+      if a.strBytes[off + i] != buf[bOff + i] { return false }
+    }
+    return true
+  }
+
+  fn insertInternBucket(var a: Arena, handle: int, hash: int) {
+    // Rehash if load factor > 60%
+    if (a.internUsed + 1) * 5 >= a.internCap * 3 {
+      newCap = a.internCap * 2
+      newBuckets = u32[newCap]
+      newMask = newCap - 1
+      for i in 0..a.internCap {
+        ent = a.internBuckets[i]
+        if ent != 0 {
+          eh = ent - 1
+          ehHash = val.isRomHandle(eh) ? a.romStrHash[val.handleIndex(eh)] : a.strHash[eh]
+          slot = ehHash.and(newMask)
+          while newBuckets[slot] != 0 {
+            slot = (slot + 1).and(newMask)
+          }
+          newBuckets[slot] = ent
+        }
+      }
+      a.internBuckets = newBuckets
+      a.internCap = newCap
+    }
+    mask = a.internCap - 1
+    slot = hash.and(mask)
+    while a.internBuckets[slot] != 0 {
+      slot = (slot + 1).and(mask)
+    }
+    a.internBuckets[slot] = handle + 1
+    a.internUsed += 1
+  }
+
+  fn addRomStr(var a: Arena, s: str): int {
+    idx = a.romStrCount
+    off = a.romStrBytes.len
+    n = s.len
+    for i in 0..n {
+      a.romStrBytes.push(s.byte(i))
+    }
+    h = fnv1aStr(s)
+    a.romStrOff.push(off)
+    a.romStrLen.push(n)
+    a.romStrHash.push(h)
+    a.romStrCount += 1
+    handle = val.mkRomHandle(idx)
+    insertInternBucket(a, handle, h)
+    return handle
+  }
+
+  fn addRomObj(var a: Arena, protoHandle: int): int {
+    idx = a.romObjCount
+    a.romObjShape.push(shape.SHAPE_ROOT)
+    a.romObjProto.push(protoHandle)
+    a.romObjSlotsOff.push(a.romSlotHi.len)
+    a.romObjSlotsLen.push(0)
+    a.romObjCount += 1
+    return val.mkRomHandle(idx)
+  }
+
+  fn Arena.new {
+    cap = 512
+    a = Arena {
+      memBytes: 0,
+      memPeak: 0,
+      maxMemoryBytes: maxMemoryBytes,
+      oom: false,
+      gcRuns: 0,
+      shapes: shape.ShapeTable.new(),
+      ics: shape.IcTable.new(),
+      romStrBytes: u8[](cap: 512),
+      romStrOff: u32[](cap: 64),
+      romStrLen: u32[](cap: 64),
+      romStrHash: u32[](cap: 64),
+      romStrCount: 0,
+      romObjShape: u32[](cap: 16),
+      romObjProto: u32[](cap: 16),
+      romObjSlotsOff: u32[](cap: 16),
+      romObjSlotsLen: u32[](cap: 16),
+      romSlotHi: u32[](cap: 32),
+      romSlotLo: u32[](cap: 32),
+      romObjCount: 0,
+      strBytes: u8[](cap: 1024),
+      strOff: u32[](cap: 128),
+      strLen: u32[](cap: 128),
+      strHash: u32[](cap: 128),
+      strCount: 0,
+      internBuckets: u32[cap],
+      internCap: cap,
+      internUsed: 0,
+      objShape: u32[](cap: 64),
+      objProto: u32[](cap: 64),
+      objSlotsOff: u32[](cap: 64),
+      objSlotsLen: u32[](cap: 64),
+      objSlotsCap: u32[](cap: 64),
+      objFlags: u8[](cap: 64),
+      objNextFree: u32[](cap: 64),
+      objFreeHead: NULL_HANDLE,
+      objCount: 0,
+      slotHi: u32[](cap: 256),
+      slotLo: u32[](cap: 256),
+      arrOff: u32[](cap: 32),
+      arrLen: u32[](cap: 32),
+      arrCap: u32[](cap: 32),
+      arrFlags: u8[](cap: 32),
+      arrNextFree: u32[](cap: 32),
+      arrFreeHead: NULL_HANDLE,
+      arrCount: 0,
+      arrElemHi: u32[](cap: 256),
+      arrElemLo: u32[](cap: 256),
+      closFnId: u32[](cap: 32),
+      closUpvalOff: u32[](cap: 32),
+      closUpvalCount: u32[](cap: 32),
+      closFlags: u8[](cap: 32),
+      closNextFree: u32[](cap: 32),
+      closFreeHead: NULL_HANDLE,
+      closCount: 0,
+      closUpvalIds: u32[](cap: 64),
+      upvalHi: u32[](cap: 64),
+      upvalLo: u32[](cap: 64),
+      upvalIsOpen: u8[](cap: 64),
+      upvalRegIdx: u32[](cap: 64),
+      upvalFlags: u8[](cap: 64),
+      upvalNextFree: u32[](cap: 64),
+      upvalFreeHead: NULL_HANDLE,
+      upvalCount: 0,
+      proxyTargetHi: u32[](cap: 16),
+      proxyTargetLo: u32[](cap: 16),
+      proxyHandlerHi: u32[](cap: 16),
+      proxyHandlerLo: u32[](cap: 16),
+      proxyRevoked: u8[](cap: 16),
+      proxyCount: 0,
+      cols: collections.newSlab(),
+      bufs: typed_array.newSlab(),
+      rePatHandle: u32[](cap: 16),
+      reFlagsHandle: u32[](cap: 16),
+      reFlagsBits: u32[](cap: 16),
+      reLastIndex: i32[](cap: 16),
+      reCount: 0,
+      symDesc: u32[](cap: 16),
+      symCount: 0,
+      symForKey: u32[](cap: 16),
+      symForId: u32[](cap: 16),
+      symForCount: 0,
+      dateMsHi: u32[](cap: 16),
+      dateMsLo: u32[](cap: 16),
+      dateCount: 0,
+      urlHref: u32[](cap: 16),
+      urlProto: u32[](cap: 16),
+      urlHost: u32[](cap: 16),
+      urlHostname: u32[](cap: 16),
+      urlPort: u32[](cap: 16),
+      urlPathname: u32[](cap: 16),
+      urlSearch: u32[](cap: 16),
+      urlHash: u32[](cap: 16),
+      urlOrigin: u32[](cap: 16),
+      urlParamsId: u32[](cap: 16),
+      urlCount: 0,
+      spCount: 0,
+      spEntryOwner: u32[](cap: 32),
+      spEntryKey: u32[](cap: 32),
+      spEntryVal: u32[](cap: 32),
+      spEntryDel: u8[](cap: 32),
+      spEntryCount: 0,
+      boundFnHi: u32[](cap: 16),
+      boundFnLo: u32[](cap: 16),
+      boundThisHi: u32[](cap: 16),
+      boundThisLo: u32[](cap: 16),
+      boundArgsArr: u32[](cap: 16),
+      boundCount: 0,
+      accObj: u32[](cap: 16),
+      accKey: u32[](cap: 16),
+      accGetHi: u32[](cap: 16),
+      accGetLo: u32[](cap: 16),
+      accSetHi: u32[](cap: 16),
+      accSetLo: u32[](cap: 16),
+      accCount: 0,
+      virtualTimeMs: 1700000000000,
+      rngState: 2463534242,
+      promState: u8[](cap: 16),
+      promValHi: u32[](cap: 16),
+      promValLo: u32[](cap: 16),
+      promCount: 0,
+      reactPromId: u32[](cap: 32),
+      reactOnFulHi: u32[](cap: 32),
+      reactOnFulLo: u32[](cap: 32),
+      reactOnRejHi: u32[](cap: 32),
+      reactOnRejLo: u32[](cap: 32),
+      reactChildProm: u32[](cap: 32),
+      reactFrameId: i32[](cap: 32),
+      reactFired: u8[](cap: 32),
+      reactCount: 0,
+      frameFnId: u32[](cap: 16),
+      frameClosId: u32[](cap: 16),
+      framePc: u32[](cap: 16),
+      frameRegOff: u32[](cap: 16),
+      frameRegCount: u32[](cap: 16),
+      frameDstReg: u32[](cap: 16),
+      framePromId: i32[](cap: 16),
+      frameDone: u8[](cap: 16),
+      frameIsGen: u8[](cap: 16),
+      frameThisHi: u32[](cap: 16),
+      frameThisLo: u32[](cap: 16),
+      frameCount: 0,
+      frameRegsHi: u32[](cap: 128),
+      frameRegsLo: u32[](cap: 128),
+      toolNameHandle: u32[](cap: 16),
+      toolArgsJsonHandle: u32[](cap: 16),
+      toolPromId: u32[](cap: 16),
+      toolResolved: u8[](cap: 16),
+      toolCount: 0,
+      gcWorkHi: u32[](cap: 128),
+      gcWorkLo: u32[](cap: 128),
+    }
+
+    // Populate frozen ROM string table (indices must match ROM_STR_* constants!)
+    addRomStr(a, "")               // 0: ROM_STR_EMPTY
+    addRomStr(a, "undefined")      // 1: ROM_STR_UNDEFINED
+    addRomStr(a, "object")         // 2: ROM_STR_OBJECT
+    addRomStr(a, "boolean")        // 3: ROM_STR_BOOLEAN
+    addRomStr(a, "number")         // 4: ROM_STR_NUMBER
+    addRomStr(a, "string")         // 5: ROM_STR_STRING
+    addRomStr(a, "function")       // 6: ROM_STR_FUNCTION
+    addRomStr(a, "symbol")         // 7: ROM_STR_SYMBOL
+    addRomStr(a, "length")         // 8: ROM_STR_LENGTH
+    addRomStr(a, "message")        // 9: ROM_STR_MESSAGE
+    addRomStr(a, "name")           // 10: ROM_STR_NAME
+    addRomStr(a, "Error")          // 11: ROM_STR_ERROR
+    addRomStr(a, "TypeError")      // 12: ROM_STR_TYPE_ERROR
+    addRomStr(a, "ReferenceError") // 13: ROM_STR_REF_ERROR
+    addRomStr(a, "RangeError")     // 14: ROM_STR_RANGE_ERROR
+    addRomStr(a, "SyntaxError")    // 15: ROM_STR_SYNTAX_ERROR
+    addRomStr(a, "true")           // 16: ROM_STR_TRUE
+    addRomStr(a, "false")          // 17: ROM_STR_FALSE
+    addRomStr(a, "null")           // 18: ROM_STR_NULL
+    addRomStr(a, "NaN")            // 19: ROM_STR_NAN
+    addRomStr(a, "Infinity")       // 20: ROM_STR_INF
+    addRomStr(a, "-Infinity")      // 21: ROM_STR_NEG_INF
+    addRomStr(a, "prototype")      // 22: ROM_STR_PROTOTYPE
+    addRomStr(a, "constructor")    // 23: ROM_STR_CONSTRUCTOR
+
+    // Populate frozen ROM prototype objects (indices match ROM_OBJ_*)
+    objProto = addRomObj(a, NULL_HANDLE) // 0: Object.prototype
+    addRomObj(a, objProto)               // 1: Array.prototype
+    addRomObj(a, objProto)               // 2: Function.prototype
+    addRomObj(a, objProto)               // 3: Error.prototype
+
+    // Well-known symbols (indices 0..3)
+    sIter = a.internStr("Symbol.iterator")
+    a.allocSymbol(sIter)
+    sTag = a.internStr("Symbol.toStringTag")
+    a.allocSymbol(sTag)
+    sInst = a.internStr("Symbol.hasInstance")
+    a.allocSymbol(sInst)
+    sPrim = a.internStr("Symbol.toPrimitive")
+    a.allocSymbol(sPrim)
+
+    return a
+  }
+
+  fn Arena.chargeMem {
+    if self.memBytes + bytes > self.maxMemoryBytes {
+      self.oom = true
+      return false
+    }
+    self.memBytes += bytes
+    if self.memBytes > self.memPeak {
+      self.memPeak = self.memBytes
+    }
+    return true
+  }
+
+  fn Arena.internStr {
+    h = fnv1aStr(s)
+    mask = self.internCap - 1
+    slot = h.and(mask)
+    while true {
+      ent = self.internBuckets[slot]
+      if ent == 0 { break }
+      eh = ent - 1
+      ehHash = val.isRomHandle(eh) ? self.romStrHash[val.handleIndex(eh)] : self.strHash[eh]
+      if ehHash == h && matchHandleStr(self, eh, s) {
+        return eh
+      }
+      slot = (slot + 1).and(mask)
+    }
+    n = s.len
+    if !self.chargeMem(16 + n) { return val.mkRomHandle(ROM_STR_EMPTY) }
+    id = self.strCount
+    off = self.strBytes.len
+    for i in 0..n {
+      self.strBytes.push(s.byte(i))
+    }
+    self.strOff.push(off)
+    self.strLen.push(n)
+    self.strHash.push(h)
+    self.strCount += 1
+    insertInternBucket(self, id, h)
+    return id
+  }
+
+  fn Arena.internSlice {
+    h = fnv1aSlice(buf, off, length)
+    mask = self.internCap - 1
+    slot = h.and(mask)
+    while true {
+      ent = self.internBuckets[slot]
+      if ent == 0 { break }
+      eh = ent - 1
+      ehHash = val.isRomHandle(eh) ? self.romStrHash[val.handleIndex(eh)] : self.strHash[eh]
+      if ehHash == h && matchHandleSlice(self, eh, buf, off, length) {
+        return eh
+      }
+      slot = (slot + 1).and(mask)
+    }
+    if !self.chargeMem(16 + length) { return val.mkRomHandle(ROM_STR_EMPTY) }
+    id = self.strCount
+    dstOff = self.strBytes.len
+    for i in 0..length {
+      self.strBytes.push(buf[off + i])
+    }
+    self.strOff.push(dstOff)
+    self.strLen.push(length)
+    self.strHash.push(h)
+    self.strCount += 1
+    insertInternBucket(self, id, h)
+    return id
+  }
+
+  fn Arena.strLength {
+    if val.isRomHandle(handle) {
+      return self.romStrLen[val.handleIndex(handle)]
+    }
+    return self.strLen[handle]
+  }
+
+  fn Arena.strByteAt {
+    if val.isRomHandle(handle) {
+      ri = val.handleIndex(handle)
+      return self.romStrBytes[self.romStrOff[ri] + idx]
+    }
+    return self.strBytes[self.strOff[handle] + idx]
+  }
+
+  fn Arena.strToVerin {
+    n = self.strLength(handle)
+    if n == 0 { return "" }
+    sb = str.builder(cap: n)
+    if val.isRomHandle(handle) {
+      ri = val.handleIndex(handle)
+      off = self.romStrOff[ri]
+      for i in 0..n {
+        sb.push.byte(self.romStrBytes[off + i])
+      }
+      return sb.str()
+    }
+    off = self.strOff[handle]
+    for i in 0..n {
+      sb.push.byte(self.strBytes[off + i])
+    }
+    return sb.str()
+  }
+
+  fn Arena.strCompare {
+    if h1 == h2 { return 0 }
+    n1 = self.strLength(h1)
+    n2 = self.strLength(h2)
+    m = n1 < n2 ? n1 : n2
+    for i in 0..m {
+      b1 = self.strByteAt(h1, i)
+      b2 = self.strByteAt(h2, i)
+      if b1 < b2 { return -1 }
+      if b1 > b2 { return 1 }
+    }
+    if n1 < n2 { return -1 }
+    if n1 > n2 { return 1 }
+    return 0
+  }
+
+  fn Arena.strConcat {
+    n1 = self.strLength(h1)
+    if n1 == 0 { return h2 }
+    n2 = self.strLength(h2)
+    if n2 == 0 { return h1 }
+    total = n1 + n2
+    tmp = u8[total]
+    for i in 0..n1 {
+      tmp[i] = self.strByteAt(h1, i)
+    }
+    for i in 0..n2 {
+      tmp[n1 + i] = self.strByteAt(h2, i)
+    }
+    return self.internSlice(tmp, 0, total)
+  }
+
+  fn Arena.allocIcSlot {
+    ic = self.ics
+    slot = ic.allocSlot(keyHandle)
+    self.ics = ic
+    return slot
+  }
+
+  fn Arena.allocObj {
+    sh = shapeHint >= shape.SHAPE_ROOT ? shapeHint : shape.SHAPE_ROOT
+    propN = self.shapes.getPropCount(sh)
+    cap = propN > 4 ? propN : 4
+    if !self.chargeMem(32 + cap * 8) { return NULL_HANDLE }
+
+    sOff = self.slotHi.len
+    for i in 0..cap {
+      self.slotHi.push(val.HI_PRIM)
+      self.slotLo.push(val.PRIM_UNDEFINED)
+    }
+
+    if self.objFreeHead != NULL_HANDLE {
+      id = self.objFreeHead
+      self.objFreeHead = self.objNextFree[id]
+      self.objShape[id] = sh
+      self.objProto[id] = protoHandle
+      self.objSlotsOff[id] = sOff
+      self.objSlotsLen[id] = propN
+      self.objSlotsCap[id] = cap
+      self.objFlags[id] = FLAG_EXTENSIBLE
+      self.objNextFree[id] = NULL_HANDLE
+      return id
+    }
+
+    id = self.objCount
+    self.objShape.push(sh)
+    self.objProto.push(protoHandle)
+    self.objSlotsOff.push(sOff)
+    self.objSlotsLen.push(propN)
+    self.objSlotsCap.push(cap)
+    self.objFlags.push(FLAG_EXTENSIBLE)
+    self.objNextFree.push(NULL_HANDLE)
+    self.objCount += 1
+    return id
+  }
+
+  fn Arena.getObjPropByKey {
+    cur = objHandle
+    depth = 0
+    while cur != NULL_HANDLE && depth < 64 {
+      if val.isRomHandle(cur) {
+        ri = val.handleIndex(cur)
+        sh = self.romObjShape[ri]
+        off = self.shapes.lookup(sh, keyHandle)
+        if off >= 0 {
+          idx = self.romObjSlotsOff[ri] + off
+          return val.mkTagged(self.romSlotHi[idx], self.romSlotLo[idx])
+        }
+        cur = self.romObjProto[ri]
+      } else {
+        sh = self.objShape[cur]
+        off = self.shapes.lookup(sh, keyHandle)
+        if off >= 0 {
+          idx = self.objSlotsOff[cur] + off
+          return val.mkTagged(self.slotHi[idx], self.slotLo[idx])
+        }
+        cur = self.objProto[cur]
+      }
+      depth += 1
+    }
+    return val.mkUndefined()
+  }
+
+  fn Arena.hasOwnProp {
+    if val.isRomHandle(objHandle) {
+      ri = val.handleIndex(objHandle)
+      return self.shapes.lookup(self.romObjShape[ri], keyHandle) >= 0
+    }
+    return self.shapes.lookup(self.objShape[objHandle], keyHandle) >= 0
+  }
+
+  fn growObjSlots(var a: Arena, objHandle: int, minCap: int): bool {
+    oldCap = a.objSlotsCap[objHandle]
+    newCap = oldCap * 2
+    if newCap < minCap { newCap = minCap }
+    if !a.chargeMem((newCap - oldCap) * 8) { return false }
+    oldOff = a.objSlotsOff[objHandle]
+    oldLen = a.objSlotsLen[objHandle]
+    newOff = a.slotHi.len
+    for i in 0..oldLen {
+      a.slotHi.push(a.slotHi[oldOff + i])
+      a.slotLo.push(a.slotLo[oldOff + i])
+    }
+    for i in oldLen..newCap {
+      a.slotHi.push(val.HI_PRIM)
+      a.slotLo.push(val.PRIM_UNDEFINED)
+    }
+    a.objSlotsOff[objHandle] = newOff
+    a.objSlotsCap[objHandle] = newCap
+    return true
+  }
+
+  fn Arena.setObjProp {
+    // SPEC 3.3.2: Frozen ROM handles are strictly immutable!
+    if val.isRomHandle(objHandle) {
+      return ERR_ROM_IMMUTABLE
+    }
+    flags = self.objFlags[objHandle]
+    if flags.and(FLAG_FROZEN) != 0 {
+      return ERR_FROZEN
+    }
+    sh = self.objShape[objHandle]
+    off = self.shapes.lookup(sh, keyHandle)
+    if off >= 0 {
+      idx = self.objSlotsOff[objHandle] + off
+      self.slotHi[idx] = vHi
+      self.slotLo[idx] = vLo
+      return OK
+    }
+    if flags.and(FLAG_EXTENSIBLE) == 0 {
+      return ERR_NOT_EXTENSIBLE
+    }
+    st = self.shapes
+    newSh = st.transition(sh, keyHandle)
+    self.shapes = st
+    newOff = self.shapes.getPropCount(newSh) - 1
+    if newOff >= self.objSlotsCap[objHandle] {
+      if !growObjSlots(self, objHandle, newOff + 1) {
+        return ERR_OOM
+      }
+    }
+    self.objShape[objHandle] = newSh
+    self.objSlotsLen[objHandle] = newOff + 1
+    idx = self.objSlotsOff[objHandle] + newOff
+    self.slotHi[idx] = vHi
+    self.slotLo[idx] = vLo
+    return OK
+  }
+
+  fn Arena.getPropIC {
+    // Fast 1-slot monomorphic IC hit check (SPEC 3.4 & 3.5: SHAPE_PROXY == 0 never hits!)
+    if !val.isRomHandle(objHandle) {
+      sh = self.objShape[objHandle]
+      if sh != shape.SHAPE_PROXY && sh == self.ics.cachedShape[icSlot] {
+        idx = self.objSlotsOff[objHandle] + self.ics.cachedOffset[icSlot]
+        return val.mkTagged(self.slotHi[idx], self.slotLo[idx])
+      }
+      key = self.ics.keyHandle[icSlot]
+      off = self.shapes.lookup(sh, key)
+      if off >= 0 {
+        ic = self.ics
+        ic.recordGet(icSlot, sh, off)
+        self.ics = ic
+        idx = self.objSlotsOff[objHandle] + off
+        return val.mkTagged(self.slotHi[idx], self.slotLo[idx])
+      }
+      return self.getObjPropByKey(self.objProto[objHandle], key)
+    }
+    return self.getObjPropByKey(objHandle, self.ics.keyHandle[icSlot])
+  }
+
+  fn Arena.setPropIC {
+    if val.isRomHandle(objHandle) {
+      return ERR_ROM_IMMUTABLE
+    }
+    flags = self.objFlags[objHandle]
+    if flags.and(FLAG_FROZEN) != 0 {
+      return ERR_FROZEN
+    }
+    sh = self.objShape[objHandle]
+    // Fast 1-slot IC hit (overwrite existing property or cached shape transition)
+    if sh != shape.SHAPE_PROXY && sh == self.ics.cachedShape[icSlot] && self.ics.targetShape[icSlot] != shape.SHAPE_PROXY {
+      toSh = self.ics.targetShape[icSlot]
+      off = self.ics.cachedOffset[icSlot]
+      if toSh == sh {
+        idx = self.objSlotsOff[objHandle] + off
+        self.slotHi[idx] = vHi
+        self.slotLo[idx] = vLo
+        return OK
+      }
+      if flags.and(FLAG_EXTENSIBLE) != 0 {
+        if off >= self.objSlotsCap[objHandle] {
+          if !growObjSlots(self, objHandle, off + 1) { return ERR_OOM }
+        }
+        self.objShape[objHandle] = toSh
+        self.objSlotsLen[objHandle] = off + 1
+        idx = self.objSlotsOff[objHandle] + off
+        self.slotHi[idx] = vHi
+        self.slotLo[idx] = vLo
+        return OK
+      }
+    }
+    key = self.ics.keyHandle[icSlot]
+    rc = self.setObjProp(objHandle, key, vHi, vLo)
+    if rc == OK {
+      newSh = self.objShape[objHandle]
+      off = self.shapes.lookup(newSh, key)
+      if off >= 0 {
+        ic = self.ics
+        ic.recordSet(icSlot, sh, newSh, off)
+        self.ics = ic
+      }
+    }
+    return rc
+  }
+
+  fn Arena.freezeObj {
+    if val.isRomHandle(objHandle) { return OK }
+    self.objFlags[objHandle] = FLAG_SEALED.or(FLAG_FROZEN)
+    return OK
+  }
+
+  fn Arena.isObjFrozen {
+    if val.isRomHandle(objHandle) { return true }
+    return self.objFlags[objHandle].and(FLAG_FROZEN) != 0
+  }
+
+  fn Arena.sealObj {
+    if val.isRomHandle(objHandle) { return OK }
+    self.objFlags[objHandle] = self.objFlags[objHandle].and(254).or(FLAG_SEALED)
+    return OK
+  }
+
+  fn Arena.isObjSealed {
+    if val.isRomHandle(objHandle) { return true }
+    return self.objFlags[objHandle].and(FLAG_SEALED) != 0 || self.objFlags[objHandle].and(FLAG_FROZEN) != 0
+  }
+
+  fn Arena.preventExtObj {
+    if val.isRomHandle(objHandle) { return OK }
+    self.objFlags[objHandle] = self.objFlags[objHandle].and(254)
+    return OK
+  }
+
+  fn Arena.isObjExtensible {
+    if val.isRomHandle(objHandle) { return false }
+    return self.objFlags[objHandle].and(FLAG_EXTENSIBLE) != 0
+  }
+
+  fn Arena.setObjProto {
+    if val.isRomHandle(objHandle) { return ERR_ROM_IMMUTABLE }
+    if self.objFlags[objHandle].and(FLAG_EXTENSIBLE) == 0 { return ERR_NOT_EXTENSIBLE }
+    self.objProto[objHandle] = protoHandle
+    return OK
+  }
+
+  fn Arena.defineAccessor {
+    if val.isRomHandle(objHandle) { return ERR_ROM_IMMUTABLE }
+    if self.objFlags[objHandle].and(FLAG_FROZEN) != 0 { return ERR_FROZEN }
+    self.objFlags[objHandle] = self.objFlags[objHandle].or(FLAG_HAS_ACCESSORS)
+    for i in 0..self.accCount {
+      if self.accObj[i] == objHandle && self.accKey[i] == keyHandle {
+        if !(gHi == val.HI_PRIM && gLo == val.PRIM_UNDEFINED) {
+          self.accGetHi[i] = gHi
+          self.accGetLo[i] = gLo
+        }
+        if !(sHi == val.HI_PRIM && sLo == val.PRIM_UNDEFINED) {
+          self.accSetHi[i] = sHi
+          self.accSetLo[i] = sLo
+        }
+        return OK
+      }
+    }
+    self.accObj.push(objHandle)
+    self.accKey.push(keyHandle)
+    self.accGetHi.push(gHi)
+    self.accGetLo.push(gLo)
+    self.accSetHi.push(sHi)
+    self.accSetLo.push(sLo)
+    self.accCount += 1
+    return OK
+  }
+
+  fn Arena.findAccessor {
+    if val.isRomHandle(objHandle) || objHandle >= self.objCount { return -1 }
+    if self.objFlags[objHandle].and(FLAG_HAS_ACCESSORS) == 0 { return -1 }
+    for i in 0..self.accCount {
+      if self.accObj[i] == objHandle && self.accKey[i] == keyHandle { return i }
+    }
+    return -1
+  }
+
+  fn Arena.delObjProp {
+    if val.isRomHandle(objHandle) { return ERR_ROM_IMMUTABLE }
+    flags = self.objFlags[objHandle]
+    if flags.and(FLAG_FROZEN) != 0 || flags.and(FLAG_SEALED) != 0 {
+      return ERR_FROZEN
+    }
+    sh = self.objShape[objHandle]
+    off = self.shapes.lookup(sh, keyHandle)
+    if off < 0 { return OK }
+    // Rebuild shape without deleted property to preserve insertion order
+    n = self.shapes.getPropCount(sh)
+    keysBuf = u32[n]
+    self.shapes.collectKeys(sh, keysBuf)
+    oldOff = self.objSlotsOff[objHandle]
+    newSh = shape.SHAPE_ROOT
+    writeIdx = 0
+    st = self.shapes
+    for i in 0..n {
+      k = keysBuf[i]
+      if k != keyHandle {
+        newSh = st.transition(newSh, k)
+        self.slotHi[oldOff + writeIdx] = self.slotHi[oldOff + i]
+        self.slotLo[oldOff + writeIdx] = self.slotLo[oldOff + i]
+        writeIdx += 1
+      }
+    }
+    self.shapes = st
+    self.objShape[objHandle] = newSh
+    self.objSlotsLen[objHandle] = writeIdx
+    return OK
+  }
+
+  fn Arena.allocArr {
+    cap = initialCap > 4 ? initialCap : 4
+    if !self.chargeMem(24 + cap * 8) { return NULL_HANDLE }
+    eOff = self.arrElemHi.len
+    for i in 0..cap {
+      self.arrElemHi.push(val.HI_PRIM)
+      self.arrElemLo.push(val.PRIM_UNDEFINED)
+    }
+    if self.arrFreeHead != NULL_HANDLE {
+      id = self.arrFreeHead
+      self.arrFreeHead = self.arrNextFree[id]
+      self.arrOff[id] = eOff
+      self.arrLen[id] = 0
+      self.arrCap[id] = cap
+      self.arrFlags[id] = FLAG_EXTENSIBLE
+      self.arrNextFree[id] = NULL_HANDLE
+      return id
+    }
+    id = self.arrCount
+    self.arrOff.push(eOff)
+    self.arrLen.push(0)
+    self.arrCap.push(cap)
+    self.arrFlags.push(FLAG_EXTENSIBLE)
+    self.arrNextFree.push(NULL_HANDLE)
+    self.arrCount += 1
+    return id
+  }
+
+  fn Arena.arrLength {
+    return self.arrLen[arrHandle]
+  }
+
+  fn Arena.getArrElem {
+    if idx < 0 || idx >= self.arrLen[arrHandle] {
+      return val.mkUndefined()
+    }
+    pos = self.arrOff[arrHandle] + idx
+    return val.mkTagged(self.arrElemHi[pos], self.arrElemLo[pos])
+  }
+
+  fn growArr(var a: Arena, arrHandle: int, minCap: int): bool {
+    oldCap = a.arrCap[arrHandle]
+    newCap = oldCap * 2
+    if newCap < minCap { newCap = minCap }
+    if !a.chargeMem((newCap - oldCap) * 8) { return false }
+    oldOff = a.arrOff[arrHandle]
+    oldLen = a.arrLen[arrHandle]
+    newOff = a.arrElemHi.len
+    for i in 0..oldLen {
+      a.arrElemHi.push(a.arrElemHi[oldOff + i])
+      a.arrElemLo.push(a.arrElemLo[oldOff + i])
+    }
+    for i in oldLen..newCap {
+      a.arrElemHi.push(val.HI_PRIM)
+      a.arrElemLo.push(val.PRIM_UNDEFINED)
+    }
+    a.arrOff[arrHandle] = newOff
+    a.arrCap[arrHandle] = newCap
+    return true
+  }
+
+  fn Arena.setArrElem {
+    if val.isRomHandle(arrHandle) { return ERR_ROM_IMMUTABLE }
+    if self.arrFlags[arrHandle].and(FLAG_FROZEN) != 0 { return ERR_FROZEN }
+    if idx < 0 { return OK }
+    if idx >= self.arrCap[arrHandle] {
+      if !growArr(self, arrHandle, idx + 1) { return ERR_OOM }
+    }
+    curLen = self.arrLen[arrHandle]
+    base = self.arrOff[arrHandle]
+    // Fill any sparse gap with undefined
+    if idx > curLen {
+      for g in curLen..idx {
+        self.arrElemHi[base + g] = val.HI_PRIM
+        self.arrElemLo[base + g] = val.PRIM_UNDEFINED
+      }
+    }
+    self.arrElemHi[base + idx] = vHi
+    self.arrElemLo[base + idx] = vLo
+    if idx >= curLen {
+      self.arrLen[arrHandle] = idx + 1
+    }
+    return OK
+  }
+
+  fn Arena.arrPush {
+    if val.isRomHandle(arrHandle) { return ERR_ROM_IMMUTABLE }
+    if self.arrFlags[arrHandle].and(FLAG_FROZEN) != 0 { return ERR_FROZEN }
+    n = self.arrLen[arrHandle]
+    if n >= self.arrCap[arrHandle] {
+      if !growArr(self, arrHandle, n + 1) { return ERR_OOM }
+    }
+    pos = self.arrOff[arrHandle] + n
+    self.arrElemHi[pos] = vHi
+    self.arrElemLo[pos] = vLo
+    self.arrLen[arrHandle] = n + 1
+    return OK
+  }
+
+  fn Arena.arrPop {
+    n = self.arrLen[arrHandle]
+    if n == 0 { return val.mkUndefined() }
+    pos = self.arrOff[arrHandle] + (n - 1)
+    res = val.mkTagged(self.arrElemHi[pos], self.arrElemLo[pos])
+    self.arrLen[arrHandle] = n - 1
+    return res
+  }
+
+  fn Arena.allocUpval {
+    if !self.chargeMem(24) { return NULL_HANDLE }
+    if self.upvalFreeHead != NULL_HANDLE {
+      id = self.upvalFreeHead
+      self.upvalFreeHead = self.upvalNextFree[id]
+      self.upvalHi[id] = vHi
+      self.upvalLo[id] = vLo
+      self.upvalIsOpen[id] = isOpen ? 1 : 0
+      self.upvalRegIdx[id] = regIdx
+      self.upvalFlags[id] = 0
+      self.upvalNextFree[id] = NULL_HANDLE
+      return id
+    }
+    id = self.upvalCount
+    self.upvalHi.push(vHi)
+    self.upvalLo.push(vLo)
+    self.upvalIsOpen.push(isOpen ? 1 : 0)
+    self.upvalRegIdx.push(regIdx)
+    self.upvalFlags.push(0)
+    self.upvalNextFree.push(NULL_HANDLE)
+    self.upvalCount += 1
+    return id
+  }
+
+  fn Arena.allocClosure {
+    if !self.chargeMem(24 + upvalCount * 4) { return NULL_HANDLE }
+    uOff = self.closUpvalIds.len
+    for i in 0..upvalCount {
+      self.closUpvalIds.push(0)
+    }
+    if self.closFreeHead != NULL_HANDLE {
+      id = self.closFreeHead
+      self.closFreeHead = self.closNextFree[id]
+      self.closFnId[id] = fnId
+      self.closUpvalOff[id] = uOff
+      self.closUpvalCount[id] = upvalCount
+      self.closFlags[id] = 0
+      self.closNextFree[id] = NULL_HANDLE
+      return id
+    }
+    id = self.closCount
+    self.closFnId.push(fnId)
+    self.closUpvalOff.push(uOff)
+    self.closUpvalCount.push(upvalCount)
+    self.closFlags.push(0)
+    self.closNextFree.push(NULL_HANDLE)
+    self.closCount += 1
+    return id
+  }
+
+  fn Arena.allocProxy {
+    if !self.chargeMem(24) { return NULL_HANDLE }
+    id = self.proxyCount
+    self.proxyTargetHi.push(tHi)
+    self.proxyTargetLo.push(tLo)
+    self.proxyHandlerHi.push(hHi)
+    self.proxyHandlerLo.push(hLo)
+    self.proxyRevoked.push(0)
+    self.proxyCount += 1
+    return id
+  }
+
+  fn Arena.allocRegex {
+    if !self.chargeMem(32) { return NULL_HANDLE }
+    id = self.reCount
+    self.rePatHandle.push(patH)
+    self.reFlagsHandle.push(flgH)
+    self.reFlagsBits.push(flgBits)
+    self.reLastIndex.push(0)
+    self.reCount += 1
+    return id
+  }
+
+  fn Arena.allocSymbol {
+    if !self.chargeMem(8) { return NULL_HANDLE }
+    id = self.symCount
+    self.symDesc.push(descH)
+    self.symCount += 1
+    return id
+  }
+
+  fn Arena.symbolFor {
+    for i in 0..self.symForCount {
+      if self.symForKey[i] == keyH { return self.symForId[i] }
+    }
+    id = self.allocSymbol(keyH)
+    self.symForKey.push(keyH)
+    self.symForId.push(id)
+    self.symForCount += 1
+    return id
+  }
+
+  fn Arena.allocDate {
+    if !self.chargeMem(16) { return NULL_HANDLE }
+    id = self.dateCount
+    self.dateMsHi.push(msHi)
+    self.dateMsLo.push(msLo)
+    self.dateCount += 1
+    return id
+  }
+
+  fn Arena.allocUrl {
+    if !self.chargeMem(48) { return NULL_HANDLE }
+    id = self.urlCount
+    self.urlHref.push(hrefH)
+    self.urlProto.push(protoH)
+    self.urlHost.push(hostH)
+    self.urlHostname.push(hnH)
+    self.urlPort.push(portH)
+    self.urlPathname.push(pathH)
+    self.urlSearch.push(searchH)
+    self.urlHash.push(hashH)
+    self.urlOrigin.push(origH)
+    self.urlParamsId.push(spId)
+    self.urlCount += 1
+    return id
+  }
+
+  fn Arena.allocUrlParams {
+    if !self.chargeMem(16) { return NULL_HANDLE }
+    id = self.spCount
+    self.spCount += 1
+    return id
+  }
+
+  fn Arena.spAppend {
+    self.spEntryOwner.push(spId)
+    self.spEntryKey.push(kH)
+    self.spEntryVal.push(vH)
+    self.spEntryDel.push(0)
+    self.spEntryCount += 1
+  }
+
+  fn Arena.spSet {
+    found = false
+    for i in 0..self.spEntryCount {
+      if self.spEntryOwner[i] == spId && self.spEntryDel[i] == 0 && self.spEntryKey[i] == kH {
+        if !found {
+          self.spEntryVal[i] = vH
+          found = true
+        } else {
+          self.spEntryDel[i] = 1
+        }
+      }
+    }
+    if !found { self.spAppend(spId, kH, vH) }
+  }
+
+  fn Arena.spDelete {
+    for i in 0..self.spEntryCount {
+      if self.spEntryOwner[i] == spId && self.spEntryDel[i] == 0 && self.spEntryKey[i] == kH {
+        self.spEntryDel[i] = 1
+      }
+    }
+  }
+
+  fn Arena.spGet {
+    for i in 0..self.spEntryCount {
+      if self.spEntryOwner[i] == spId && self.spEntryDel[i] == 0 && self.spEntryKey[i] == kH {
+        return self.spEntryVal[i]
+      }
+    }
+    return NULL_HANDLE
+  }
+
+  fn Arena.spHas {
+    return self.spGet(spId, kH) != NULL_HANDLE
+  }
+
+  fn Arena.allocBoundFn {
+    if !self.chargeMem(32) { return NULL_HANDLE }
+    id = self.boundCount
+    self.boundFnHi.push(fnHi)
+    self.boundFnLo.push(fnLo)
+    self.boundThisHi.push(thisHi)
+    self.boundThisLo.push(thisLo)
+    self.boundArgsArr.push(argsArr)
+    self.boundCount += 1
+    return id
+  }
+
+  fn Arena.nextRngU32 {
+    x = self.rngState
+    if x == 0 { x = 2463534242 }
+    x = x.xor(x.shl(13)).and(4294967295)
+    x = x.xor(x.shr.u(17)).and(4294967295)
+    x = x.xor(x.shl(5)).and(4294967295)
+    self.rngState = x
+    return x
+  }
+
+  fn Arena.allocPromise {
+    if !self.chargeMem(24) { return NULL_HANDLE }
+    id = self.promCount
+    self.promState.push(0)
+    self.promValHi.push(val.HI_PRIM)
+    self.promValLo.push(val.PRIM_UNDEFINED)
+    self.promCount += 1
+    return id
+  }
+
+  fn Arena.allocFrame {
+    if !self.chargeMem(48 + regCount * 8) { return NULL_HANDLE }
+    id = self.frameCount
+    off = self.frameRegsHi.len
+    for i in 0..regCount {
+      self.frameRegsHi.push(val.HI_PRIM)
+      self.frameRegsLo.push(val.PRIM_UNDEFINED)
+    }
+    self.frameFnId.push(fnId)
+    self.frameClosId.push(closId)
+    self.framePc.push(pc)
+    self.frameRegOff.push(off)
+    self.frameRegCount.push(regCount)
+    self.frameDstReg.push(dstReg)
+    self.framePromId.push(promId)
+    self.frameDone.push(0)
+    self.frameIsGen.push(isGen)
+    self.frameThisHi.push(thisHi)
+    self.frameThisLo.push(thisLo)
+    self.frameCount += 1
+    return id
+  }
+
+  fn Arena.allocToolCall {
+    if !self.chargeMem(32) { return NULL_HANDLE }
+    id = self.toolCount
+    self.toolNameHandle.push(nameH)
+    self.toolArgsJsonHandle.push(argsJsonH)
+    self.toolPromId.push(promId)
+    self.toolResolved.push(0)
+    self.toolCount += 1
+    return id
+  }
+
+  fn Arena.gcResetMarks {
+    clearMask = 247 // ~FLAG_GC_MARK (0xff ^ 8)
+    for i in 0..self.objCount {
+      self.objFlags[i] = self.objFlags[i].and(clearMask)
+    }
+    for i in 0..self.arrCount {
+      self.arrFlags[i] = self.arrFlags[i].and(clearMask)
+    }
+    for i in 0..self.closCount {
+      self.closFlags[i] = self.closFlags[i].and(clearMask)
+    }
+    for i in 0..self.upvalCount {
+      self.upvalFlags[i] = self.upvalFlags[i].and(clearMask)
+    }
+    self.gcWorkHi = u32[](cap: 128)
+    self.gcWorkLo = u32[](cap: 128)
+  }
+
+  fn Arena.gcMarkRoot {
+    if !val.isHeapRef(vHi) { return }
+    if val.isRomHandle(vLo) { return }
+    self.gcWorkHi.push(vHi)
+    self.gcWorkLo.push(vLo)
+  }
+
+  fn Arena.gcDrainWorklist {
+    wIdx = 0
+    while wIdx < self.gcWorkHi.len {
+      vHi = self.gcWorkHi[wIdx]
+      vLo = self.gcWorkLo[wIdx]
+      wIdx += 1
+      if val.isRomHandle(vLo) { continue }
+
+      if vHi == val.HI_OBJ || vHi == val.HI_ERROR {
+        if vLo < self.objCount && self.objFlags[vLo].and(FLAG_GC_MARK) == 0 && self.objFlags[vLo].and(FLAG_FREE) == 0 {
+          self.objFlags[vLo] = self.objFlags[vLo].or(FLAG_GC_MARK)
+          pr = self.objProto[vLo]
+          if pr != NULL_HANDLE && !val.isRomHandle(pr) {
+            self.gcWorkHi.push(val.HI_OBJ)
+            self.gcWorkLo.push(pr)
+          }
+          off = self.objSlotsOff[vLo]
+          n = self.objSlotsLen[vLo]
+          for i in 0..n {
+            sh = self.slotHi[off + i]
+            sl = self.slotLo[off + i]
+            if val.isHeapRef(sh) && !val.isRomHandle(sl) {
+              self.gcWorkHi.push(sh)
+              self.gcWorkLo.push(sl)
+            }
+          }
+          if self.objFlags[vLo].and(FLAG_HAS_ACCESSORS) != 0 {
+            for ai in 0..self.accCount {
+              if self.accObj[ai] == vLo {
+                gh = self.accGetHi[ai]; gl = self.accGetLo[ai]
+                xh = self.accSetHi[ai]; xl = self.accSetLo[ai]
+                if val.isHeapRef(gh) && !val.isRomHandle(gl) { self.gcWorkHi.push(gh); self.gcWorkLo.push(gl) }
+                if val.isHeapRef(xh) && !val.isRomHandle(xl) { self.gcWorkHi.push(xh); self.gcWorkLo.push(xl) }
+              }
+            }
+          }
+        }
+      } else if vHi == val.HI_ARR {
+        if vLo < self.arrCount && self.arrFlags[vLo].and(FLAG_GC_MARK) == 0 && self.arrFlags[vLo].and(FLAG_FREE) == 0 {
+          self.arrFlags[vLo] = self.arrFlags[vLo].or(FLAG_GC_MARK)
+          off = self.arrOff[vLo]
+          n = self.arrLen[vLo]
+          for i in 0..n {
+            eh = self.arrElemHi[off + i]
+            el = self.arrElemLo[off + i]
+            if val.isHeapRef(eh) && !val.isRomHandle(el) {
+              self.gcWorkHi.push(eh)
+              self.gcWorkLo.push(el)
+            }
+          }
+        }
+      } else if vHi == val.HI_CLOSURE {
+        if vLo < self.closCount && self.closFlags[vLo].and(FLAG_GC_MARK) == 0 && self.closFlags[vLo].and(FLAG_FREE) == 0 {
+          self.closFlags[vLo] = self.closFlags[vLo].or(FLAG_GC_MARK)
+          uOff = self.closUpvalOff[vLo]
+          uN = self.closUpvalCount[vLo]
+          for i in 0..uN {
+            uid = self.closUpvalIds[uOff + i]
+            if uid < self.upvalCount && self.upvalFlags[uid].and(FLAG_GC_MARK) == 0 {
+              self.upvalFlags[uid] = self.upvalFlags[uid].or(FLAG_GC_MARK)
+              if self.upvalIsOpen[uid] == 0 {
+                uh = self.upvalHi[uid]
+                ul = self.upvalLo[uid]
+                if val.isHeapRef(uh) && !val.isRomHandle(ul) {
+                  self.gcWorkHi.push(uh)
+                  self.gcWorkLo.push(ul)
+                }
+              }
+            }
+          }
+        }
+      } else if vHi == val.HI_PROXY {
+        if vLo < self.proxyCount {
+          th = self.proxyTargetHi[vLo]
+          tl = self.proxyTargetLo[vLo]
+          if val.isHeapRef(th) && !val.isRomHandle(tl) {
+            self.gcWorkHi.push(th)
+            self.gcWorkLo.push(tl)
+          }
+          hh = self.proxyHandlerHi[vLo]
+          hl = self.proxyHandlerLo[vLo]
+          if val.isHeapRef(hh) && !val.isRomHandle(hl) {
+            self.gcWorkHi.push(hh)
+            self.gcWorkLo.push(hl)
+          }
+        }
+      } else if vHi == val.HI_MAP {
+        if vLo < self.cols.mapCount {
+          e = self.cols.mapHead[vLo]
+          while e != collections.NO_ENTRY {
+            if self.cols.entDeleted[e] == 0 {
+              kh = self.cols.entKeyHi[e]; kl = self.cols.entKeyLo[e]
+              vh = self.cols.entValHi[e]; vl = self.cols.entValLo[e]
+              if val.isHeapRef(kh) && !val.isRomHandle(kl) { self.gcWorkHi.push(kh); self.gcWorkLo.push(kl) }
+              if val.isHeapRef(vh) && !val.isRomHandle(vl) { self.gcWorkHi.push(vh); self.gcWorkLo.push(vl) }
+            }
+            e = self.cols.entNext[e]
+          }
+        }
+      } else if vHi == val.HI_SET {
+        if vLo < self.cols.setCount {
+          e = self.cols.setHead[vLo]
+          while e != collections.NO_ENTRY {
+            if self.cols.entDeleted[e] == 0 {
+              kh = self.cols.entKeyHi[e]; kl = self.cols.entKeyLo[e]
+              if val.isHeapRef(kh) && !val.isRomHandle(kl) { self.gcWorkHi.push(kh); self.gcWorkLo.push(kl) }
+            }
+            e = self.cols.entNext[e]
+          }
+        }
+      } else if vHi == val.HI_PROMISE {
+        if vLo < self.promCount {
+          ph = self.promValHi[vLo]; pl = self.promValLo[vLo]
+          if val.isHeapRef(ph) && !val.isRomHandle(pl) { self.gcWorkHi.push(ph); self.gcWorkLo.push(pl) }
+        }
+      } else if vHi == val.HI_BOUND_FN {
+        if vLo < self.boundCount {
+          bh = self.boundFnHi[vLo]; bl = self.boundFnLo[vLo]
+          th = self.boundThisHi[vLo]; tl = self.boundThisLo[vLo]
+          if val.isHeapRef(bh) && !val.isRomHandle(bl) { self.gcWorkHi.push(bh); self.gcWorkLo.push(bl) }
+          if val.isHeapRef(th) && !val.isRomHandle(tl) { self.gcWorkHi.push(th); self.gcWorkLo.push(tl) }
+          self.gcWorkHi.push(val.HI_ARR); self.gcWorkLo.push(self.boundArgsArr[vLo])
+        }
+      }
+    }
+  }
+
+  fn Arena.gcSweep {
+    reclaimed = 0
+    for i in 0..self.objCount {
+      fl = self.objFlags[i]
+      if fl.and(FLAG_FREE) == 0 && fl.and(FLAG_GC_MARK) == 0 {
+        freedBytes = 32 + self.objSlotsCap[i] * 8
+        self.objFlags[i] = FLAG_FREE
+        self.objNextFree[i] = self.objFreeHead
+        self.objFreeHead = i
+        if self.memBytes >= freedBytes { self.memBytes -= freedBytes }
+        reclaimed += 1
+      }
+    }
+    for i in 0..self.arrCount {
+      fl = self.arrFlags[i]
+      if fl.and(FLAG_FREE) == 0 && fl.and(FLAG_GC_MARK) == 0 {
+        freedBytes = 24 + self.arrCap[i] * 8
+        self.arrFlags[i] = FLAG_FREE
+        self.arrNextFree[i] = self.arrFreeHead
+        self.arrFreeHead = i
+        if self.memBytes >= freedBytes { self.memBytes -= freedBytes }
+        reclaimed += 1
+      }
+    }
+    for i in 0..self.closCount {
+      fl = self.closFlags[i]
+      if fl.and(FLAG_FREE) == 0 && fl.and(FLAG_GC_MARK) == 0 {
+        freedBytes = 24 + self.closUpvalCount[i] * 4
+        self.closFlags[i] = FLAG_FREE
+        self.closNextFree[i] = self.closFreeHead
+        self.closFreeHead = i
+        if self.memBytes >= freedBytes { self.memBytes -= freedBytes }
+        reclaimed += 1
+      }
+    }
+    for i in 0..self.upvalCount {
+      fl = self.upvalFlags[i]
+      if fl.and(FLAG_FREE) == 0 && fl.and(FLAG_GC_MARK) == 0 {
+        self.upvalFlags[i] = FLAG_FREE
+        self.upvalNextFree[i] = self.upvalFreeHead
+        self.upvalFreeHead = i
+        if self.memBytes >= 24 { self.memBytes -= 24 }
+        reclaimed += 1
+      }
+    }
+    self.gcRuns += 1
+    return reclaimed
+  }
+}

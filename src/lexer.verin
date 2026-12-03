@@ -1,0 +1,1082 @@
+/// Zero-copy JS/TS lexer over `bytes(src)` using dense `match b` dispatch
+/// (auto-lowers to WASM `br_table` / LLVM `switch i32`).
+unit lexer
+
+interface {
+  // Token kinds
+  const TK_EOF: int = 0
+  const TK_IDENT: int = 1
+  const TK_NUM: int = 2
+  const TK_STR: int = 3
+  const TK_TMPL_NO_SUB: int = 4  // `plain`
+  const TK_TMPL_HEAD: int = 5    // `head ${
+  const TK_TMPL_MID: int = 6     // } mid ${
+  const TK_TMPL_TAIL: int = 7    // } tail`
+  const TK_REGEX: int = 8        // /pattern/flags (strBytes stores pat + '\0' + flags)
+
+  // Punctuators
+  const TK_LPAREN: int = 10      // (
+  const TK_RPAREN: int = 11      // )
+  const TK_LBRACE: int = 12      // {
+  const TK_RBRACE: int = 13      // }
+  const TK_LBRACK: int = 14      // [
+  const TK_RBRACK: int = 15      // ]
+  const TK_DOT: int = 16         // .
+  const TK_COMMA: int = 17       // ,
+  const TK_SEMI: int = 18        // ;
+  const TK_COLON: int = 19       // :
+  const TK_QUESTION: int = 20    // ?
+  const TK_QDOT: int = 21        // ?.
+  const TK_DOTDOTDOT: int = 22   // ...
+  const TK_ARROW: int = 23       // =>
+
+  // Arithmetic & Bitwise
+  const TK_PLUS: int = 24        // +
+  const TK_MINUS: int = 25       // -
+  const TK_STAR: int = 26        // *
+  const TK_SLASH: int = 27       // /
+  const TK_PERCENT: int = 28     // %
+  const TK_STARSTAR: int = 29    // **
+  const TK_PLUSPLUS: int = 30    // ++
+  const TK_MINUSMINUS: int = 31  // --
+  const TK_AMP: int = 32         // &
+  const TK_PIPE: int = 33        // |
+  const TK_CARET: int = 34       // ^
+  const TK_TILDE: int = 35       // ~
+  const TK_SHL: int = 36         // <<
+  const TK_SHR: int = 37         // >>
+  const TK_USHR: int = 38        // >>>
+  const TK_BANG: int = 39        // !
+
+  // Logical & Comparison
+  const TK_AND: int = 40         // &&
+  const TK_OR: int = 41          // ||
+  const TK_QQ: int = 42          // ??
+  const TK_EQ: int = 43          // ==
+  const TK_NEQ: int = 44         // !=
+  const TK_EQEQ: int = 45        // ===
+  const TK_NEQEQ: int = 46       // !==
+  const TK_LT: int = 47          // <
+  const TK_LE: int = 48          // <=
+  const TK_GT: int = 49          // >
+  const TK_GE: int = 50          // >=
+
+  // Assignment
+  const TK_ASSIGN: int = 51      // =
+  const TK_PLUSEQ: int = 52      // +=
+  const TK_MINUSEQ: int = 53     // -=
+  const TK_STAREQ: int = 54      // *=
+  const TK_SLASHEQ: int = 55     // /=
+  const TK_PERCENTEQ: int = 56   // %=
+  const TK_STARSTAREQ: int = 57  // **=
+  const TK_AMPEQ: int = 58       // &=
+  const TK_PIPEEQ: int = 59      // |=
+  const TK_CARETEQ: int = 60     // ^=
+  const TK_SHLEQ: int = 61       // <<=
+  const TK_SHREQ: int = 62       // >>=
+  const TK_USHREQ: int = 63      // >>>=
+  const TK_ANDEQ: int = 64       // &&=
+  const TK_OREQ: int = 65        // ||=
+  const TK_QQEQ: int = 66        // ??=
+
+  // Keywords
+  const TK_LET: int = 70
+  const TK_CONST: int = 71
+  const TK_VAR: int = 72
+  const TK_FUNCTION: int = 73
+  const TK_RETURN: int = 74
+  const TK_IF: int = 75
+  const TK_ELSE: int = 76
+  const TK_WHILE: int = 77
+  const TK_DO: int = 78
+  const TK_FOR: int = 79
+  const TK_BREAK: int = 80
+  const TK_CONTINUE: int = 81
+  const TK_SWITCH: int = 82
+  const TK_CASE: int = 83
+  const TK_DEFAULT: int = 84
+  const TK_TRY: int = 85
+  const TK_CATCH: int = 86
+  const TK_FINALLY: int = 87
+  const TK_THROW: int = 88
+  const TK_NEW: int = 89
+  const TK_TYPEOF: int = 90
+  const TK_VOID: int = 91
+  const TK_DELETE: int = 92
+  const TK_IN: int = 93
+  const TK_INSTANCEOF: int = 94
+  const TK_THIS: int = 95
+  const TK_TRUE: int = 96
+  const TK_FALSE: int = 97
+  const TK_NULL: int = 98
+  const TK_WITH: int = 99        // Forbidden in Exocomp!
+  const TK_CLASS: int = 100
+  const TK_EXTENDS: int = 101
+  const TK_SUPER: int = 102
+  const TK_ENUM: int = 103
+  const TK_IMPORT: int = 104
+  const TK_EXPORT: int = 105
+  const TK_AWAIT: int = 106
+  const TK_YIELD: int = 107
+
+  /// Flat SoA token stream produced by lex().
+  struct TokenStream {
+    src: str
+    kind: u32[]
+    start: u32[]
+    length: u32[]
+    line: u32[]
+    col: u32[]
+    hadNewline: u8[]
+    // Index into numHi/numLo (for TK_NUM) or strOff/strLen (for TK_STR / TK_TMPL_*)
+    extra: u32[]
+    numHi: u32[]
+    numLo: u32[]
+    strBytes: u8[]
+    strOff: u32[]
+    strLen: u32[]
+    count: int
+    errMsg: str
+    errLine: int
+    errCol: int
+    invariant self.count >= 0
+
+    /// Return the raw source slice of token `idx`.
+    pure fn sliceOf(self, idx: int): str
+    /// Return true if token `idx` has exact source text `text`.
+    pure fn textIs(self, idx: int, text: str): bool
+    /// Return decoded UTF-8 string of a TK_STR or TK_TMPL_* token.
+    pure fn decodedStr(self, idx: int): str
+  }
+
+  /// Tokenize JS/TS source into a flat TokenStream.
+  pure fn lex(src: str): TokenStream
+}
+
+impl {
+  pure fn isIdentStart(c: int): bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c >= 128
+  }
+
+  pure fn isIdentCont(c: int): bool {
+    return isIdentStart(c) || (c >= 48 && c <= 57)
+  }
+
+  pure fn hexVal(c: int): int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+  }
+
+  pure fn matchKeyword(src: str, start: int, n: int): int {
+    if n < 2 || n > 10 { return TK_IDENT }
+    c0 = src.byte(start)
+    return match c0 {
+      98 => { // b: break
+        if n == 5 && src.slice(start, start + n) == "break" { return TK_BREAK }
+        return TK_IDENT
+      }
+      99 => { // c: case, catch, class, const, continue
+        s = src.slice(start, start + n)
+        if s == "const" { return TK_CONST }
+        if s == "case" { return TK_CASE }
+        if s == "catch" { return TK_CATCH }
+        if s == "continue" { return TK_CONTINUE }
+        if s == "class" { return TK_CLASS }
+        return TK_IDENT
+      }
+      100 => { // d: default, delete, do
+        s = src.slice(start, start + n)
+        if s == "do" { return TK_DO }
+        if s == "default" { return TK_DEFAULT }
+        if s == "delete" { return TK_DELETE }
+        return TK_IDENT
+      }
+      101 => { // e: else, enum, export, extends
+        s = src.slice(start, start + n)
+        if s == "else" { return TK_ELSE }
+        if s == "enum" { return TK_ENUM }
+        if s == "export" { return TK_EXPORT }
+        if s == "extends" { return TK_EXTENDS }
+        return TK_IDENT
+      }
+      102 => { // f: false, finally, for, function
+        s = src.slice(start, start + n)
+        if s == "for" { return TK_FOR }
+        if s == "false" { return TK_FALSE }
+        if s == "function" { return TK_FUNCTION }
+        if s == "finally" { return TK_FINALLY }
+        return TK_IDENT
+      }
+      105 => { // i: if, import, in, instanceof
+        s = src.slice(start, start + n)
+        if s == "if" { return TK_IF }
+        if s == "in" { return TK_IN }
+        if s == "instanceof" { return TK_INSTANCEOF }
+        if s == "import" { return TK_IMPORT }
+        return TK_IDENT
+      }
+      108 => { // l: let
+        if n == 3 && src.slice(start, start + n) == "let" { return TK_LET }
+        return TK_IDENT
+      }
+      110 => { // n: new, null
+        s = src.slice(start, start + n)
+        if s == "new" { return TK_NEW }
+        if s == "null" { return TK_NULL }
+        return TK_IDENT
+      }
+      114 => { // r: return
+        if n == 6 && src.slice(start, start + n) == "return" { return TK_RETURN }
+        return TK_IDENT
+      }
+      115 => { // s: super, switch
+        s = src.slice(start, start + n)
+        if s == "switch" { return TK_SWITCH }
+        if s == "super" { return TK_SUPER }
+        return TK_IDENT
+      }
+      116 => { // t: this, throw, true, try, typeof
+        s = src.slice(start, start + n)
+        if s == "true" { return TK_TRUE }
+        if s == "this" { return TK_THIS }
+        if s == "try" { return TK_TRY }
+        if s == "throw" { return TK_THROW }
+        if s == "typeof" { return TK_TYPEOF }
+        return TK_IDENT
+      }
+      118 => { // v: var, void
+        s = src.slice(start, start + n)
+        if s == "var" { return TK_VAR }
+        if s == "void" { return TK_VOID }
+        return TK_IDENT
+      }
+      119 => { // w: while, with
+        s = src.slice(start, start + n)
+        if s == "while" { return TK_WHILE }
+        if s == "with" { return TK_WITH }
+        return TK_IDENT
+      }
+      97 => { // a: await
+        s = src.slice(start, start + n)
+        if s == "await" { return TK_AWAIT }
+        return TK_IDENT
+      }
+      121 => { // y: yield
+        s = src.slice(start, start + n)
+        if s == "yield" { return TK_YIELD }
+        return TK_IDENT
+      }
+      _ => TK_IDENT
+    }
+  }
+
+  pure fn prevAllowsRegex(ts: TokenStream): bool {
+    if ts.count == 0 { return true }
+    pk = ts.kind[ts.count - 1]
+    if (pk == TK_IDENT || pk == TK_NUM || pk == TK_STR || pk == TK_TMPL_NO_SUB || pk == TK_TMPL_TAIL || pk == TK_REGEX || pk == TK_RPAREN || pk == TK_RBRACK || pk == TK_THIS || pk == TK_TRUE || pk == TK_FALSE || pk == TK_NULL || pk == TK_SUPER || pk == TK_PLUSPLUS || pk == TK_MINUSMINUS) {
+      return false
+    }
+    return true
+  }
+
+  fn pushTok(var ts: TokenStream, k: int, st: int, ln: int, lineNo: int, colNo: int, nl: int, ex: int) {
+    ts.kind.push(k)
+    ts.start.push(st)
+    ts.length.push(ln)
+    ts.line.push(lineNo)
+    ts.col.push(colNo)
+    ts.hadNewline.push(nl)
+    ts.extra.push(ex)
+    ts.count += 1
+  }
+
+  fn pushUtf8Bytes(var ts: TokenStream, cp: int) {
+    if cp < 128 {
+      ts.strBytes.push(cp)
+    } else if cp < 2048 {
+      ts.strBytes.push(192.or(cp.shr.u(6)))
+      ts.strBytes.push(128.or(cp.and(63)))
+    } else if cp < 65536 {
+      ts.strBytes.push(224.or(cp.shr.u(12)))
+      ts.strBytes.push(128.or(cp.shr.u(6).and(63)))
+      ts.strBytes.push(128.or(cp.and(63)))
+    } else {
+      ts.strBytes.push(240.or(cp.shr.u(18)))
+      ts.strBytes.push(128.or(cp.shr.u(12).and(63)))
+      ts.strBytes.push(128.or(cp.shr.u(6).and(63)))
+      ts.strBytes.push(128.or(cp.and(63)))
+    }
+  }
+
+  pure fn pow10(exp: int): float {
+    if exp == 0 { return 1.0 }
+    neg = exp < 0
+    e = neg ? -exp : exp
+    res: float = 1.0
+    base: float = 10.0
+    while e > 0 {
+      if e.and(1) != 0 { res = res * base }
+      base = base * base
+      e = e.shr.u(1)
+    }
+    return neg ? (1.0 / res) : res
+  }
+
+  /// Parse a scanned numeric token slice [st, en) into an exact IEEE-754 f64.
+  pure fn parseNumSlice(b: u8[], st: int, en: int): float {
+    i = st
+    valF: float = 0.0
+    if i + 2 <= en && b[i] == 48 && (b[i + 1] == 120 || b[i + 1] == 88) {
+      i += 2
+      while i < en {
+        if b[i] != 95 { valF = valF * 16.0 + (hexVal(b[i]) + 0.0) }
+        i += 1
+      }
+      return valF
+    }
+    if i + 2 <= en && b[i] == 48 && (b[i + 1] == 98 || b[i + 1] == 66) {
+      i += 2
+      while i < en {
+        if b[i] != 95 { valF = valF * 2.0 + ((b[i] - 48) + 0.0) }
+        i += 1
+      }
+      return valF
+    }
+    if i + 2 <= en && b[i] == 48 && (b[i + 1] == 111 || b[i + 1] == 79) {
+      i += 2
+      while i < en {
+        if b[i] != 95 { valF = valF * 8.0 + ((b[i] - 48) + 0.0) }
+        i += 1
+      }
+      return valF
+    }
+    while i < en && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) {
+      if b[i] != 95 { valF = valF * 10.0 + ((b[i] - 48) + 0.0) }
+      i += 1
+    }
+    if i < en && b[i] == 46 {
+      i += 1
+      scale: float = 0.1
+      while i < en && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) {
+        if b[i] != 95 {
+          valF = valF + ((b[i] - 48) + 0.0) * scale
+          scale = scale * 0.1
+        }
+        i += 1
+      }
+    }
+    if i < en && (b[i] == 101 || b[i] == 69) {
+      i += 1
+      expNeg = false
+      if i < en && (b[i] == 43 || b[i] == 45) {
+        expNeg = b[i] == 45
+        i += 1
+      }
+      exp = 0
+      while i < en && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) {
+        if b[i] != 95 { exp = exp * 10 + (b[i] - 48) }
+        i += 1
+      }
+      valF = valF * pow10(expNeg ? -exp : exp)
+    }
+    return valF
+  }
+
+  fn pushNumTok(var ts: TokenStream, b: u8[], st: int, en: int, lineNo: int, colNo: int, seenNl: int) {
+    valF: float = parseNumSlice(b, st, en)
+    ni = ts.numHi.len
+    ts.numHi.push(f64.bitsHi(valF))
+    ts.numLo.push(f64.bitsLo(valF))
+    pushTok(ts, TK_NUM, st, en - st, lineNo, colNo, seenNl, ni)
+  }
+
+  fn TokenStream.sliceOf {
+    st = self.start[idx]
+    ln = self.length[idx]
+    return self.src.slice(st, st + ln)
+  }
+
+  fn TokenStream.textIs {
+    ln = self.length[idx]
+    if ln != text.len { return false }
+    st = self.start[idx]
+    for i in 0..ln {
+      if self.src.byte(st + i) != text.byte(i) { return false }
+    }
+    return true
+  }
+
+  fn TokenStream.decodedStr {
+    si = self.extra[idx]
+    off = self.strOff[si]
+    ln = self.strLen[si]
+    if ln == 0 { return "" }
+    sb = str.builder(cap: ln)
+    for i in 0..ln {
+      sb.push.byte(self.strBytes[off + i])
+    }
+    return sb.str()
+  }
+
+  fn lex {
+    b = bytes(src)
+    n = b.len
+    ts = TokenStream {
+      src: src,
+      kind: u32[](cap: 128),
+      start: u32[](cap: 128),
+      length: u32[](cap: 128),
+      line: u32[](cap: 128),
+      col: u32[](cap: 128),
+      hadNewline: u8[](cap: 128),
+      extra: u32[](cap: 128),
+      numHi: u32[](cap: 32),
+      numLo: u32[](cap: 32),
+      strBytes: u8[](cap: 256),
+      strOff: u32[](cap: 32),
+      strLen: u32[](cap: 32),
+      count: 0,
+      errMsg: "",
+      errLine: 0,
+      errCol: 0,
+    }
+
+    // Brace-depth stack for template literal `${ ... }` interpolation
+    tmplStack = u32[](cap: 8)
+    braceDepth = 0
+
+    i = 0
+    lineNo = 1
+    lineStart = 0
+    seenNl = 0
+
+    while i < n {
+      c = b[i]
+      // Fast compact byte dispatch (compiles to WASM br_table / LLVM switch i32!)
+      match c {
+        // Whitespace
+        32 | 9 | 11 | 12 | 13 => {
+          i += 1
+          continue
+        }
+        10 => {
+          i += 1
+          lineNo += 1
+          lineStart = i
+          seenNl = 1
+          continue
+        }
+
+        // Comments or / or /=
+        47 => {
+          if i + 1 < n && b[i + 1] == 47 {
+            i += 2
+            while i < n && b[i] != 10 { i += 1 }
+            continue
+          }
+          if i + 1 < n && b[i + 1] == 42 {
+            stLine = lineNo
+            stCol = i - lineStart + 1
+            i += 2
+            closed = false
+            while i + 1 < n {
+              if b[i] == 10 {
+                lineNo += 1
+                lineStart = i + 1
+                seenNl = 1
+              }
+              if b[i] == 42 && b[i + 1] == 47 {
+                i += 2
+                closed = true
+                break
+              }
+              i += 1
+            }
+            if !closed {
+              ts.errMsg = "Unterminated block comment"
+              ts.errLine = stLine
+              ts.errCol = stCol
+              return ts
+            }
+            continue
+          }
+          colNo = i - lineStart + 1
+          if prevAllowsRegex(ts) {
+            st = i
+            stLine = lineNo
+            stCol = colNo
+            i += 1
+            strStart = ts.strBytes.len
+            inClass = false
+            closed = false
+            while i < n {
+              ch = b[i]
+              if ch == 10 || ch == 13 {
+                ts.errMsg = "Unterminated regular expression literal"
+                ts.errLine = stLine
+                ts.errCol = stCol
+                return ts
+              }
+              if ch == 92 && i + 1 < n { // backslash escape
+                ts.strBytes.push(92)
+                ts.strBytes.push(b[i + 1])
+                i += 2
+                continue
+              }
+              if ch == 91 { inClass = true } // [
+              else if ch == 93 { inClass = false } // ]
+              else if ch == 47 && !inClass { // closing /
+                i += 1
+                closed = true
+                break
+              }
+              ts.strBytes.push(ch)
+              i += 1
+            }
+            if !closed {
+              ts.errMsg = "Unterminated regular expression literal"
+              ts.errLine = stLine
+              ts.errCol = stCol
+              return ts
+            }
+            // Separator byte 0, then flags
+            ts.strBytes.push(0)
+            while i < n && ((b[i] >= 97 && b[i] <= 122) || (b[i] >= 65 && b[i] <= 90)) {
+              ts.strBytes.push(b[i])
+              i += 1
+            }
+            sIdx = ts.strOff.len
+            ts.strOff.push(strStart)
+            ts.strLen.push(ts.strBytes.len - strStart)
+            pushTok(ts, TK_REGEX, st, i - st, stLine, stCol, seenNl, sIdx)
+          } else if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_SLASHEQ, i, 2, lineNo, colNo, seenNl, 0)
+            i += 2
+          } else {
+            pushTok(ts, TK_SLASH, i, 1, lineNo, colNo, seenNl, 0)
+            i += 1
+          }
+          seenNl = 0
+          continue
+        }
+
+        // Single-char punctuators
+        40 => {
+          pushTok(ts, TK_LPAREN, i, 1, lineNo, i - lineStart + 1, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+        41 => {
+          pushTok(ts, TK_RPAREN, i, 1, lineNo, i - lineStart + 1, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+        123 => {
+          pushTok(ts, TK_LBRACE, i, 1, lineNo, i - lineStart + 1, seenNl, 0)
+          braceDepth += 1
+          i += 1; seenNl = 0; continue
+        }
+        125 => {
+          colNo = i - lineStart + 1
+          // Check if closing a template interpolation `${ ... }`
+          if tmplStack.len > 0 && braceDepth == tmplStack[tmplStack.len - 1] {
+            // Pop stack by truncating via new slice or decrementing logic
+            newStack = u32[](cap: tmplStack.len)
+            for si in 0..(tmplStack.len - 1) { newStack.push(tmplStack[si]) }
+            tmplStack = newStack
+            // Scan template continuation
+            st = i
+            stLine = lineNo
+            stCol = colNo
+            i += 1
+            strStart = ts.strBytes.len
+            foundSub = false
+            closed = false
+            while i < n {
+              ch = b[i]
+              if ch == 96 { // `
+                i += 1
+                closed = true
+                break
+              }
+              if ch == 36 && i + 1 < n && b[i + 1] == 123 { // ${
+                i += 2
+                foundSub = true
+                closed = true
+                tmplStack.push(braceDepth)
+                break
+              }
+              if ch == 92 && i + 1 < n {
+                i += 1
+                esc = b[i]
+                if esc == 110 { ts.strBytes.push(10) }
+                else if esc == 114 { ts.strBytes.push(13) }
+                else if esc == 116 { ts.strBytes.push(9) }
+                else if esc == 48 { ts.strBytes.push(0) }
+                else if esc == 10 { lineNo += 1; lineStart = i + 1 }
+                else { ts.strBytes.push(esc) }
+                i += 1
+              } else {
+                if ch == 10 { lineNo += 1; lineStart = i + 1 }
+                ts.strBytes.push(ch)
+                i += 1
+              }
+            }
+            if !closed {
+              ts.errMsg = "Unterminated template literal"
+              ts.errLine = stLine
+              ts.errCol = stCol
+              return ts
+            }
+            sIdx = ts.strOff.len
+            ts.strOff.push(strStart)
+            ts.strLen.push(ts.strBytes.len - strStart)
+            tk = foundSub ? TK_TMPL_MID : TK_TMPL_TAIL
+            pushTok(ts, tk, st, i - st, stLine, stCol, seenNl, sIdx)
+            seenNl = 0
+            continue
+          }
+          if braceDepth > 0 { braceDepth -= 1 }
+          pushTok(ts, TK_RBRACE, i, 1, lineNo, colNo, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+        91 => {
+          pushTok(ts, TK_LBRACK, i, 1, lineNo, i - lineStart + 1, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+        93 => {
+          pushTok(ts, TK_RBRACK, i, 1, lineNo, i - lineStart + 1, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+        44 => {
+          pushTok(ts, TK_COMMA, i, 1, lineNo, i - lineStart + 1, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+        59 => {
+          pushTok(ts, TK_SEMI, i, 1, lineNo, i - lineStart + 1, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+        58 => {
+          pushTok(ts, TK_COLON, i, 1, lineNo, i - lineStart + 1, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+        126 => {
+          pushTok(ts, TK_TILDE, i, 1, lineNo, i - lineStart + 1, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+
+        // . or ... or .5 float literal
+        46 => {
+          colNo = i - lineStart + 1
+          if i + 2 < n && b[i + 1] == 46 && b[i + 2] == 46 {
+            pushTok(ts, TK_DOTDOTDOT, i, 3, lineNo, colNo, seenNl, 0)
+            i += 3; seenNl = 0; continue
+          }
+          if i + 1 < n && b[i + 1] >= 48 && b[i + 1] <= 57 {
+            st = i
+            i += 1
+            while i < n && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) { i += 1 }
+            if i < n && (b[i] == 101 || b[i] == 69) {
+              i += 1
+              if i < n && (b[i] == 43 || b[i] == 45) { i += 1 }
+              while i < n && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) { i += 1 }
+            }
+            pushNumTok(ts, b, st, i, lineNo, colNo, seenNl)
+            seenNl = 0; continue
+          }
+          pushTok(ts, TK_DOT, i, 1, lineNo, colNo, seenNl, 0)
+          i += 1; seenNl = 0; continue
+        }
+
+        // ? or ?. or ?? or ??=
+        63 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 63 {
+            if i + 2 < n && b[i + 2] == 61 {
+              pushTok(ts, TK_QQEQ, i, 3, lineNo, colNo, seenNl, 0)
+              i += 3
+            } else {
+              pushTok(ts, TK_QQ, i, 2, lineNo, colNo, seenNl, 0)
+              i += 2
+            }
+          } else if i + 1 < n && b[i + 1] == 46 && !(i + 2 < n && b[i + 2] >= 48 && b[i + 2] <= 57) {
+            pushTok(ts, TK_QDOT, i, 2, lineNo, colNo, seenNl, 0)
+            i += 2
+          } else {
+            pushTok(ts, TK_QUESTION, i, 1, lineNo, colNo, seenNl, 0)
+            i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // + ++ +=
+        43 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 43 {
+            pushTok(ts, TK_PLUSPLUS, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_PLUSEQ, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_PLUS, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // - -- -=
+        45 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 45 {
+            pushTok(ts, TK_MINUSMINUS, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_MINUSEQ, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_MINUS, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // * ** *= **=
+        42 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 42 {
+            if i + 2 < n && b[i + 2] == 61 {
+              pushTok(ts, TK_STARSTAREQ, i, 3, lineNo, colNo, seenNl, 0); i += 3
+            } else {
+              pushTok(ts, TK_STARSTAR, i, 2, lineNo, colNo, seenNl, 0); i += 2
+            }
+          } else if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_STAREQ, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_STAR, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // % %=
+        37 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_PERCENTEQ, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_PERCENT, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // = == === =>
+        61 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 61 {
+            if i + 2 < n && b[i + 2] == 61 {
+              pushTok(ts, TK_EQEQ, i, 3, lineNo, colNo, seenNl, 0); i += 3
+            } else {
+              pushTok(ts, TK_EQ, i, 2, lineNo, colNo, seenNl, 0); i += 2
+            }
+          } else if i + 1 < n && b[i + 1] == 62 {
+            pushTok(ts, TK_ARROW, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_ASSIGN, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // ! != !==
+        33 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 61 {
+            if i + 2 < n && b[i + 2] == 61 {
+              pushTok(ts, TK_NEQEQ, i, 3, lineNo, colNo, seenNl, 0); i += 3
+            } else {
+              pushTok(ts, TK_NEQ, i, 2, lineNo, colNo, seenNl, 0); i += 2
+            }
+          } else {
+            pushTok(ts, TK_BANG, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // < <= << <<=
+        60 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 60 {
+            if i + 2 < n && b[i + 2] == 61 {
+              pushTok(ts, TK_SHLEQ, i, 3, lineNo, colNo, seenNl, 0); i += 3
+            } else {
+              pushTok(ts, TK_SHL, i, 2, lineNo, colNo, seenNl, 0); i += 2
+            }
+          } else if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_LE, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_LT, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // > >= >> >>= >>> >>>=
+        62 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 62 {
+            if i + 2 < n && b[i + 2] == 62 {
+              if i + 3 < n && b[i + 3] == 61 {
+                pushTok(ts, TK_USHREQ, i, 4, lineNo, colNo, seenNl, 0); i += 4
+              } else {
+                pushTok(ts, TK_USHR, i, 3, lineNo, colNo, seenNl, 0); i += 3
+              }
+            } else if i + 2 < n && b[i + 2] == 61 {
+              pushTok(ts, TK_SHREQ, i, 3, lineNo, colNo, seenNl, 0); i += 3
+            } else {
+              pushTok(ts, TK_SHR, i, 2, lineNo, colNo, seenNl, 0); i += 2
+            }
+          } else if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_GE, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_GT, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // & && &= &&=
+        38 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 38 {
+            if i + 2 < n && b[i + 2] == 61 {
+              pushTok(ts, TK_ANDEQ, i, 3, lineNo, colNo, seenNl, 0); i += 3
+            } else {
+              pushTok(ts, TK_AND, i, 2, lineNo, colNo, seenNl, 0); i += 2
+            }
+          } else if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_AMPEQ, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_AMP, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // | || |= ||=
+        124 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 124 {
+            if i + 2 < n && b[i + 2] == 61 {
+              pushTok(ts, TK_OREQ, i, 3, lineNo, colNo, seenNl, 0); i += 3
+            } else {
+              pushTok(ts, TK_OR, i, 2, lineNo, colNo, seenNl, 0); i += 2
+            }
+          } else if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_PIPEEQ, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_PIPE, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // ^ ^=
+        94 => {
+          colNo = i - lineStart + 1
+          if i + 1 < n && b[i + 1] == 61 {
+            pushTok(ts, TK_CARETEQ, i, 2, lineNo, colNo, seenNl, 0); i += 2
+          } else {
+            pushTok(ts, TK_CARET, i, 1, lineNo, colNo, seenNl, 0); i += 1
+          }
+          seenNl = 0; continue
+        }
+
+        // String literals: "..." or '...'
+        34 | 39 => {
+          quote = c
+          st = i
+          stLine = lineNo
+          stCol = i - lineStart + 1
+          i += 1
+          strStart = ts.strBytes.len
+          closed = false
+          while i < n {
+            ch = b[i]
+            if ch == quote {
+              i += 1
+              closed = true
+              break
+            }
+            if ch == 10 {
+              ts.errMsg = "Unterminated string literal"
+              ts.errLine = stLine
+              ts.errCol = stCol
+              return ts
+            }
+            if ch == 92 && i + 1 < n {
+              i += 1
+              esc = b[i]
+              if esc == 110 { ts.strBytes.push(10); i += 1 }
+              else if esc == 114 { ts.strBytes.push(13); i += 1 }
+              else if esc == 116 { ts.strBytes.push(9); i += 1 }
+              else if esc == 48 { ts.strBytes.push(0); i += 1 }
+              else if esc == 98 { ts.strBytes.push(8); i += 1 }
+              else if esc == 102 { ts.strBytes.push(12); i += 1 }
+              else if esc == 120 && i + 2 < n { // \xHH
+                h1 = hexVal(b[i + 1])
+                h2 = hexVal(b[i + 2])
+                if h1 >= 0 && h2 >= 0 {
+                  pushUtf8Bytes(ts, h1 * 16 + h2)
+                  i += 3
+                } else {
+                  ts.errMsg = "Invalid hex escape"
+                  ts.errLine = lineNo
+                  ts.errCol = i - lineStart + 1
+                  return ts
+                }
+              } else if esc == 117 && i + 4 < n { // \uXXXX
+                h1 = hexVal(b[i + 1])
+                h2 = hexVal(b[i + 2])
+                h3 = hexVal(b[i + 3])
+                h4 = hexVal(b[i + 4])
+                if h1 >= 0 && h2 >= 0 && h3 >= 0 && h4 >= 0 {
+                  cp = h1 * 4096 + h2 * 256 + h3 * 16 + h4
+                  pushUtf8Bytes(ts, cp)
+                  i += 5
+                } else {
+                  ts.errMsg = "Invalid unicode escape"
+                  ts.errLine = lineNo
+                  ts.errCol = i - lineStart + 1
+                  return ts
+                }
+              } else {
+                ts.strBytes.push(esc)
+                i += 1
+              }
+            } else {
+              ts.strBytes.push(ch)
+              i += 1
+            }
+          }
+          if !closed {
+            ts.errMsg = "Unterminated string literal"
+            ts.errLine = stLine
+            ts.errCol = stCol
+            return ts
+          }
+          sIdx = ts.strOff.len
+          ts.strOff.push(strStart)
+          ts.strLen.push(ts.strBytes.len - strStart)
+          pushTok(ts, TK_STR, st, i - st, stLine, stCol, seenNl, sIdx)
+          seenNl = 0; continue
+        }
+
+        // Template literal `...`
+        96 => {
+          st = i
+          stLine = lineNo
+          stCol = i - lineStart + 1
+          i += 1
+          strStart = ts.strBytes.len
+          foundSub = false
+          closed = false
+          while i < n {
+            ch = b[i]
+            if ch == 96 {
+              i += 1
+              closed = true
+              break
+            }
+            if ch == 36 && i + 1 < n && b[i + 1] == 123 {
+              i += 2
+              foundSub = true
+              closed = true
+              tmplStack.push(braceDepth)
+              break
+            }
+            if ch == 92 && i + 1 < n {
+              i += 1
+              esc = b[i]
+              if esc == 110 { ts.strBytes.push(10) }
+              else if esc == 114 { ts.strBytes.push(13) }
+              else if esc == 116 { ts.strBytes.push(9) }
+              else if esc == 48 { ts.strBytes.push(0) }
+              else if esc == 10 { lineNo += 1; lineStart = i + 1 }
+              else { ts.strBytes.push(esc) }
+              i += 1
+            } else {
+              if ch == 10 { lineNo += 1; lineStart = i + 1 }
+              ts.strBytes.push(ch)
+              i += 1
+            }
+          }
+          if !closed {
+            ts.errMsg = "Unterminated template literal"
+            ts.errLine = stLine
+            ts.errCol = stCol
+            return ts
+          }
+          sIdx = ts.strOff.len
+          ts.strOff.push(strStart)
+          ts.strLen.push(ts.strBytes.len - strStart)
+          tk = foundSub ? TK_TMPL_HEAD : TK_TMPL_NO_SUB
+          pushTok(ts, tk, st, i - st, stLine, stCol, seenNl, sIdx)
+          seenNl = 0; continue
+        }
+
+        // Numeric literals (0-9)
+        48..=57 => {
+          st = i
+          colNo = i - lineStart + 1
+          if c == 48 && i + 1 < n && (b[i + 1] == 120 || b[i + 1] == 88) {
+            i += 2
+            while i < n && (hexVal(b[i]) >= 0 || b[i] == 95) { i += 1 }
+          } else if c == 48 && i + 1 < n && (b[i + 1] == 98 || b[i + 1] == 66) {
+            i += 2
+            while i < n && (b[i] == 48 || b[i] == 49 || b[i] == 95) { i += 1 }
+          } else if c == 48 && i + 1 < n && (b[i + 1] == 111 || b[i + 1] == 79) {
+            i += 2
+            while i < n && ((b[i] >= 48 && b[i] <= 55) || b[i] == 95) { i += 1 }
+          } else {
+            if c == 48 && i + 1 < n && b[i + 1] >= 48 && b[i + 1] <= 57 {
+              ts.errMsg = "Legacy octal literals are not allowed in strict mode"
+              ts.errLine = lineNo
+              ts.errCol = colNo
+              return ts
+            }
+            while i < n && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) { i += 1 }
+            if i < n && b[i] == 46 {
+              i += 1
+              while i < n && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) { i += 1 }
+            }
+            if i < n && (b[i] == 101 || b[i] == 69) {
+              i += 1
+              if i < n && (b[i] == 43 || b[i] == 45) { i += 1 }
+              while i < n && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) { i += 1 }
+            }
+          }
+          pushNumTok(ts, b, st, i, lineNo, colNo, seenNl)
+          seenNl = 0; continue
+        }
+
+        // Identifiers & keywords
+        65..=90 | 97..=122 | 95 | 36 => {
+          st = i
+          colNo = i - lineStart + 1
+          i += 1
+          while i < n && isIdentCont(b[i]) { i += 1 }
+          kw = matchKeyword(src, st, i - st)
+          pushTok(ts, kw, st, i - st, lineNo, colNo, seenNl, 0)
+          seenNl = 0; continue
+        }
+
+        _ => {
+          if c >= 128 {
+            st = i
+            colNo = i - lineStart + 1
+            i += 1
+            while i < n && isIdentCont(b[i]) { i += 1 }
+            pushTok(ts, TK_IDENT, st, i - st, lineNo, colNo, seenNl, 0)
+            seenNl = 0; continue
+          }
+          ts.errMsg = "Unexpected character"
+          ts.errLine = lineNo
+          ts.errCol = i - lineStart + 1
+          return ts
+        }
+      }
+    }
+
+    pushTok(ts, TK_EOF, n, 0, lineNo, n - lineStart + 1, seenNl, 0)
+    return ts
+  }
+}
