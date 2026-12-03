@@ -85,6 +85,7 @@ interface {
     fnIsArrow: u8[]
     fnIsAsync: u8[]
     fnIsGen: u8[]
+    fnHasCaptured: u8[]
     fnHasRest: u8[]
     fnRestSlot: u32[]
     fnUpvalOff: u32[]
@@ -135,7 +136,7 @@ interface {
     pure fn makeFull(
       code: u32[], codeLine: u32[], constHi: u32[], constLo: u32[],
       fnCodeOff: u32[], fnCodeLen: u32[], fnNumRegs: u32[], fnNumParams: u32[],
-      fnIsArrow: u8[], fnIsAsync: u8[], fnIsGen: u8[], fnHasRest: u8[], fnRestSlot: u32[],
+      fnIsArrow: u8[], fnIsAsync: u8[], fnIsGen: u8[], fnHasCaptured: u8[], fnHasRest: u8[], fnRestSlot: u32[],
       fnUpvalOff: u32[], fnUpvalCount: u32[], fnExOff: u32[], fnExLen: u32[],
       uvIsLocal: u8[], uvIndex: u32[],
       exTryStart: u32[], exTryEnd: u32[], exCatchPc: u32[], exCatchReg: u32[],
@@ -187,6 +188,7 @@ impl {
       fnIsArrow: fnIsArrow,
       fnIsAsync: u8[fc > 0 ? fc : 1],
       fnIsGen: u8[fc > 0 ? fc : 1],
+      fnHasCaptured: u8[fc > 0 ? fc : 1],
       fnHasRest: fnHasRest,
       fnRestSlot: fnRestSlot,
       fnUpvalOff: fnUpvalOff,
@@ -227,6 +229,7 @@ impl {
       fnIsArrow: fnIsArrow,
       fnIsAsync: fnIsAsync,
       fnIsGen: fnIsGen,
+      fnHasCaptured: fnHasCaptured,
       fnHasRest: fnHasRest,
       fnRestSlot: fnRestSlot,
       fnUpvalOff: fnUpvalOff,
@@ -257,7 +260,7 @@ impl {
       code: u32[](cap: 1), codeLine: u32[](cap: 1), codeCount: 0,
       constHi: u32[](cap: 1), constLo: u32[](cap: 1), constCount: 0,
       fnCodeOff: u32[](cap: 1), fnCodeLen: u32[](cap: 1), fnNumRegs: u32[](cap: 1),
-      fnNumParams: u32[](cap: 1), fnIsArrow: u8[](cap: 1), fnIsAsync: u8[](cap: 1), fnIsGen: u8[](cap: 1), fnHasRest: u8[](cap: 1),
+      fnNumParams: u32[](cap: 1), fnIsArrow: u8[](cap: 1), fnIsAsync: u8[](cap: 1), fnIsGen: u8[](cap: 1), fnHasCaptured: u8[](cap: 1), fnHasRest: u8[](cap: 1),
       fnRestSlot: u32[](cap: 1), fnUpvalOff: u32[](cap: 1), fnUpvalCount: u32[](cap: 1),
       fnExOff: u32[](cap: 1), fnExLen: u32[](cap: 1), fnCount: 0,
       uvIsLocal: u8[](cap: 1), uvIndex: u32[](cap: 1), uvCount: 0,

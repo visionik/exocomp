@@ -64,7 +64,28 @@ export const ECONOMICS = defineEconomics({
  *   bet (default: false) -> accretive (default: true, evidence) -> banked (flag removed)
  *                        -> dilutive  (default: false, tamper-guarded tombstone)
  */
-export const BETS = defineBets({});
+export const BETS = defineBets({
+  vmHotpathOutlineAndSelfClos: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Eliminating per-call self-binding closure allocations on methods/named-fns, gating OP_RETURN upvalue scan on fnHasCaptured, pre-interning Proxy trap keys in ROM, and outlining sync builtins out of vm.execute will cut benchMs >40% and compileMs >15% while preserving 100% 4-way parity.",
+    metric: "benchMs, p95EvalUs, compileMs",
+    evidence:
+      "paired n=15 (warmup=1, alpha=0.05): benchMs 183.2->94.6ms (-48.3%, 95% CI [-95.7,-81.4]ms, p<0.0001; Fast WASM -49.8%, Native -44.8%), p95EvalUs -70.2%, proxyTraps 104.5->12.4ms (8.4x), compileMs 65.4->54.8s (-16.2%), parity 100%.",
+  },
+  exocompCliAndStdio: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Shipping a zero-build exocomp CLI (eval, run, check with SPEC 5.2 static tool manifest + AX error hints, and CORE-style --stdio NDJSON protocol) raises dxAxScore from 0 to >=90 with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts 7/7 checks PASS: dxAxScore 0->100/100 (eval, run, check+static tool manifest, AX hints, content-addressed cache, --stdio NDJSON), parity 100%.",
+  },
+});
 
 export function getExocompFactors(extra: Record<string, string | number | boolean> = {}) {
   return detectRuntimeFactors({

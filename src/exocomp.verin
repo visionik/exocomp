@@ -33,6 +33,42 @@ pure fn runGuest(src: str, fuel: int, maxMem: int): str {
   return vm.execute(mod, a, fuel)
 }
 
+pure fn checkGuest(src: str): str {
+  ast = parser.parse(src)
+  if ast.errKind != parser.ERR_NONE {
+    ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol)
+  }
+  sc = scope.resolve(ast)
+  if sc.errKind != parser.ERR_NONE {
+    ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol)
+  }
+  a = arena.Arena.new(1048576)
+  mod = ir.compile(ast, sc, a)
+  if mod.errKind != parser.ERR_NONE {
+    ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol)
+  }
+  vr = bytecode.verify(mod, 50)
+  if !vr.ok {
+    return builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0)
+  }
+  sb = str.builder(cap: 128)
+  sb.push("{\"status\":\"completed\",\"value\":true,\"fnCount\":")
+  sb.push(builtins.formatNum(mod.fnCount + 0.0))
+  sb.push(",\"codeCount\":")
+  sb.push(builtins.formatNum(mod.codeCount + 0.0))
+  sb.push(",\"tools\":[")
+  for i in 0..mod.staticToolCount {
+    if i > 0 { sb.push(",") }
+    sb.push(builtins.jsonQuote(a.strToVerin(mod.staticTools[i])))
+  }
+  sb.push("]}")
+  return sb.str()
+}
+
 view evalJs(src: str, fuel: int, maxMem: int): str = runGuest(src, fuel, maxMem)
+view checkJs(src: str): str = checkGuest(src)
 
 final state ready

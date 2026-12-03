@@ -294,30 +294,30 @@ async function compareArms(basePath: string, treatPath: string, betName: string)
   const baseCol = createCollector();
   const treatCol = createCollector();
 
-  const benchPairs: Array<[number, number]> = [];
-  const fastPairs: Array<[number, number]> = [];
-  const nativePairs: Array<[number, number]> = [];
-  const p95Pairs: Array<[number, number]> = [];
+  const benchPairs: Array<{ baseline: number; treatment: number }> = [];
+  const fastPairs: Array<{ baseline: number; treatment: number }> = [];
+  const nativePairs: Array<{ baseline: number; treatment: number }> = [];
+  const p95Pairs: Array<{ baseline: number; treatment: number }> = [];
 
   for (let i = 0; i < n; i++) {
     const b = base.reps[i]!;
     const t = treat.reps[i]!;
-    benchPairs.push([b.benchMs, t.benchMs]);
-    fastPairs.push([b.fastBenchMs, t.fastBenchMs]);
-    nativePairs.push([b.nativeBenchMs, t.nativeBenchMs]);
-    p95Pairs.push([b.p95EvalUs, t.p95EvalUs]);
+    benchPairs.push({ baseline: b.benchMs, treatment: t.benchMs });
+    fastPairs.push({ baseline: b.fastBenchMs, treatment: t.fastBenchMs });
+    nativePairs.push({ baseline: b.nativeBenchMs, treatment: t.nativeBenchMs });
+    p95Pairs.push({ baseline: b.p95EvalUs, treatment: t.p95EvalUs });
 
-    baseCol.record("benchMs", b.benchMs);
-    baseCol.record("p95EvalUs", b.p95EvalUs);
-    baseCol.record("compileMs", base.compileMs);
-    baseCol.record("parityPassRate", base.parityPassRate);
-    baseCol.record("artifactBytes", base.artifactBytes);
+    baseCol.meter("benchMs", b.benchMs);
+    baseCol.meter("p95EvalUs", b.p95EvalUs);
+    baseCol.meter("compileMs", base.compileMs);
+    baseCol.meter("parityPassRate", base.parityPassRate);
+    baseCol.meter("artifactBytes", base.artifactBytes);
 
-    treatCol.record("benchMs", t.benchMs);
-    treatCol.record("p95EvalUs", t.p95EvalUs);
-    treatCol.record("compileMs", treat.compileMs);
-    treatCol.record("parityPassRate", treat.parityPassRate);
-    treatCol.record("artifactBytes", treat.artifactBytes);
+    treatCol.meter("benchMs", t.benchMs);
+    treatCol.meter("p95EvalUs", t.p95EvalUs);
+    treatCol.meter("compileMs", treat.compileMs);
+    treatCol.meter("parityPassRate", treat.parityPassRate);
+    treatCol.meter("artifactBytes", treat.artifactBytes);
   }
 
   const verdict = evaluateStatistics(ECONOMICS, baseCol.toStatSnapshot(), treatCol.toStatSnapshot());
@@ -369,8 +369,8 @@ async function compareArms(basePath: string, treatPath: string, betName: string)
 
   const bMean = summarizeSamples(base.reps.map((r) => r.benchMs)).mean;
   const tMean = summarizeSamples(treat.reps.map((r) => r.benchMs)).mean;
-  const fPct = pairedFast.pctDelta != null ? `${(pairedFast.pctDelta * 100).toFixed(1)}%` : "n/a";
-  const nPct = pairedNative.pctDelta != null ? `${(pairedNative.pctDelta * 100).toFixed(1)}%` : "n/a";
+  const fPct = pairedFast.pctDelta != null ? `${pairedFast.pctDelta.toFixed(1)}%` : "n/a";
+  const nPct = pairedNative.pctDelta != null ? `${pairedNative.pctDelta.toFixed(1)}%` : "n/a";
   const cPct = base.compileMs > 0 ? `${(((treat.compileMs - base.compileMs) / base.compileMs) * 100).toFixed(1)}%` : "n/a";
 
   console.log(
@@ -383,21 +383,21 @@ async function compareArms(basePath: string, treatPath: string, betName: string)
         benchMs: {
           baselineMean: Number(bMean.toFixed(2)),
           treatmentMean: Number(tMean.toFixed(2)),
-          pairedPctDelta: pairedBench.pctDelta != null ? Number((pairedBench.pctDelta * 100).toFixed(2)) : null,
+          pairedPctDelta: pairedBench.pctDelta != null ? Number(pairedBench.pctDelta.toFixed(2)) : null,
           pValue: Number(pairedBench.pValue.toFixed(6)),
           ci95: pairedBench.ci95,
           significant: pairedBench.significant,
         },
         fastWasmDelta: fPct,
         nativeDelta: nPct,
-        p95UsDelta: pairedP95.pctDelta != null ? `${(pairedP95.pctDelta * 100).toFixed(1)}%` : "n/a",
+        p95UsDelta: pairedP95.pctDelta != null ? `${pairedP95.pctDelta.toFixed(1)}%` : "n/a",
         compileMs: {
           baseline: Number(base.compileMs.toFixed(0)),
           treatment: Number(treat.compileMs.toFixed(0)),
           delta: cPct,
         },
         summary: verdict.summary,
-        evidenceLine: `paired n=${n} (warmup=1): benchMs ${bMean.toFixed(1)}->${tMean.toFixed(1)}ms (${pairedBench.pctDelta != null ? (pairedBench.pctDelta * 100).toFixed(1) : "0"}%, p=${pairedBench.pValue.toFixed(4)}; Fast WASM ${fPct}, Native ${nPct}), compileMs ${base.compileMs.toFixed(0)}->${treat.compileMs.toFixed(0)}ms (${cPct}), parity ${treat.parityPassRate.toFixed(0)}%.`,
+        evidenceLine: `paired n=${n} (warmup=1): benchMs ${bMean.toFixed(1)}->${tMean.toFixed(1)}ms (${pairedBench.pctDelta != null ? pairedBench.pctDelta.toFixed(1) : "0"}%, p=${pairedBench.pValue.toFixed(4)}; Fast WASM ${fPct}, Native ${nPct}), compileMs ${base.compileMs.toFixed(0)}->${treat.compileMs.toFixed(0)}ms (${cPct}), parity ${treat.parityPassRate.toFixed(0)}%.`,
       },
       null,
       2,

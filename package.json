@@ -4,6 +4,9 @@
   "description": "A safer, native-TypeScript JavaScript runtime built for AI Agent Code Mode, written in Verin",
   "type": "module",
   "private": true,
+  "bin": {
+    "exocomp": "./bin/exocomp.ts"
+  },
   "scripts": {
     "test": "node --test test/*.test.ts",
     "test:unit": "node --test test/val.test.ts test/arena-shape.test.ts test/frontend.test.ts",
