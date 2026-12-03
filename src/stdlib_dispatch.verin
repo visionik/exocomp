@@ -406,6 +406,12 @@ impl {
       if k == "slice" { return val.mkNativeFn(builtins.NF_TA_SLICE) }
       if k == "set" { return val.mkNativeFn(builtins.NF_TA_SET) }
       if k == "fill" { return val.mkNativeFn(builtins.NF_TA_FILL) }
+      if k == "reduce" { return val.mkNativeFn(builtins.NF_ARR_REDUCE) }
+      if k == "forEach" { return val.mkNativeFn(builtins.NF_ARR_FOR_EACH) }
+      if k == "find" { return val.mkNativeFn(builtins.NF_ARR_FIND) }
+      if k == "findIndex" { return val.mkNativeFn(builtins.NF_ARR_FIND_INDEX) }
+      if k == "some" { return val.mkNativeFn(builtins.NF_ARR_SOME) }
+      if k == "every" { return val.mkNativeFn(builtins.NF_ARR_EVERY) }
       return val.mkUndefined()
     }
     if objHi == val.HI_TEXT_ENC {

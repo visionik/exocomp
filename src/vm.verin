@@ -1340,12 +1340,13 @@ impl {
     if (nfId >= builtins.NF_ARR_MAP && nfId <= builtins.NF_ARR_EVERY) || nfId == builtins.NF_ARR_FIND_INDEX || nfId == builtins.NF_ARR_FLAT_MAP || nfId == builtins.NF_MAP_FOR_EACH || nfId == builtins.NF_SET_FOR_EACH {
       isMapFe = nfId == builtins.NF_MAP_FOR_EACH
       isSetFe = nfId == builtins.NF_SET_FOR_EACH
-      if (!isMapFe && !isSetFe && thisHi != val.HI_ARR) || argc < 1 || regsHi[argStart] != val.HI_CLOSURE {
+      isTypedView = thisHi == val.HI_VIEW && a.bufs.viewKind[thisLo] != typed_array.KIND_DATAVIEW
+      if (!isMapFe && !isSetFe && thisHi != val.HI_ARR && !isTypedView) || argc < 1 || regsHi[argStart] != val.HI_CLOSURE {
         err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Callback must be a function")
         vmSt[2] = err.hi; vmSt[3] = err.lo; vmSt[4] = 1
         return -1
       }
-      srcArrH = (isMapFe || isSetFe) ? stdlib_dispatch.iterableToArray(a, thisHi, thisLo) : thisLo
+      srcArrH = (isMapFe || isSetFe || isTypedView) ? stdlib_dispatch.iterableToArray(a, thisHi, thisLo) : thisLo
       arrLen = a.arrLength(srcArrH)
       cbKind = CB_MAP
       if nfId >= builtins.NF_ARR_MAP && nfId <= builtins.NF_ARR_EVERY { cbKind = nfId - builtins.NF_ARR_MAP + 1 }
