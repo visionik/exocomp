@@ -204,6 +204,24 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(testRunEnv.total, 2);
     assert.equal(testRunEnv.diff, true);
 
+    // 11. `exocomp trace` (AOT advisor + telemetry) & `exocomp doctor`
+    const traceOut = execFileSync(
+      process.execPath,
+      [CLI, "trace", "-e", "function dbl(x: number): number { return x * 2; } return dbl(21);", "--json"],
+      { encoding: "utf8" },
+    );
+    const traceEnv = JSON.parse(traceOut);
+    assert.equal(traceEnv.status, "completed");
+    assert.equal(traceEnv.bytecode.verified, true);
+    assert.deepEqual(traceEnv.aotAdvisor.eligible, ["dbl"]);
+    assert.equal(traceEnv.execution.value, 42);
+
+    const docOut = execFileSync(process.execPath, [CLI, "doctor", "--json"], { encoding: "utf8" });
+    const docEnv = JSON.parse(docOut);
+    assert.equal(docEnv.ok, true);
+    assert.equal(docEnv.caps, "none");
+    assert.ok(docEnv.checks.every((c: any) => c.ok));
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {

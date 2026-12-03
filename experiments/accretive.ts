@@ -86,24 +86,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): test/cli.test.ts PASS: dxAxScore 0->100/100 (eval, run, check+static tool manifest, AX hints, content-addressed cache, --stdio NDJSON), parity 100%.",
   },
   vmSmiFastOpsAndLazyLine: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding Smi fast paths on MUL/MOD/bitwise/branch ops, caching active frame scalars (fid/base/cOff), computing curLine lazily on fault, collapsing fuel/fuelUsed, and skipping redundant arg register zeroing in OP_CALL will cut arithLoop & fibRec >20% and overall benchMs >15%.",
     metric: "benchMs, p95EvalUs",
     evidence:
-      "paired n=15 (warmup=1, alpha=0.05) vs Cycle 1: benchMs 94.6->74.2ms (-21.5%, 95% CI [-27.5,-13.3]ms, p=0.000024; Fast WASM -22.1%, Native -20.4%), p95EvalUs -43.3%, arithLoop -39%, fibRec -22%, compileMs -0.4%, parity 100%.",
+      "BANKED (proven across 7 cycles): paired n=15 (warmup=1, alpha=0.05) vs Cycle 1: benchMs 94.6->74.2ms (-21.5%, 95% CI [-27.5,-13.3]ms, p=0.000024; Fast WASM -22.1%, Native -20.4%), p95EvalUs -43.3%, arithLoop -39%, fibRec -22%, compileMs -0.4%, parity 100%.",
   },
   polymorphicIc4Slot: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Upgrading IcTable from 1-slot monomorphic IC to an unrolled 4-slot Polymorphic Inline Cache (PIC) inlined in OP_GET_PROP_IC + guarding accessor walks on a.accCount > 0 eliminates shape-tree walks and struct returns on polymorphic sites.",
     metric: "benchMs, polyShapes",
     evidence:
-      "paired n=15 (warmup=1, alpha=0.05) vs Cycle 2A: benchMs 74.2->69.3ms (-6.7%, 95% CI [-6.9,-3.0]ms, p=0.000071; Fast WASM -5.5%, Native -9.2%), polyShapes -21.7%, compileMs -6.0%, parity 100%.",
+      "BANKED (proven across 7 cycles): paired n=15 (warmup=1, alpha=0.05) vs Cycle 2A: benchMs 74.2->69.3ms (-6.7%, 95% CI [-6.9,-3.0]ms, p=0.000071; Fast WASM -5.5%, Native -9.2%), polyShapes -21.7%, compileMs -6.0%, parity 100%.",
   },
   simdLexerAndBufCopy: {
     status: "dilutive",
@@ -284,6 +284,36 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=928.5ms): added interactive multi-turn strict-TS `exocomp repl` (:check/:inspect/:aot/:fuel/:reset/:quit) and `exocomp test <dir|file> [--diff] [--json]`.",
+  },
+  vmColdOutlinePhase3: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Outlining the 98-line exception unwinder (unwindException) and 78-line microtask/Promise drain (drainMicrotasks) out of the hot while-loop header in vm.executeWithTools cuts LLVM register pressure and compileMs while speeding up benchMs across Fast WASM and LLVM Native.",
+    metric: "benchMs, compileMs, p95EvalUs, parityPassRate",
+    evidence:
+      "REVERTED: diminishing returns after Cycles 6-7 outlining — passing 14 frame-stack arrays into unwindException/drainMicrotasks added +134KB LLVM IR and +4.0% compileMs (52906->55016ms) with statistically flat benchMs (paired n=15: 55.75->55.70ms, -0.1%, p=0.9331; Fast +0.3%, Native -1.0%).",
+  },
+  irCallDstReuseAndLoopHoist: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Pure src/ir.verin optimizations with ZERO VM code bloat: (1) top-of-stack dst register reuse in emitCall eliminating redundant MOV after CALL/CALL_METHOD (fibRec -17% hot insts), (2) hoisting immutable numeric literal loop bounds outside NK_FOR loops, and (3) folding redundant `(bitwiseExpr | 0)` cut benchMs by >=4% with 0% compileMs overhead.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "Clean back-to-back A/B paired n=15 (warmup=3) vs Cycle 7: benchMs 56.68->55.17ms (-2.7%, p=0.00124, CI95 [-2.31,-0.71]ms; Fast WASM 38.60->37.96ms -1.7%, Native 18.09->17.22ms -4.8%), arithLoop 8.32->7.41ms (-10.9%), mapSetJson -9.1%, compileMs 53.2->53.4s (+0.4%), parity 100%.",
+  },
+  exocompDoctorAndTraceCli: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp doctor` (runtime/toolchain/security/AOT health check) and `exocomp trace` (end-to-end execution + Type Sidecar + AOT eligibility advisor) improves developer & AI-agent observability with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=920.9ms, benchP50=0.929ms): added `exocomp trace` (unified bytecode, Type Sidecar, fuel/mem, and Tier 1 AOT eligibility advisor) and `exocomp doctor` (verifies engine, strict TS, security gate, linear NFA ReDoS, Phase 5 WASM AOT, and native clang toolchain).",
   },
 });
 
