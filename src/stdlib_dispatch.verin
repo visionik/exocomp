@@ -405,6 +405,7 @@ impl {
       if k == "subarray" { return val.mkNativeFn(builtins.NF_TA_SUBARRAY) }
       if k == "slice" { return val.mkNativeFn(builtins.NF_TA_SLICE) }
       if k == "set" { return val.mkNativeFn(builtins.NF_TA_SET) }
+      if k == "fill" { return val.mkNativeFn(builtins.NF_TA_FILL) }
       return val.mkUndefined()
     }
     if objHi == val.HI_TEXT_ENC {
@@ -1347,6 +1348,32 @@ impl {
       }
       a.bufs = bs
       return okRes(val.mkUndefined(), n + 1)
+    }
+    if nfId == builtins.NF_TA_FILL {
+      if thisHi != val.HI_VIEW { return okRes(val.mkUndefined(), 1) }
+      len = a.bufs.viewElemLen[thisLo]
+      fv = nArgs >= 1 ? builtins.valToFloat(a, argHi[argOff], argLo[argOff]) : 0.0
+      st = 0
+      if nArgs >= 2 && !(argHi[argOff + 1] == val.HI_PRIM && argLo[argOff + 1] == val.LO_UNDEFINED) {
+        st = int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1]))
+      }
+      en = len
+      if nArgs >= 3 && !(argHi[argOff + 2] == val.HI_PRIM && argLo[argOff + 2] == val.LO_UNDEFINED) {
+        en = int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2]))
+      }
+      if st < 0 { st = len + st }
+      if st < 0 { st = 0 }
+      if st > len { st = len }
+      if en < 0 { en = len + en }
+      if en < 0 { en = 0 }
+      if en > len { en = len }
+      bs = a.bufs
+      cnt = en > st ? en - st : 0
+      for i in st..en {
+        bs.taSet(thisLo, i, fv)
+      }
+      a.bufs = bs
+      return okRes(val.mkTagged(thisHi, thisLo), cnt + 1)
     }
     if nfId == builtins.NF_DV_CTOR {
       if nArgs < 1 || argHi[argOff] != val.HI_BUF { return errRes(ERR_TYPE, "First argument to DataView must be an ArrayBuffer", 1) }

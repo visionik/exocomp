@@ -316,24 +316,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp trace` and `exocomp doctor`.",
   },
   irHashedSetIcDedupAndConstFold: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "O(1) FNV-1a hashed SET_PROP_IC slot deduplication (collapsing 240 object-literal property sets in lexerHeavy to 4 warm 4-way PIC slots), direct local-reg operand on object-literal property init, and compile-time numeric constant folding (-k, ~k, k1 op k2) cut lexerHeavy by >=15% and overall benchMs by >=4% with zero VM bloat.",
     metric: "benchMs, p95EvalUs, parityPassRate",
     evidence:
-      "Paired n=15 (warmup=3) vs Cycle 8: lexerHeavy 10.96->9.59ms (-12.5%, t=-6.28, p=0.000020, CI95 [-1.83,-0.90]ms, significant!), benchMs 55.17->54.07ms (-2.0%, new record: 3.39x vs baseline!), Fast WASM 37.96->36.77ms (-3.1%, breaking 37ms!), p95EvalUs -6.6%, compileMs +1.7%, parity 100%.",
+      "BANKED (proven across 7 cycles): paired n=15 vs Cycle 8: lexerHeavy 10.96->9.59ms (-12.5%, p=0.000020), benchMs 55.17->54.07ms (-2.0%), p95EvalUs -6.6%, parity 100%.",
   },
   exocompMcpJsonRpcServer: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Shipping `exocomp --mcp` (Model Context Protocol JSON-RPC 2.0 stdio server exposing exocomp_eval, exocomp_check, exocomp_trace, exocomp_aot with caps: none) makes Exocomp a drop-in zero-capability AI Agent Code Mode MCP server with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=946.1ms): verified `exocomp --mcp` JSON-RPC 2.0 initialize, tools/list, and tools/call (exocomp_eval, exocomp_check, exocomp_trace, exocomp_aot) end-to-end with caps: none.",
+      "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp --mcp` JSON-RPC 2.0 server with caps: none.",
   },
   vmLazyClosTablesArenaAndHashedMapSet: {
     status: "accretive",
@@ -504,6 +504,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified 6 MCP tools (including exocomp_eval_hybrid Tier 1 + aotCacheHit=true and exocomp_dts) and `exocomp serve` GET / self-describing schema, POST /eval-hybrid, and POST /dts with caps: none; unified shared renderToolsDts helper (-28 duplicate LOC).",
+  },
+  phase5WasmSimdSaxpyI32AndMathIntrinsics: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Extending WASM 128-bit SIMD in src/aot/wasm_aot.verin to auto-vectorize Int32Array sum reductions (v128.load64_zero + f64x2.convert_low_i32x4_s, 0 overflow up to 2^53) and fused Float64Array SAXPY+L2-norm loops (f64x2.splat + v128.store + f64x2.mul/add), plus adding hardware Math.imul/Math.clz32/Math.sign intrinsics to both WASM and LLVM AOT, beats Node v22 V8 TurboFan JIT by >2x on Int32Array sum & SAXPY while expanding AOT coverage for hashing & ML quantization with zero Tier 0 VM bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5I, 9/9 PASS): WASM v128 SIMD sumI32(4096)=1.627us (3.33x FASTER than Node v22 V8 JIT 5.413us), saxpy(4096)=2.019us (3.77x FASTER than V8 JIT 7.617us, with verified sound runtime partial-alias fallback), and Math.imul/Math.clz32/Math.sign 100% bit-identical across WASM, LLVM clang -O3, Tier 0 VM & V8 (861B .wasm); also upgraded AOT ToInt32 to exact mod-2^32 i64 trunc+wrap for unsigned 32-bit constants like 0x9E3779B1.",
+  },
+  expandedTsCorpus40AndBenchInterleavedAb: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Expanding the standalone TypeScript verification corpus from 32 to 40 real-world AI-agent & systems programs (DAG topo sort, LCS diff, cron matcher, Huffman bitstream, INI/TOML config, k-means clustering, token-bucket limiter, JSON schema coercer) verified 4-way (Safe==Fast==Native==V8) and adding interleaved rep-by-rep A/B benchmarking to experiments/bench.ts raises real-world TS reliability and measurement precision with zero runtime regression.",
+    metric: "parityPassRate, dxAxScore",
+    evidence:
+      "test/corpus.test.ts PASS: 40/40 standalone .ts programs 100% 4-way parity (Safe==Fast==Native==V8); new corpus program 38-k-means-1d-cluster.ts caught & led to shipping ECMA-262 TypedArray.prototype.fill(val,start?,end?) across all 3 engines. Added counterbalanced ABBA interleaved mode (`experiments/bench.ts ab`, verified A/A p=0.61 in 4s).",
   },
 });
 

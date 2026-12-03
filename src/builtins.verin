@@ -215,6 +215,7 @@ interface {
   const NF_TEXT_ENC_ENCODE: int = 226
   const NF_TEXT_DEC_CTOR: int = 227
   const NF_TEXT_DEC_DECODE: int = 228
+  const NF_TA_FILL: int = 229
 
   // URL / URLSearchParams / URI encoding
   const NF_URL_CTOR: int = 230

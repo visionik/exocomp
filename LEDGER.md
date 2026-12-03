@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 16 | `true` |
-| **Banked** (folded into core) | 19 | core |
+| **Banked** (folded into core) | 21 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 9 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `irHashedSetIcDedupAndConstFold` | benchMs, p95EvalUs, parityPassRate | Paired n=15 (warmup=3) vs Cycle 8: lexerHeavy 10.96->9.59ms (-12.5%, t=-6.28, p=0.000020, CI95 [-1.83,-0.90]ms, significant!), benchMs 55.17->54.07ms (-2.0%, new record: 3.39x vs baseline!), Fast WASM 37.96->36.77ms (-3.1%, breaking 37ms!), p95EvalUs -6.6%, compileMs +1.7%, parity 100%. |
-| `exocompMcpJsonRpcServer` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=946.1ms): verified `exocomp --mcp` JSON-RPC 2.0 initialize, tools/list, and tools/call (exocomp_eval, exocomp_check, exocomp_trace, exocomp_aot) end-to-end with caps: none. |
 | `vmLazyClosTablesArenaAndHashedMapSet` | benchMs, p95EvalUs, parityPassRate | Paired n=15 (warmup=3) vs Cycle 9: benchMs 54.07->51.19ms (-5.32%, p=0.001142, CI95 [-4.39,-1.36]ms, significant!; combined Cycle 10: 52.41ms -3.07%, p=0.0134; Fast WASM 35.08-35.61ms -4.6%, Native 16.11-16.81ms -6.9%), mapSetJson 7.24->6.09ms (-15.9%), p95EvalUs -6.0%, compileMs +0.0%, parity 100%. |
 | `phase5AotCrossFnMathAndLoops` | benchMs, parityPassRate | test/phase5-aot.test.ts 4/4 PASS: pure-Verin WASM 1.0 AOT (726B .wasm, byte-identical Safe==Fast) achieves 1,025x speedup over Tier 0 VM on cross-fn prime sieve + Math.sqrt/floor + break/continue (3.881ms->0.00379ms) with 100% V8/VM parity, LLVM opt -passes=verify + clang -O3 parity, and monotone fixed-point Tier 0 fallback; caught & fixed Tier 0 float Math.abs/min/max precision bugs. |
 | `exocompSnapshotAndResumeCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=956.6ms, benchP50=0.949ms): verified multi-turn `exocomp snapshot` -> EXOC .exoc file -> `exocomp resume` -> completed=42 and 1-bit tamper rejection (SnapshotCorrupted). |
@@ -44,8 +42,10 @@
 | `benchInterleavedProfileAndNativeO2Audit` | benchMs, parityPassRate | Paired n=15 (warmup=3) native audit (.accretive/runs/native-dev-o1.json vs .accretive/runs/native-fast-o2.json): production LLVM Native -O2 cuts 8-workload TS suite 19.01->14.85ms (-21.89%, p=0.00001, CI95 [-5.50,-2.83]ms, p95Us -21.1%, 100% parity) — 1.19x faster than Node.js v22 cold isolated TS (17.70ms). Also guarded experiments/bench.ts CLI entrypoint for clean module imports. |
 | `phase5WasmSimdVectorKernelsAndHybridCache` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5E + Phase 5H, 8/8 PASS) & test/sdk.test.ts PASS: 2x-unrolled WASM v128 f64x2 SIMD (667-1032B .wasm, byte-identical Safe==Fast, runtime guard + scalar tail verified at n=-2,0,1,2,3,4,5,5.5,7,15,255,4096) slashes dotF64(4096) 43.25->1.915us (22.6x faster than scalar WASM, 5.39x-6.17x FASTER than Node v22 V8 TurboFan JIT 10.32-14.56us!), sumF64(4096) 1.641us (3.99x faster than V8), dotF32(4096) 1.928us (4.61x faster than V8), and dot(256) 20,518x-23,943x faster than Tier 0 VM! Content-addressed evalHybrid() cache cuts fib(20) 3.136->0.1055ms (29.7x cached speedup, aotCacheHit=true); zero edits to Tier 0 VM/arena/IR. |
 | `exocompMcpHybridDtsAndServeDiscovery` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified 6 MCP tools (including exocomp_eval_hybrid Tier 1 + aotCacheHit=true and exocomp_dts) and `exocomp serve` GET / self-describing schema, POST /eval-hybrid, and POST /dts with caps: none; unified shared renderToolsDts helper (-28 duplicate LOC). |
+| `phase5WasmSimdSaxpyI32AndMathIntrinsics` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5I, 9/9 PASS): WASM v128 SIMD sumI32(4096)=1.627us (3.33x FASTER than Node v22 V8 JIT 5.413us), saxpy(4096)=2.019us (3.77x FASTER than V8 JIT 7.617us, with verified sound runtime partial-alias fallback), and Math.imul/Math.clz32/Math.sign 100% bit-identical across WASM, LLVM clang -O3, Tier 0 VM & V8 (861B .wasm); also upgraded AOT ToInt32 to exact mod-2^32 i64 trunc+wrap for unsigned 32-bit constants like 0x9E3779B1. |
+| `expandedTsCorpus40AndBenchInterleavedAb` | parityPassRate, dxAxScore | test/corpus.test.ts PASS: 40/40 standalone .ts programs 100% 4-way parity (Safe==Fast==Native==V8); new corpus program 38-k-means-1d-cluster.ts caught & led to shipping ECMA-262 TypedArray.prototype.fill(val,start?,end?) across all 3 engines. Added counterbalanced ABBA interleaved mode (`experiments/bench.ts ab`, verified A/A p=0.61 in 4s). |
 
-## Banked (Permanent Core) (19)
+## Banked (Permanent Core) (21)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -68,6 +68,8 @@
 | `exocompReplAndTestCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): interactive strict-TS `exocomp repl` and `exocomp test <dir\|file> [--diff] [--json]`. |
 | `irCallDstReuseAndLoopHoist` | benchMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): back-to-back A/B n=15 vs Cycle 7: benchMs 56.68->55.17ms (-2.7%, p=0.00124), arithLoop -10.9%, mapSetJson -9.1%, parity 100%. |
 | `exocompDoctorAndTraceCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp trace` and `exocomp doctor`. |
+| `irHashedSetIcDedupAndConstFold` | benchMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): paired n=15 vs Cycle 8: lexerHeavy 10.96->9.59ms (-12.5%, p=0.000020), benchMs 55.17->54.07ms (-2.0%), p95EvalUs -6.6%, parity 100%. |
+| `exocompMcpJsonRpcServer` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp --mcp` JSON-RPC 2.0 server with caps: none. |
 
 ## Open Bets (Opt-in) (0)
 

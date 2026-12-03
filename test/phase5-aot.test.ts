@@ -851,3 +851,91 @@ function dotF32(a: Float32Array, b: Float32Array, n: number): number {
   );
   assert.ok(simdUs < v8Us, `Expected WASM SIMD (${simdUs.toFixed(2)}us) to beat V8 JIT (${v8Us.toFixed(2)}us)`);
 });
+
+test("Phase 5I: WASM SIMD Int32Array sum & Float64Array SAXPY (with partial-alias guard) + Math.imul/clz32/sign (WASM + LLVM -O3 + VM + V8)", async () => {
+  const C16_TS = `
+function sumI32(xs: Int32Array, n: number): number {
+  let s: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    s += xs[i];
+  }
+  return s;
+}
+function saxpy(alpha: number, x: Float64Array, y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] += alpha * x[i];
+  }
+  return y[n - 1];
+}
+function hashMix(a: number, b: number, c: number): number {
+  const m: number = Math.imul(a, 2654435761 | 0);
+  const z: number = Math.clz32(b);
+  const sg: number = Math.sign(c);
+  return m + z * 100 + sg * 7;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", C16_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", C16_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported[0].simd, true);
+  assert.equal(safeOut.exported[1].simd, true);
+
+  const wasmBytes = Buffer.from(safeOut.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const N = 4096;
+  mem.grow(3);
+  const i32Arr = new Int32Array(N);
+  const fx = new Float64Array(N);
+  const fy0 = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    i32Arr[i] = ((i * 7919) % 100000) - 50000;
+    fx[i] = (i % 17) * 0.5;
+    fy0[i] = ((i * 3) % 13) * 0.25;
+  }
+  const offI32 = 0;
+  const offX = 32768;
+  const offY = 65536;
+  new Int32Array(mem.buffer, offI32, N).set(i32Arr);
+  new Float64Array(mem.buffer, offX, N).set(fx);
+
+  const v8SumI32 = new Function("xs", "n", "let s=0;for(let i=0;i<n;i++){s+=xs[i];}return s;");
+  const v8Saxpy = new Function("a", "x", "y", "n", "for(let i=0;i<n;i++){y[i]+=a*x[i];}return y[n-1];");
+  const v8Hash = new Function("a", "b", "c", "const m=Math.imul(a,2654435761|0);const z=Math.clz32(b);const sg=Math.sign(c);return m+z*100+sg*7;");
+
+  for (const len of [0, 1, 2, 3, 4, 5, 7, 15, 255, 4096]) {
+    assert.equal(exp.sumI32(offI32, len), v8SumI32(i32Arr, len), `sumI32 mismatch at n=${len}`);
+    if (len > 0) {
+      new Float64Array(mem.buffer, offY, N).set(fy0);
+      const yCopy = new Float64Array(fy0);
+      assert.ok(Math.abs(exp.saxpy(2.5, offX, offY, len) - v8Saxpy(2.5, fx, yCopy, len)) < 1e-9);
+    }
+  }
+
+  // Sound partial-alias fallback for saxpy (y = x + 8 bytes)
+  const bufW = new Float64Array(mem.buffer, offY, 32);
+  const bufV = new Float64Array(32);
+  for (let i = 0; i < 32; i++) { bufW[i] = i + 1; bufV[i] = i + 1; }
+  exp.saxpy(2.0, offY, offY + 8, 16);
+  for (let i = 0; i < 16; i++) bufV[i + 1] += 2.0 * bufV[i];
+  for (let i = 0; i < 17; i++) assert.equal(bufW[i], bufV[i], `saxpy partial-alias mismatch at ${i}`);
+
+  // Math.imul / Math.clz32 / Math.sign parity across WASM, Tier 0 VM, V8, and LLVM -O3
+  for (const [a, b, c] of [[12345, 16, -42], [-777, 0, 0], [65537, 1024, 99]]) {
+    const v8V = v8Hash(a, b, c);
+    assert.equal(exp.hashMix(a, b, c), v8V);
+    const vmEnv = JSON.parse(String(fastM.view("evalJs", C16_TS + `\nreturn hashMix(${a}, ${b}, ${c});`, 1_000_000, 4 * 1024 * 1024)));
+    assert.equal(vmEnv.value, v8V);
+  }
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", C16_TS, "llvm")));
+  const llPath = join(tmpDir, "c16.ll");
+  const drvPath = join(tmpDir, "c16.c");
+  const binPath = join(tmpDir, "c16.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot_hashMix(double,double,double);\nint main(void){printf("%.0f\\n",exo_aot_hashMix(12345.0,16.0,-42.0));return 0;}\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  assert.equal(Number(execFileSync(binPath, { encoding: "utf8" }).trim()), v8Hash(12345, 16, -42));
+});
