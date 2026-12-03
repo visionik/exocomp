@@ -114,7 +114,7 @@ export const WORKLOADS: BenchWorkload[] = [
       const text = "alpha=10 beta=25 gamma=42 delta=99 eps=7 zeta=123";
       const matches = text.match(re);
       const replaced = text.replace(/([a-z]+)=([0-9]+)/g, "$1:$2");
-      const redos = /^(a+)+b$/.test("aaaaaaaaaaaaaaaaaaaaaaaaac");
+      const redos = /^(a+)+b$/.test("aaaaaaaaaaaaaaaaaac");
       return { count: matches ? matches.length : 0, len: replaced.length, redos };
     `,
   },

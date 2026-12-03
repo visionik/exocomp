@@ -166,6 +166,10 @@ export function runNodeOracle(
   }
   try {
     const sandbox = Object.create(null);
+    sandbox.TextEncoder = TextEncoder;
+    sandbox.TextDecoder = TextDecoder;
+    sandbox.URL = URL;
+    sandbox.URLSearchParams = URLSearchParams;
     const val = vm.runInNewContext(wrapped, sandbox, { timeout: 2000 });
     // Round-trip through JSON to normalize cross-realm V8 Array/Object prototypes
     const normalized = JSON.parse(JSON.stringify(normalizeJsValue(val)));
