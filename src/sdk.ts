@@ -51,6 +51,16 @@ export interface WasmAotInstance {
   wasmBytes: Uint8Array;
   exported: Array<{ name: string; params: number; locals: number; usesMemory?: boolean; simd?: boolean }>;
   skipped: Array<{ name: string; reason: string }>;
+  /** Bump-allocate a 16-byte-aligned Float64Array in WASM linear memory (auto-grows pages). */
+  allocFloat64(data: ArrayLike<number>): { ptr: number; view: Float64Array };
+  /** Bump-allocate a 16-byte-aligned Float32Array in WASM linear memory (auto-grows pages). */
+  allocFloat32(data: ArrayLike<number>): { ptr: number; view: Float32Array };
+  /** Bump-allocate a 16-byte-aligned Int32Array in WASM linear memory (auto-grows pages). */
+  allocInt32(data: ArrayLike<number>): { ptr: number; view: Int32Array };
+  /** Bump-allocate a 16-byte-aligned Uint8Array in WASM linear memory (auto-grows pages). */
+  allocUint8(data: ArrayLike<number>): { ptr: number; view: Uint8Array };
+  /** Reset the linear-memory bump allocator back to byte offset 0. */
+  resetAlloc(): void;
 }
 
 export interface HybridEvalResult extends ExocompEnvelope {
@@ -243,12 +253,51 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
         if (v instanceof WebAssembly.Memory) memory = v;
         else if (typeof v === "function") fns[k] = v as (...args: number[]) => number;
       }
+      let bumpPtr = 0;
+      const reserveBytes = (byteLen: number): number => {
+        if (!memory) throw new Error("This WASM AOT module does not export linear memory");
+        const aligned = (bumpPtr + 15) & ~15;
+        const needed = aligned + byteLen;
+        if (needed > memory.buffer.byteLength) {
+          const extraPages = Math.ceil((needed - memory.buffer.byteLength) / 65536);
+          memory.grow(extraPages);
+        }
+        bumpPtr = needed;
+        return aligned;
+      };
       return {
         exports: fns,
         memory,
         wasmBytes: bytes,
         exported: out.exported ?? [],
         skipped: out.skipped ?? [],
+        allocFloat64(data: ArrayLike<number>) {
+          const ptr = reserveBytes(data.length * 8);
+          const view = new Float64Array(memory!.buffer, ptr, data.length);
+          view.set(data);
+          return { ptr, view };
+        },
+        allocFloat32(data: ArrayLike<number>) {
+          const ptr = reserveBytes(data.length * 4);
+          const view = new Float32Array(memory!.buffer, ptr, data.length);
+          view.set(data);
+          return { ptr, view };
+        },
+        allocInt32(data: ArrayLike<number>) {
+          const ptr = reserveBytes(data.length * 4);
+          const view = new Int32Array(memory!.buffer, ptr, data.length);
+          view.set(data);
+          return { ptr, view };
+        },
+        allocUint8(data: ArrayLike<number>) {
+          const ptr = reserveBytes(data.length);
+          const view = new Uint8Array(memory!.buffer, ptr, data.length);
+          view.set(data);
+          return { ptr, view };
+        },
+        resetAlloc() {
+          bumpPtr = 0;
+        },
       };
     },
 

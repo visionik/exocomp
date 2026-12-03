@@ -251,6 +251,7 @@ function formatHuman(env: ExocompEnvelope, elapsedMs: number): string {
 async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaultMaxMem: number) {
   const tStart = performance.now();
   const eng = await loadExocompEngine(mode);
+  const evalHybrid = createHybridEvaluator(eng);
   let evals = 0;
   let totalFuel = 0;
   let nextSessionId = 1;
@@ -296,6 +297,27 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
       process.stdout.write(
         JSON.stringify({ id, ok: env.status === "completed", envelope: env, elapsedMs: Number(dt.toFixed(3)) }) + "\n",
       );
+    } else if (op === "eval_hybrid") {
+      const code = String(req.code ?? "");
+      const fuel = Number(req.fuel ?? defaultFuel);
+      const maxMem = Number(req.maxMem ?? defaultMaxMem);
+      const t0 = performance.now();
+      const env = await evalHybrid(code, fuel, maxMem);
+      const dt = performance.now() - t0;
+      evals += 1;
+      totalFuel += env.fuelUsed ?? 0;
+      process.stdout.write(
+        JSON.stringify({ id, ok: env.status === "completed", envelope: env, elapsedMs: Number(dt.toFixed(3)) }) + "\n",
+      );
+    } else if (op === "dts") {
+      const code = String(req.code ?? "");
+      const chk = eng.checkJs(code);
+      if (chk.status !== "completed") {
+        process.stdout.write(JSON.stringify({ id, ok: false, envelope: chk }) + "\n");
+      } else {
+        const toolList: string[] = Array.isArray(chk.tools) ? chk.tools : [];
+        process.stdout.write(JSON.stringify({ id, ok: true, tools: toolList, dts: renderToolsDts(toolList) }) + "\n");
+      }
     } else if (op === "check") {
       const code = String(req.code ?? "");
       const env = eng.checkJs(code);
@@ -419,7 +441,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
           id,
           ok: false,
           error: `Unknown op '${op}'`,
-          hint: "Supported ops: ping, eval, check, inspect, aot, spawn, resume, snapshot, restore, stats, quit",
+          hint: "Supported ops: ping, eval, eval_hybrid, check, dts, inspect, aot, spawn, resume, snapshot, restore, stats, quit",
         }) + "\n",
       );
     }

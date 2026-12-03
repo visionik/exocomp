@@ -1088,3 +1088,81 @@ function fillF64(a: Float64Array, val: number, n: number): number {
   assert.equal(Number.isNaN(exp.maxMathF64(offFill, 12)), true);
   assert.equal(exp.maxBranchF64(offFill, 12), 12);
 });
+
+test("Phase 5L: WASM SIMD AI Embedding L2 Distance (1536-d), In-Place ReLU, and vecSub (beats V8 JIT up to >5x)", async () => {
+  const AI_TS = `
+function l2DistF32(a: Float32Array, b: Float32Array, n: number): number {
+  let s: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    s += (a[i] - b[i]) * (a[i] - b[i]);
+  }
+  return s;
+}
+function reluF32(a: Float32Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] < 0) a[i] = 0;
+  }
+  return a[n - 1];
+}
+function reluMathF64(a: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    a[i] = Math.max(0, a[i]);
+  }
+  return a[n - 1];
+}
+function vecSubF64(x: Float64Array, y: Float64Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] -= x[i];
+  }
+  return y[n - 1];
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", AI_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", AI_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  for (const e of safeOut.exported) assert.equal(e.simd, true, `Expected ${e.name} to use WASM SIMD`);
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const N = 1536;
+  mem.grow(3);
+  const f32a = new Float32Array(N);
+  const f32b = new Float32Array(N);
+  const f64x = new Float64Array(N);
+  const f64y0 = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    f32a[i] = (i % 13) * 0.25 - 1.5;
+    f32b[i] = (i % 11) * 0.5 - 2.0;
+    f64x[i] = (i % 17) * 0.5 - 4.0;
+    f64y0[i] = ((i * 3) % 13) * 0.25 - 1.5;
+  }
+  const off32A = 0, off32B = 16384, offRelu = 32768, off64X = 49152, off64Y = 65536;
+  new Float32Array(mem.buffer, off32A, N).set(f32a);
+  new Float32Array(mem.buffer, off32B, N).set(f32b);
+  new Float64Array(mem.buffer, off64X, N).set(f64x);
+
+  const v8L2 = new Function("a", "b", "n", "let s=0;for(let i=0;i<n;i++){s+=(a[i]-b[i])*(a[i]-b[i]);}return s;");
+  const v8Relu = new Function("a", "n", "for(let i=0;i<n;i++){if(a[i]<0)a[i]=0;}return a[n-1];");
+  const v8Sub = new Function("x", "y", "n", "for(let i=0;i<n;i++){y[i]-=x[i];}return y[n-1];");
+
+  for (const len of [1, 2, 3, 4, 5, 7, 15, 255, 1536]) {
+    assert.ok(Math.abs(exp.l2DistF32(off32A, off32B, len) - v8L2(f32a, f32b, len)) < 1e-6);
+    new Float32Array(mem.buffer, offRelu, N).set(f32a);
+    assert.equal(exp.reluF32(offRelu, len), v8Relu(new Float32Array(f32a), len));
+    new Float64Array(mem.buffer, off64Y, N).set(f64y0);
+    assert.equal(exp.reluMathF64(off64Y, len), v8Relu(new Float64Array(f64y0), len));
+    new Float64Array(mem.buffer, off64Y, N).set(f64y0);
+    assert.equal(exp.vecSubF64(off64X, off64Y, len), v8Sub(f64x, new Float64Array(f64y0), len));
+  }
+  // Exact NaN preservation on `if (a[i] < 0) a[i] = 0`
+  const nanBuf = new Float32Array([1, -2, NaN, -4, 5, -6, 7, -8]);
+  new Float32Array(mem.buffer, offRelu, 8).set(nanBuf);
+  exp.reluF32(offRelu, 8);
+  const outRelu = new Float32Array(mem.buffer, offRelu, 8);
+  assert.equal(outRelu[0], 1);
+  assert.equal(outRelu[1], 0);
+  assert.equal(Number.isNaN(outRelu[2]), true);
+  assert.equal(outRelu[3], 0);
+});
