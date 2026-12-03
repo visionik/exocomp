@@ -669,3 +669,175 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
   };
   return sandbox;
 }
+
+export interface ExocompPoolOptions extends SandboxOptions {
+  /** Number of concurrent zero-capability isolate workers in the pool (default: 4, clamped 1..32). */
+  size?: number;
+}
+
+export interface ExocompPoolStats extends SandboxStats {
+  size: number;
+  busy: number;
+  idle: number;
+  queued: number;
+  totalTasks: number;
+  peakConcurrency: number;
+  closed: boolean;
+}
+
+export interface ExocompPool {
+  readonly size: number;
+  readonly mode: "fast" | "safe";
+  /** Run an arbitrary callback with an exclusively leased sandbox worker from the pool. */
+  withWorker<T>(fn: (sandbox: ExocompSandbox) => T | Promise<T>): Promise<T>;
+  eval(code: string, opts?: EvalOptions): Promise<ExocompEnvelope>;
+  evalHybrid(code: string, opts?: EvalOptions): Promise<HybridEvalResult>;
+  runAgent(
+    code: string,
+    handlers: Record<string, ToolHandler>,
+    opts?: AgentRunOptions,
+  ): Promise<AgentRunResult>;
+  check(code: string): Promise<ExocompEnvelope>;
+  explain(code: string): Promise<any>;
+  /** Evaluate a batch of scripts with bounded concurrency (`pool.size`), preserving input order. */
+  evalAll(
+    scripts: string[],
+    opts?: EvalOptions & { hybrid?: boolean },
+  ): Promise<Array<ExocompEnvelope | HybridEvalResult>>;
+  stats(): ExocompPoolStats;
+  close(): void;
+}
+
+export async function createExocompPool(opts?: ExocompPoolOptions): Promise<ExocompPool> {
+  const size = Math.max(1, Math.min(32, Math.floor(opts?.size ?? 4)));
+  const workers = await Promise.all(
+    Array.from({ length: size }, () =>
+      createExocompSandbox({
+        engine: opts?.engine,
+        defaultFuel: opts?.defaultFuel,
+        defaultMaxMem: opts?.defaultMaxMem,
+      }),
+    ),
+  );
+  const idleQueue: ExocompSandbox[] = [...workers];
+  const waiters: Array<{ resolve: (sb: ExocompSandbox) => void; reject: (err: Error) => void }> = [];
+  let busy = 0;
+  let totalTasks = 0;
+  let peakConcurrency = 0;
+  let closed = false;
+
+  const acquire = (): Promise<ExocompSandbox> => {
+    if (closed) return Promise.reject(new Error("ExocompPool is closed"));
+    const next = idleQueue.shift();
+    if (next) return Promise.resolve(next);
+    return new Promise<ExocompSandbox>((resolve, reject) => {
+      waiters.push({ resolve, reject });
+    });
+  };
+
+  const release = (sb: ExocompSandbox): void => {
+    if (closed) return;
+    const w = waiters.shift();
+    if (w) {
+      w.resolve(sb);
+    } else {
+      idleQueue.push(sb);
+    }
+  };
+
+  const pool: ExocompPool = {
+    size,
+    mode: workers[0]!.mode,
+
+    async withWorker<T>(fn: (sandbox: ExocompSandbox) => T | Promise<T>): Promise<T> {
+      const sb = await acquire();
+      busy += 1;
+      totalTasks += 1;
+      if (busy > peakConcurrency) peakConcurrency = busy;
+      try {
+        return await fn(sb);
+      } finally {
+        busy -= 1;
+        release(sb);
+      }
+    },
+
+    eval(code: string, evalOpts?: EvalOptions): Promise<ExocompEnvelope> {
+      return pool.withWorker((sb) => sb.eval(code, evalOpts));
+    },
+
+    evalHybrid(code: string, evalOpts?: EvalOptions): Promise<HybridEvalResult> {
+      return pool.withWorker((sb) => sb.evalHybrid(code, evalOpts));
+    },
+
+    runAgent(
+      code: string,
+      handlers: Record<string, ToolHandler>,
+      runOpts?: AgentRunOptions,
+    ): Promise<AgentRunResult> {
+      return pool.withWorker((sb) => sb.runAgent(code, handlers, runOpts));
+    },
+
+    check(code: string): Promise<ExocompEnvelope> {
+      return pool.withWorker((sb) => sb.check(code));
+    },
+
+    explain(code: string): Promise<any> {
+      return pool.withWorker((sb) => sb.explain(code));
+    },
+
+    async evalAll(
+      scripts: string[],
+      evalOpts?: EvalOptions & { hybrid?: boolean },
+    ): Promise<Array<ExocompEnvelope | HybridEvalResult>> {
+      return Promise.all(
+        scripts.map((s) => (evalOpts?.hybrid ? pool.evalHybrid(s, evalOpts) : pool.eval(s, evalOpts))),
+      );
+    },
+
+    stats(): ExocompPoolStats {
+      let totalEvals = 0;
+      let tier0Evals = 0;
+      let tier1Evals = 0;
+      let aotCacheHits = 0;
+      let aotCacheSize = 0;
+      let totalFuel = 0;
+      for (const w of workers) {
+        const s = w.stats();
+        totalEvals += s.totalEvals;
+        tier0Evals += s.tier0Evals;
+        tier1Evals += s.tier1Evals;
+        aotCacheHits += s.aotCacheHits;
+        aotCacheSize += s.aotCacheSize;
+        totalFuel += s.totalFuel;
+      }
+      return {
+        size,
+        busy,
+        idle: idleQueue.length,
+        queued: waiters.length,
+        totalTasks,
+        peakConcurrency,
+        closed,
+        totalEvals,
+        tier0Evals,
+        tier1Evals,
+        aotCacheHits,
+        aotCacheSize,
+        totalFuel,
+      };
+    },
+
+    close(): void {
+      if (closed) return;
+      closed = true;
+      while (waiters.length > 0) {
+        waiters.shift()!.reject(new Error("ExocompPool closed while task was queued"));
+      }
+      idleQueue.length = 0;
+      for (const w of workers) w.close();
+    },
+  };
+
+  return pool;
+}
