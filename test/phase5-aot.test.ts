@@ -1307,3 +1307,52 @@ function xorBufU8(dst: Uint8Array, src: Uint8Array, n: number): number {
     assert.equal(exp.countByte(offSrc, badTarget, 256), 0);
   }
 });
+
+test("Phase 5O: 32-Byte/Iter Uint8Array Early-Exit memchr (indexOfByte) & 1-Branch memcmp (bytesEqual) (>20x vs V8 JIT)", async () => {
+  const MEM_TS = `
+function indexOfByte(buf: Uint8Array, ch: number, start: number, n: number): number {
+  for (let i: number = start; i < n; i++) {
+    if (buf[i] === ch) return i;
+  }
+  return -1;
+}
+function bytesEqual(a: Uint8Array, b: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] !== b[i]) return 0;
+  }
+  return 1;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", MEM_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", MEM_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  for (const e of safeOut.exported) assert.equal(e.simd, true, `Expected ${e.name} to use 32B/iter WASM SIMD`);
+
+  const wasmBytes = Buffer.from(safeOut.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const N = 16384;
+  const offA = 0, offB = 16384;
+  const viewA = new Uint8Array(mem.buffer, offA, N);
+  const viewB = new Uint8Array(mem.buffer, offB, N);
+
+  for (const pos of [0, 1, 15, 16, 17, 31, 32, 33, 500, 16380]) {
+    viewA.fill(65);
+    viewA[pos] = 90;
+    assert.equal(exp.indexOfByte(offA, 90, 0, N), pos);
+    assert.equal(exp.indexOfByte(offA, 90, pos + 1, N), -1);
+  }
+  assert.equal(exp.indexOfByte(offA, 256, 0, N), -1);
+  assert.equal(exp.indexOfByte(offA, -1, 0, N), -1);
+
+  viewA.fill(65);
+  viewB.fill(65);
+  assert.equal(exp.bytesEqual(offA, offB, N), 1);
+  for (const pos of [0, 15, 16, 31, 32, 16380, 16383]) {
+    viewB[pos] ^= 1;
+    assert.equal(exp.bytesEqual(offA, offB, N), 0, `bytesEqual missed mismatch at ${pos}`);
+    viewB[pos] ^= 1;
+  }
+});

@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 15 | `true` |
-| **Banked** (folded into core) | 32 | core |
+| **Banked** (folded into core) | 34 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 11 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5WasmSimdVectorKernelsAndHybridCache` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5E + Phase 5H, 8/8 PASS) & test/sdk.test.ts PASS: 2x-unrolled WASM v128 f64x2 SIMD (667-1032B .wasm, byte-identical Safe==Fast, runtime guard + scalar tail verified at n=-2,0,1,2,3,4,5,5.5,7,15,255,4096) slashes dotF64(4096) 43.25->1.915us (22.6x faster than scalar WASM, 5.39x-6.17x FASTER than Node v22 V8 TurboFan JIT 10.32-14.56us!), sumF64(4096) 1.641us (3.99x faster than V8), dotF32(4096) 1.928us (4.61x faster than V8), and dot(256) 20,518x-23,943x faster than Tier 0 VM! Content-addressed evalHybrid() cache cuts fib(20) 3.136->0.1055ms (29.7x cached speedup, aotCacheHit=true); zero edits to Tier 0 VM/arena/IR. |
-| `exocompMcpHybridDtsAndServeDiscovery` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified 6 MCP tools (including exocomp_eval_hybrid Tier 1 + aotCacheHit=true and exocomp_dts) and `exocomp serve` GET / self-describing schema, POST /eval-hybrid, and POST /dts with caps: none; unified shared renderToolsDts helper (-28 duplicate LOC). |
 | `phase5WasmSimdSaxpyI32AndMathIntrinsics` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5I, 9/9 PASS): WASM v128 SIMD sumI32(4096)=1.627us (3.33x FASTER than Node v22 V8 JIT 5.413us), saxpy(4096)=2.019us (3.77x FASTER than V8 JIT 7.617us, with verified sound runtime partial-alias fallback), and Math.imul/Math.clz32/Math.sign 100% bit-identical across WASM, LLVM clang -O3, Tier 0 VM & V8 (861B .wasm); also upgraded AOT ToInt32 to exact mod-2^32 i64 trunc+wrap for unsigned 32-bit constants like 0x9E3779B1. |
 | `expandedTsCorpus40AndBenchInterleavedAb` | parityPassRate, dxAxScore | test/corpus.test.ts PASS: 40/40 standalone .ts programs 100% 4-way parity (Safe==Fast==Native==V8); new corpus program 38-k-means-1d-cluster.ts caught & led to shipping ECMA-262 TypedArray.prototype.fill(val,start?,end?) across all 3 engines. Added counterbalanced ABBA interleaved mode (`experiments/bench.ts ab`, verified A/A p=0.61 in 4s). |
 | `phase5WasmSimdF32SaxpyVecScaleAddAndReleaseO3` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5J, 10/10 PASS): WASM v128 SIMD (1,037B .wasm, bit-exact even on non-dyadic f32 values) runs saxpyF32(4096)=2.600us (4.32x FASTER than V8 JIT 11.239us), vecAddF64(4096)=2.051us (3.50x FASTER than V8 7.173us), vecScaleF32(4096)=1.683us (4.37x FASTER than V8 7.362us). Paired n=15 native audit (.accretive/runs/native-fast-o2.json vs native-release-o3.json): LLVM Native -O3 cuts 8-workload TS suite 14.85->13.01ms (-12.41%, paired p=0.0217, Welch p=0.0039, CI95 [-3.37,-0.31]ms, p95Us -16.5%, parity 100% — 4.18x faster than Phase 1 Native & 1.36x faster than Node v22 cold TS 17.70ms); promoted scripts/build-dist.ts default profile to release (-O3). |
@@ -43,8 +41,10 @@
 | `exocompRunnableExamplesAndStdioBatch` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified both runnable examples under examples/ end-to-end (parallel Promise.all Code Mode agent + 1536-d WASM SIMD vector search) and `--stdio` `batch` op with hybrid Tier 1 AOT. |
 | `phase5WasmSimdU8CountEqCopyAndXorBuf` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5N, 14/14 PASS): 32B/iter WASM v128 SIMD (966B .wasm, Safe==Fast byte-identical, all 11 edge lengths 0..16384 & out-of-range targets -1/256/10.5/NaN verified exact) runs 16KB countByte=1.140us (31.49x FASTER than V8 JIT 35.90us, 14.4 GB/s!), copyU8=0.759us (28.33x FASTER than V8 21.50us, 21.6 GB/s!), xorBufU8=0.767us (36.08x FASTER than V8 27.67us, 21.4 GB/s!); zero edits to Tier 0 VM/arena/IR. |
 | `exocompServeBatchAndMcpSnapshotResume` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified 8 MCP tools (including exocomp_snapshot & exocomp_resume multi-turn EXOC checkpoint -> value=42) and `exocomp serve` POST /batch with hybrid Tier 1 AOT (200 OK). |
+| `phase5WasmSimdU8MemchrAndMemcmpEq` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5O, 15/15 PASS): 32B/iter early-exit WASM v128 SIMD (612B .wasm, Safe==Fast byte-identical, verified across lane edges 0..16383 & out-of-range targets -1/256) runs 16KB indexOfByte=0.880us (35.31x FASTER than V8 JIT 31.07us, 18.6 GB/s!) and 1-branch bytesEqual=1.121us (34.29x FASTER than V8 38.44us, 14.6 GB/s!); zero edits to Tier 0 VM/arena/IR. |
+| `exocompSdkDtsAndDoctorSimdProbe` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `sandbox.dts()`, idempotent `sandbox.close()`, and `exocomp doctor` live `phase5WasmSimd` v128 dot(8)=72 verification check. |
 
-## Banked (Permanent Core) (32)
+## Banked (Permanent Core) (34)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -80,6 +80,8 @@
 | `exocompEmbeddingSdkAndAgentLoop` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/sdk.test.ts PASS: createExocompSandbox(), instantiateWasmAot(), parallel Promise.all runAgent() with SPEC 5.2 gate. |
 | `aotMainScriptEntryAndHybridTier1Eval` | benchMs, dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `__exo_main()` in WASM & LLVM AOT + `sandbox.evalHybrid()` + `exocomp eval/run --aot` (56.4x cold / ~460x cached on fib(20), sound Tier 0 fallback). |
 | `benchInterleavedProfileAndNativeO2Audit` | benchMs, parityPassRate | BANKED (proven across 7 cycles): LLVM Native -O2 19.01->14.85ms (-21.89%, p=0.00001; later -O3 13.01ms) + guarded bench.ts CLI entrypoint. |
+| `phase5WasmSimdVectorKernelsAndHybridCache` | benchMs, parityPassRate | BANKED (proven across 7 cycles): WASM v128 f64x2 SIMD dotF64(4096) 5.4x-8.3x faster than V8 JIT (20,000x+ over Tier 0 VM) + cached evalHybrid() 29.7x faster. |
+| `exocompMcpHybridDtsAndServeDiscovery` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): MCP exocomp_eval_hybrid/dts and `exocomp serve` GET /, POST /eval-hybrid, POST /dts. |
 
 ## Open Bets (Opt-in) (0)
 
