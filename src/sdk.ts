@@ -49,13 +49,14 @@ export interface WasmAotInstance {
   exports: Record<string, (...args: number[]) => number>;
   memory?: WebAssembly.Memory;
   wasmBytes: Uint8Array;
-  exported: Array<{ name: string; params: number; locals: number; usesMemory?: boolean }>;
+  exported: Array<{ name: string; params: number; locals: number; usesMemory?: boolean; simd?: boolean }>;
   skipped: Array<{ name: string; reason: string }>;
 }
 
 export interface HybridEvalResult extends ExocompEnvelope {
   tier: 0 | 1;
   aotBytes?: number;
+  aotCacheHit?: boolean;
 }
 
 export interface ExocompSandbox {
@@ -80,6 +81,32 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
   const defaultFuel = options.defaultFuel ?? 100_000;
   const defaultMaxMem = options.defaultMaxMem ?? 4 * 1024 * 1024;
   const eng = await loadExocompEngine(mode);
+  type CachedHybridEntry =
+    | { kind: "tier1"; mainFn: () => number; aotBytes: number }
+    | { kind: "rejected"; envelope: ExocompEnvelope }
+    | { kind: "tier0" };
+  const hybridCache = new Map<string, CachedHybridEntry>();
+  const HYBRID_CACHE_MAX = 64;
+
+  function cacheHybridPut(key: string, entry: CachedHybridEntry) {
+    if (hybridCache.size >= HYBRID_CACHE_MAX) {
+      const oldest = hybridCache.keys().next().value;
+      if (oldest !== undefined) hybridCache.delete(oldest);
+    }
+    hybridCache.set(key, entry);
+  }
+
+  function normAotNum(raw: number): unknown {
+    return Number.isNaN(raw)
+      ? { __exo: "NaN" }
+      : raw === Infinity
+        ? { __exo: "Infinity" }
+        : raw === -Infinity
+          ? { __exo: "-Infinity" }
+          : Object.is(raw, -0)
+            ? 0
+            : raw;
+  }
 
   return {
     mode: eng.mode,
@@ -91,30 +118,51 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
     },
 
     async evalHybrid(code: string, opts?: EvalOptions): Promise<HybridEvalResult> {
+      const cached = hybridCache.get(code);
+      if (cached) {
+        if (cached.kind === "tier1") {
+          return {
+            status: "completed",
+            value: normAotNum(cached.mainFn()),
+            fuelUsed: 0,
+            memBytes: 0,
+            tier: 1,
+            aotBytes: cached.aotBytes,
+            aotCacheHit: true,
+          };
+        }
+        if (cached.kind === "rejected") {
+          return { ...cached.envelope, tier: 0, aotCacheHit: true };
+        }
+        const env = eng.evalJs(code, opts?.fuel ?? defaultFuel, opts?.maxMem ?? defaultMaxMem);
+        return { ...env, tier: 0, aotCacheHit: true };
+      }
+
       const aot = eng.aotCompileJs(code, "wasm");
       if (aot.status === "rejected") {
-        return { ...aot, tier: 0 };
+        cacheHybridPut(code, { kind: "rejected", envelope: aot });
+        return { ...aot, tier: 0, aotCacheHit: false };
       }
       if (aot.status === "completed" && aot.hasMain && typeof aot.wasmHex === "string") {
         const bytes = new Uint8Array(Buffer.from(aot.wasmHex, "hex"));
         const { instance } = await WebAssembly.instantiate(bytes);
         const mainFn = (instance.exports as Record<string, unknown>).__exo_main as (() => number) | undefined;
         if (typeof mainFn === "function") {
-          const raw = mainFn();
-          const value = Number.isNaN(raw)
-            ? { __exo: "NaN" }
-            : raw === Infinity
-              ? { __exo: "Infinity" }
-              : raw === -Infinity
-                ? { __exo: "-Infinity" }
-                : Object.is(raw, -0)
-                  ? 0
-                  : raw;
-          return { status: "completed", value, fuelUsed: 0, memBytes: 0, tier: 1, aotBytes: bytes.length };
+          cacheHybridPut(code, { kind: "tier1", mainFn, aotBytes: bytes.length });
+          return {
+            status: "completed",
+            value: normAotNum(mainFn()),
+            fuelUsed: 0,
+            memBytes: 0,
+            tier: 1,
+            aotBytes: bytes.length,
+            aotCacheHit: false,
+          };
         }
       }
+      cacheHybridPut(code, { kind: "tier0" });
       const env = eng.evalJs(code, opts?.fuel ?? defaultFuel, opts?.maxMem ?? defaultMaxMem);
-      return { ...env, tier: 0 };
+      return { ...env, tier: 0, aotCacheHit: false };
     },
 
     check(code: string): ExocompEnvelope {

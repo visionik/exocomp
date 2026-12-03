@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 16 | `true` |
-| **Banked** (folded into core) | 17 | core |
+| **Banked** (folded into core) | 19 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 9 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `irCallDstReuseAndLoopHoist` | benchMs, p95EvalUs, parityPassRate | Clean back-to-back A/B paired n=15 (warmup=3) vs Cycle 7: benchMs 56.68->55.17ms (-2.7%, p=0.00124, CI95 [-2.31,-0.71]ms; Fast WASM 38.60->37.96ms -1.7%, Native 18.09->17.22ms -4.8%), arithLoop 8.32->7.41ms (-10.9%), mapSetJson -9.1%, compileMs 53.2->53.4s (+0.4%), parity 100%. |
-| `exocompDoctorAndTraceCli` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=920.9ms, benchP50=0.929ms): added `exocomp trace` (unified bytecode, Type Sidecar, fuel/mem, and Tier 1 AOT eligibility advisor) and `exocomp doctor` (verifies engine, strict TS, security gate, linear NFA ReDoS, Phase 5 WASM AOT, and native clang toolchain). |
 | `irHashedSetIcDedupAndConstFold` | benchMs, p95EvalUs, parityPassRate | Paired n=15 (warmup=3) vs Cycle 8: lexerHeavy 10.96->9.59ms (-12.5%, t=-6.28, p=0.000020, CI95 [-1.83,-0.90]ms, significant!), benchMs 55.17->54.07ms (-2.0%, new record: 3.39x vs baseline!), Fast WASM 37.96->36.77ms (-3.1%, breaking 37ms!), p95EvalUs -6.6%, compileMs +1.7%, parity 100%. |
 | `exocompMcpJsonRpcServer` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=946.1ms): verified `exocomp --mcp` JSON-RPC 2.0 initialize, tools/list, and tools/call (exocomp_eval, exocomp_check, exocomp_trace, exocomp_aot) end-to-end with caps: none. |
 | `vmLazyClosTablesArenaAndHashedMapSet` | benchMs, p95EvalUs, parityPassRate | Paired n=15 (warmup=3) vs Cycle 9: benchMs 54.07->51.19ms (-5.32%, p=0.001142, CI95 [-4.39,-1.36]ms, significant!; combined Cycle 10: 52.41ms -3.07%, p=0.0134; Fast WASM 35.08-35.61ms -4.6%, Native 16.11-16.81ms -6.9%), mapSetJson 7.24->6.09ms (-15.9%), p95EvalUs -6.0%, compileMs +0.0%, parity 100%. |
@@ -44,8 +42,10 @@
 | `exocompEmbeddingSdkAndAgentLoop` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified createExocompSandbox() eval, forbidden-construct rejection, direct instantiateWasmAot() with Float64Array linear memory, 2-turn parallel Promise.all runAgent() loop (3 tool calls, 2 EXOC snapshots), and SPEC 5.2 pre-execution UnauthorizedTool denial. |
 | `aotMainScriptEntryAndHybridTier1Eval` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5G, 7/7 PASS), test/sdk.test.ts (5/5 PASS), test/cli.test.ts (17/17 PASS): guard.analyzeMainScript + __exo_main() in WASM & LLVM AOT + sandbox.evalHybrid() + `exocomp eval/run --aot`. Cold end-to-end (compile+instantiate+run, n=15, warmup=3): fibRec(20) 48.644->0.862ms (56.4x speedup), arithLoop(4000) 4.787->3.710ms (1.3x), sound Tier 0 fallback for dynamic scripts & ForbiddenConstruct compile-time rejection preserved. |
 | `benchInterleavedProfileAndNativeO2Audit` | benchMs, parityPassRate | Paired n=15 (warmup=3) native audit (.accretive/runs/native-dev-o1.json vs .accretive/runs/native-fast-o2.json): production LLVM Native -O2 cuts 8-workload TS suite 19.01->14.85ms (-21.89%, p=0.00001, CI95 [-5.50,-2.83]ms, p95Us -21.1%, 100% parity) — 1.19x faster than Node.js v22 cold isolated TS (17.70ms). Also guarded experiments/bench.ts CLI entrypoint for clean module imports. |
+| `phase5WasmSimdVectorKernelsAndHybridCache` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5E + Phase 5H, 8/8 PASS) & test/sdk.test.ts PASS: 2x-unrolled WASM v128 f64x2 SIMD (667-1032B .wasm, byte-identical Safe==Fast, runtime guard + scalar tail verified at n=-2,0,1,2,3,4,5,5.5,7,15,255,4096) slashes dotF64(4096) 43.25->1.915us (22.6x faster than scalar WASM, 5.39x-6.17x FASTER than Node v22 V8 TurboFan JIT 10.32-14.56us!), sumF64(4096) 1.641us (3.99x faster than V8), dotF32(4096) 1.928us (4.61x faster than V8), and dot(256) 20,518x-23,943x faster than Tier 0 VM! Content-addressed evalHybrid() cache cuts fib(20) 3.136->0.1055ms (29.7x cached speedup, aotCacheHit=true); zero edits to Tier 0 VM/arena/IR. |
+| `exocompMcpHybridDtsAndServeDiscovery` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified 6 MCP tools (including exocomp_eval_hybrid Tier 1 + aotCacheHit=true and exocomp_dts) and `exocomp serve` GET / self-describing schema, POST /eval-hybrid, and POST /dts with caps: none; unified shared renderToolsDts helper (-28 duplicate LOC). |
 
-## Banked (Permanent Core) (17)
+## Banked (Permanent Core) (19)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -66,6 +66,8 @@
 | `distPackagingCAbiAndTestCache` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/dist.test.ts PASS: self-contained dist/exocomp.wasm (~1MB), dist/libexocomp.a (~3.6MB), dist/exocomp.h + verin_rt.h, C11 FFI host link & 0 ambient OS syscalls. |
 | `vmDeepColdOutlinePhase2` | benchMs, compileMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): outlined handleCallbackReturn & execNativeTrampoline (-549 lines, -247KB LLVM IR); benchMs 58.45->55.75ms (-4.6%, p=0.0361), compileMs -5.0%, parity 100%. |
 | `exocompReplAndTestCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): interactive strict-TS `exocomp repl` and `exocomp test <dir\|file> [--diff] [--json]`. |
+| `irCallDstReuseAndLoopHoist` | benchMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): back-to-back A/B n=15 vs Cycle 7: benchMs 56.68->55.17ms (-2.7%, p=0.00124), arithLoop -10.9%, mapSetJson -9.1%, parity 100%. |
+| `exocompDoctorAndTraceCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp trace` and `exocomp doctor`. |
 
 ## Open Bets (Opt-in) (0)
 

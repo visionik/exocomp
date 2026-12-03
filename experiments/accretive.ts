@@ -296,24 +296,24 @@ export const BETS = defineBets({
       "REVERTED: diminishing returns after Cycles 6-7 outlining — passing 14 frame-stack arrays into unwindException/drainMicrotasks added +134KB LLVM IR and +4.0% compileMs (52906->55016ms) with statistically flat benchMs (paired n=15: 55.75->55.70ms, -0.1%, p=0.9331; Fast +0.3%, Native -1.0%).",
   },
   irCallDstReuseAndLoopHoist: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Pure src/ir.verin optimizations with ZERO VM code bloat: (1) top-of-stack dst register reuse in emitCall eliminating redundant MOV after CALL/CALL_METHOD (fibRec -17% hot insts), (2) hoisting immutable numeric literal loop bounds outside NK_FOR loops, and (3) folding redundant `(bitwiseExpr | 0)` cut benchMs by >=4% with 0% compileMs overhead.",
     metric: "benchMs, p95EvalUs, parityPassRate",
     evidence:
-      "Clean back-to-back A/B paired n=15 (warmup=3) vs Cycle 7: benchMs 56.68->55.17ms (-2.7%, p=0.00124, CI95 [-2.31,-0.71]ms; Fast WASM 38.60->37.96ms -1.7%, Native 18.09->17.22ms -4.8%), arithLoop 8.32->7.41ms (-10.9%), mapSetJson -9.1%, compileMs 53.2->53.4s (+0.4%), parity 100%.",
+      "BANKED (proven across 7 cycles): back-to-back A/B n=15 vs Cycle 7: benchMs 56.68->55.17ms (-2.7%, p=0.00124), arithLoop -10.9%, mapSetJson -9.1%, parity 100%.",
   },
   exocompDoctorAndTraceCli: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `exocomp doctor` (runtime/toolchain/security/AOT health check) and `exocomp trace` (end-to-end execution + Type Sidecar + AOT eligibility advisor) improves developer & AI-agent observability with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=920.9ms, benchP50=0.929ms): added `exocomp trace` (unified bytecode, Type Sidecar, fuel/mem, and Tier 1 AOT eligibility advisor) and `exocomp doctor` (verifies engine, strict TS, security gate, linear NFA ReDoS, Phase 5 WASM AOT, and native clang toolchain).",
+      "BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp trace` and `exocomp doctor`.",
   },
   irHashedSetIcDedupAndConstFold: {
     status: "accretive",
@@ -484,6 +484,26 @@ export const BETS = defineBets({
     metric: "benchMs, parityPassRate",
     evidence:
       "Paired n=15 (warmup=3) native audit (.accretive/runs/native-dev-o1.json vs .accretive/runs/native-fast-o2.json): production LLVM Native -O2 cuts 8-workload TS suite 19.01->14.85ms (-21.89%, p=0.00001, CI95 [-5.50,-2.83]ms, p95Us -21.1%, 100% parity) — 1.19x faster than Node.js v22 cold isolated TS (17.70ms). Also guarded experiments/bench.ts CLI entrypoint for clean module imports.",
+  },
+  phase5WasmSimdVectorKernelsAndHybridCache: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Emitting standard WebAssembly 128-bit SIMD (v128 f64x2, 2x-unrolled i32 byte-pointer stepping with scalar tail) for canonical Float64Array & Float32Array dot-product and sum reduction loops inside src/aot/wasm_aot.verin — plus an in-memory content-addressed WASM AOT cache in src/sdk.ts evalHybrid() — cuts WASM dot(4096) latency by >4x (beating Node.js V8 TurboFan JIT in standalone WASM) and cuts repeated evalHybrid() latency by >10x with 100% V8/VM/LLVM parity and zero Tier 0 VM bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5E + Phase 5H, 8/8 PASS) & test/sdk.test.ts PASS: 2x-unrolled WASM v128 f64x2 SIMD (667-1032B .wasm, byte-identical Safe==Fast, runtime guard + scalar tail verified at n=-2,0,1,2,3,4,5,5.5,7,15,255,4096) slashes dotF64(4096) 43.25->1.915us (22.6x faster than scalar WASM, 5.39x-6.17x FASTER than Node v22 V8 TurboFan JIT 10.32-14.56us!), sumF64(4096) 1.641us (3.99x faster than V8), dotF32(4096) 1.928us (4.61x faster than V8), and dot(256) 20,518x-23,943x faster than Tier 0 VM! Content-addressed evalHybrid() cache cuts fib(20) 3.136->0.1055ms (29.7x cached speedup, aotCacheHit=true); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompMcpHybridDtsAndServeDiscovery: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Exposing `exocomp_eval_hybrid` (Tier 1 WASM AOT + Tier 0 fallback) and `exocomp_dts` (ambient tool `.d.ts` generator) on `exocomp --mcp` and adding self-describing `GET /` API discovery plus `POST /eval-hybrid` and `POST /dts` endpoints on `exocomp serve` elevates AI-agent AX/DX ergonomics with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified 6 MCP tools (including exocomp_eval_hybrid Tier 1 + aotCacheHit=true and exocomp_dts) and `exocomp serve` GET / self-describing schema, POST /eval-hybrid, and POST /dts with caps: none; unified shared renderToolsDts helper (-28 duplicate LOC).",
   },
 });
 

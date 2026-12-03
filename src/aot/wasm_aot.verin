@@ -15,8 +15,24 @@ interface {
 
 impl {
   // WebAssembly value types
-  const VAL_I32: int = 127 // 0x7f
-  const VAL_F64: int = 124 // 0x7c
+  const VAL_I32: int = 127  // 0x7f
+  const VAL_F64: int = 124  // 0x7c
+  const VAL_V128: int = 123 // 0x7b
+
+  // SIMD vector reduction kinds
+  const SIMD_NONE: int = 0
+  const SIMD_DOT: int = 1
+  const SIMD_SUM: int = 2
+
+  struct SimdLoopPlan {
+    kind: int
+    arrTy: int
+    idxSlot: int
+    accSlot: int
+    arrASlot: int
+    arrBSlot: int
+    boundNode: int
+  }
 
   pure fn pushUleb(buf: u8[], valIn: int) {
     v = valIn
@@ -315,7 +331,272 @@ impl {
     emitF64ToBool(buf)
   }
 
-  fn emitStmt(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int, brkDepth: int, cntDepth: int) {
+  pure fn isNumLitOne(ast: parser.AstPool, nodeId: int): bool {
+    if (nodeId == parser.NO_NODE || ast.kind[nodeId] != parser.NK_NUM_LIT) { return false }
+    idx = ast.a[nodeId]
+    return ast.numLo[idx] == 0 && ast.numHi[idx] == 1072693248
+  }
+
+  fn isIdentSlot(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, slot: int): bool {
+    if (nodeId == parser.NO_NODE || ast.kind[nodeId] != parser.NK_IDENT) { return false }
+    return guard.resolveVarSlot(ast, plan, ast.a[nodeId]) == slot
+  }
+
+  fn isIncByOne(ast: parser.AstPool, plan: guard.AotFnPlan, exprId: int, idxSlot: int): bool {
+    if (exprId == parser.NO_NODE) { return false }
+    k = ast.kind[exprId]
+    if k == parser.NK_UPDATE {
+      return ast.a[exprId] == lexer.TK_PLUSPLUS && isIdentSlot(ast, plan, ast.b[exprId], idxSlot)
+    }
+    if k == parser.NK_ASSIGN {
+      if (!isIdentSlot(ast, plan, ast.b[exprId], idxSlot)) { return false }
+      op = ast.a[exprId]
+      rhs = ast.c[exprId]
+      if op == lexer.TK_PLUSEQ { return isNumLitOne(ast, rhs) }
+      if op == lexer.TK_ASSIGN && ast.kind[rhs] == parser.NK_BINARY && ast.a[rhs] == lexer.TK_PLUS {
+        return (isIdentSlot(ast, plan, ast.b[rhs], idxSlot) && isNumLitOne(ast, ast.c[rhs])) ||
+               (isIdentSlot(ast, plan, ast.c[rhs], idxSlot) && isNumLitOne(ast, ast.b[rhs]))
+      }
+    }
+    return false
+  }
+
+  fn matchArrElem(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, idxSlot: int): int {
+    if (nodeId == parser.NO_NODE || ast.kind[nodeId] != parser.NK_MEMBER) { return -1 }
+    if (!isIdentSlot(ast, plan, ast.b[nodeId], idxSlot)) { return -1 }
+    obj = ast.a[nodeId]
+    if (obj == parser.NO_NODE || ast.kind[obj] != parser.NK_IDENT) { return -1 }
+    sl = guard.resolveVarSlot(ast, plan, ast.a[obj])
+    if (sl < 0) { return -1 }
+    vt = plan.varTypes[sl]
+    if (vt != guard.VT_F64_ARR && vt != guard.VT_F32_ARR) { return -1 }
+    return sl
+  }
+
+  fn matchSimdLoop(ast: parser.AstPool, plan: guard.AotFnPlan, condNode: int, bodyNode: int, updateNode: int): SimdLoopPlan {
+    none = SimdLoopPlan { kind: SIMD_NONE, arrTy: 0, idxSlot: -1, accSlot: -1, arrASlot: -1, arrBSlot: -1, boundNode: parser.NO_NODE }
+    if (condNode == parser.NO_NODE || ast.kind[condNode] != parser.NK_BINARY || ast.a[condNode] != lexer.TK_LT) { return none }
+    lhs = ast.b[condNode]
+    boundNode = ast.c[condNode]
+    if (lhs == parser.NO_NODE || ast.kind[lhs] != parser.NK_IDENT) { return none }
+    idxSlot = guard.resolveVarSlot(ast, plan, ast.a[lhs])
+    if (idxSlot < 0 || plan.varTypes[idxSlot] != guard.VT_F64) { return none }
+
+    boundSlot = -1
+    if ast.kind[boundNode] == parser.NK_IDENT {
+      boundSlot = guard.resolveVarSlot(ast, plan, ast.a[boundNode])
+      if (boundSlot < 0 || boundSlot == idxSlot || plan.varTypes[boundSlot] != guard.VT_F64) { return none }
+    } else if ast.kind[boundNode] != parser.NK_NUM_LIT {
+      return none
+    }
+
+    accumStmt = parser.NO_NODE
+    incExpr = parser.NO_NODE
+    if updateNode != parser.NO_NODE {
+      incExpr = updateNode
+      if ast.kind[bodyNode] == parser.NK_BLOCK {
+        if (ast.b[bodyNode] != 1) { return none }
+        accumStmt = ast.children[ast.a[bodyNode]]
+      } else {
+        accumStmt = bodyNode
+      }
+    } else {
+      if (bodyNode == parser.NO_NODE || ast.kind[bodyNode] != parser.NK_BLOCK || ast.b[bodyNode] != 2) { return none }
+      accumStmt = ast.children[ast.a[bodyNode]]
+      incStmt = ast.children[ast.a[bodyNode] + 1]
+      if (ast.kind[incStmt] != parser.NK_EXPR_STMT) { return none }
+      incExpr = ast.a[incStmt]
+    }
+
+    if (!isIncByOne(ast, plan, incExpr, idxSlot)) { return none }
+    if (accumStmt == parser.NO_NODE || ast.kind[accumStmt] != parser.NK_EXPR_STMT) { return none }
+    asgn = ast.a[accumStmt]
+    if (asgn == parser.NO_NODE || ast.kind[asgn] != parser.NK_ASSIGN) { return none }
+    accLhs = ast.b[asgn]
+    if (accLhs == parser.NO_NODE || ast.kind[accLhs] != parser.NK_IDENT) { return none }
+    accSlot = guard.resolveVarSlot(ast, plan, ast.a[accLhs])
+    if (accSlot < 0 || accSlot == idxSlot || accSlot == boundSlot || plan.varTypes[accSlot] != guard.VT_F64) { return none }
+
+    termNode = parser.NO_NODE
+    if ast.a[asgn] == lexer.TK_PLUSEQ {
+      termNode = ast.c[asgn]
+    } else if ast.a[asgn] == lexer.TK_ASSIGN {
+      rhs = ast.c[asgn]
+      if (rhs == parser.NO_NODE || ast.kind[rhs] != parser.NK_BINARY || ast.a[rhs] != lexer.TK_PLUS) { return none }
+      if isIdentSlot(ast, plan, ast.b[rhs], accSlot) {
+        termNode = ast.c[rhs]
+      } else if isIdentSlot(ast, plan, ast.c[rhs], accSlot) {
+        termNode = ast.b[rhs]
+      } else {
+        return none
+      }
+    } else {
+      return none
+    }
+
+    // Pattern 1: a[i] * b[i] (dot product / L2 norm)
+    if ast.kind[termNode] == parser.NK_BINARY && ast.a[termNode] == lexer.TK_STAR {
+      aSl = matchArrElem(ast, plan, ast.b[termNode], idxSlot)
+      bSl = matchArrElem(ast, plan, ast.c[termNode], idxSlot)
+      if aSl >= 0 && bSl >= 0 && plan.varTypes[aSl] == plan.varTypes[bSl] {
+        return SimdLoopPlan { kind: SIMD_DOT, arrTy: plan.varTypes[aSl], idxSlot: idxSlot, accSlot: accSlot, arrASlot: aSl, arrBSlot: bSl, boundNode: boundNode }
+      }
+      return none
+    }
+    // Pattern 2: a[i] (vector sum)
+    sSl = matchArrElem(ast, plan, termNode, idxSlot)
+    if sSl >= 0 {
+      return SimdLoopPlan { kind: SIMD_SUM, arrTy: plan.varTypes[sSl], idxSlot: idxSlot, accSlot: accSlot, arrASlot: sSl, arrBSlot: -1, boundNode: boundNode }
+    }
+    return none
+  }
+
+  fn hasSimdReduction(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int): bool {
+    if (nodeId == parser.NO_NODE) { return false }
+    k = ast.kind[nodeId]
+    if k == parser.NK_BLOCK {
+      off = ast.a[nodeId]
+      cnt = ast.b[nodeId]
+      for i in 0..cnt {
+        if hasSimdReduction(ast, plan, ast.children[off + i]) { return true }
+      }
+      return false
+    }
+    if k == parser.NK_IF {
+      return hasSimdReduction(ast, plan, ast.b[nodeId]) || hasSimdReduction(ast, plan, ast.c[nodeId])
+    }
+    if k == parser.NK_WHILE {
+      sp = matchSimdLoop(ast, plan, ast.a[nodeId], ast.b[nodeId], parser.NO_NODE)
+      if sp.kind != SIMD_NONE { return true }
+      return hasSimdReduction(ast, plan, ast.b[nodeId])
+    }
+    if k == parser.NK_FOR {
+      sp = matchSimdLoop(ast, plan, ast.b[nodeId], ast.d[nodeId], ast.c[nodeId])
+      if sp.kind != SIMD_NONE { return true }
+      return hasSimdReduction(ast, plan, ast.d[nodeId])
+    }
+    return false
+  }
+
+  pure fn emitV128Zero(buf: u8[]) {
+    buf.push(253); buf.push(12) // 0xFD 0x0C v128.const
+    for z in 0..16 { buf.push(0) }
+  }
+
+  pure fn emitLoadF64x2(buf: u8[], ptrSlot: int, byteOff: int, arrTy: int) {
+    buf.push(32); pushUleb(buf, ptrSlot) // local.get $ptr
+    if arrTy == guard.VT_F64_ARR {
+      buf.push(253); buf.push(0); buf.push(3); pushUleb(buf, byteOff) // v128.load align=3 offset=byteOff
+    } else {
+      buf.push(253); buf.push(93); buf.push(2); pushUleb(buf, byteOff) // v128.load64_zero align=2 offset=byteOff
+      buf.push(253); buf.push(95)                                      // 0x5F f64x2.promote_low_f32x4
+    }
+  }
+
+  fn emitSimdReduction(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, sp: SimdLoopPlan, buf: u8[], tmpSlot: int, tmpAddrSlot: int) {
+    pA = tmpAddrSlot + 1
+    pB = tmpAddrSlot + 2
+    kI32 = tmpAddrSlot + 3
+    nI32 = tmpAddrSlot + 4
+    acc0 = tmpAddrSlot + 5
+    acc1 = tmpAddrSlot + 6
+
+    shift = sp.arrTy == guard.VT_F64_ARR ? 3 : 2
+    pairBytes = sp.arrTy == guard.VT_F64_ARR ? 16 : 8
+    stepBytes = pairBytes * 2
+
+    // kI32 = i32.trunc_sat_f64_s(idx)
+    buf.push(32); pushUleb(buf, sp.idxSlot)
+    emitToI32(buf)
+    buf.push(33); pushUleb(buf, kI32)
+
+    // tmpSlot = bound (f64), nI32 = i32.trunc_sat_f64_s(bound)
+    emitExpr(ast, tbl, plan, fnIdx, sp.boundNode, buf, tmpSlot, tmpAddrSlot)
+    buf.push(34); pushUleb(buf, tmpSlot)
+    emitToI32(buf)
+    buf.push(33); pushUleb(buf, nI32)
+
+    // Guard: f64(kI32) == idx && kI32 >= 0 && f64(nI32) == bound && nI32 >= 4 && kI32 <= (nEnd = nI32 - 4)
+    buf.push(32); pushUleb(buf, kI32); emitBoolToF64(buf)
+    buf.push(32); pushUleb(buf, sp.idxSlot); buf.push(97) // f64.eq
+
+    buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(0); buf.push(78) // kI32 >= 0
+    buf.push(113) // i32.and
+
+    buf.push(32); pushUleb(buf, nI32); emitBoolToF64(buf)
+    buf.push(32); pushUleb(buf, tmpSlot); buf.push(97) // f64.eq
+    buf.push(113)
+
+    buf.push(32); pushUleb(buf, nI32); buf.push(65); buf.push(4); buf.push(78) // nI32 >= 4
+    buf.push(113)
+
+    buf.push(32); pushUleb(buf, kI32)
+    buf.push(32); pushUleb(buf, nI32); buf.push(65); buf.push(4); buf.push(107) // nI32 - 4
+    buf.push(34); pushUleb(buf, tmpAddrSlot)                                    // tee $nEnd
+    buf.push(76)                                                                // i32.le_s
+    buf.push(113)
+
+    buf.push(4); buf.push(64) // if void
+    // pA = arrA + (kI32 << shift)
+    buf.push(32); pushUleb(buf, sp.arrASlot)
+    buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(shift); buf.push(116)
+    buf.push(106); buf.push(33); pushUleb(buf, pA)
+    if sp.kind == SIMD_DOT {
+      buf.push(32); pushUleb(buf, sp.arrBSlot)
+      buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(shift); buf.push(116)
+      buf.push(106); buf.push(33); pushUleb(buf, pB)
+    }
+
+    emitV128Zero(buf); buf.push(33); pushUleb(buf, acc0)
+    emitV128Zero(buf); buf.push(33); pushUleb(buf, acc1)
+
+    // 2x-unrolled f64x2 SIMD loop (4 elements per iteration)
+    buf.push(3); buf.push(64) // loop void
+    buf.push(32); pushUleb(buf, acc0)
+    emitLoadF64x2(buf, pA, 0, sp.arrTy)
+    if sp.kind == SIMD_DOT {
+      emitLoadF64x2(buf, pB, 0, sp.arrTy)
+      buf.push(253); buf.push(242); buf.push(1) // f64x2.mul
+    }
+    buf.push(253); buf.push(240); buf.push(1) // f64x2.add
+    buf.push(33); pushUleb(buf, acc0)
+
+    buf.push(32); pushUleb(buf, acc1)
+    emitLoadF64x2(buf, pA, pairBytes, sp.arrTy)
+    if sp.kind == SIMD_DOT {
+      emitLoadF64x2(buf, pB, pairBytes, sp.arrTy)
+      buf.push(253); buf.push(242); buf.push(1) // f64x2.mul
+    }
+    buf.push(253); buf.push(240); buf.push(1) // f64x2.add
+    buf.push(33); pushUleb(buf, acc1)
+
+    buf.push(32); pushUleb(buf, pA); buf.push(65); buf.push(stepBytes); buf.push(106); buf.push(33); pushUleb(buf, pA)
+    if sp.kind == SIMD_DOT {
+      buf.push(32); pushUleb(buf, pB); buf.push(65); buf.push(stepBytes); buf.push(106); buf.push(33); pushUleb(buf, pB)
+    }
+    buf.push(32); pushUleb(buf, kI32); buf.push(65); buf.push(4); buf.push(106); buf.push(34); pushUleb(buf, kI32)
+    buf.push(32); pushUleb(buf, tmpAddrSlot); buf.push(76) // kI32 <= nEnd
+    buf.push(13); buf.push(0)                              // br_if 0
+    buf.push(11) // end loop
+
+    // Horizontal reduce acc0 + acc1 -> accSlot
+    buf.push(32); pushUleb(buf, acc0)
+    buf.push(32); pushUleb(buf, acc1)
+    buf.push(253); buf.push(240); buf.push(1) // f64x2.add
+    buf.push(33); pushUleb(buf, acc0)
+
+    buf.push(32); pushUleb(buf, sp.accSlot)
+    buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(33); buf.push(0); buf.push(160) // f64x2.extract_lane 0
+    buf.push(32); pushUleb(buf, acc0); buf.push(253); buf.push(33); buf.push(1); buf.push(160) // f64x2.extract_lane 1
+    buf.push(33); pushUleb(buf, sp.accSlot)
+
+    // idx = f64(kI32) so scalar loop cleanly handles 0..3 remaining elements
+    buf.push(32); pushUleb(buf, kI32); emitBoolToF64(buf)
+    buf.push(33); pushUleb(buf, sp.idxSlot)
+    buf.push(11) // end if
+  }
+
+  fn emitStmt(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int, brkDepth: int, cntDepth: int, hasSimd: bool) {
     if (nodeId == parser.NO_NODE) { return }
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
@@ -324,7 +605,7 @@ impl {
     d = ast.d[nodeId]
     if k == parser.NK_BLOCK {
       for i in 0..b {
-        emitStmt(ast, tbl, plan, fnIdx, ast.children[a + i], buf, tmpSlot, tmpAddrSlot, brkDepth, cntDepth)
+        emitStmt(ast, tbl, plan, fnIdx, ast.children[a + i], buf, tmpSlot, tmpAddrSlot, brkDepth, cntDepth, hasSimd)
       }
       return
     }
@@ -363,21 +644,27 @@ impl {
     if k == parser.NK_IF {
       emitCondI32(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
       buf.push(4); buf.push(64)
-      emitStmt(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot, brkDepth + 1, cntDepth + 1)
+      emitStmt(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot, brkDepth + 1, cntDepth + 1, hasSimd)
       if c != parser.NO_NODE {
         buf.push(5)
-        emitStmt(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot, brkDepth + 1, cntDepth + 1)
+        emitStmt(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot, brkDepth + 1, cntDepth + 1, hasSimd)
       }
       buf.push(11)
       return
     }
     if k == parser.NK_WHILE {
+      if hasSimd {
+        sp = matchSimdLoop(ast, plan, a, b, parser.NO_NODE)
+        if sp.kind != SIMD_NONE {
+          emitSimdReduction(ast, tbl, plan, fnIdx, sp, buf, tmpSlot, tmpAddrSlot)
+        }
+      }
       buf.push(2); buf.push(64)
       buf.push(3); buf.push(64)
       emitCondI32(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
       buf.push(69)
       buf.push(13); buf.push(1)
-      emitStmt(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot, 1, 0)
+      emitStmt(ast, tbl, plan, fnIdx, b, buf, tmpSlot, tmpAddrSlot, 1, 0, hasSimd)
       buf.push(12); buf.push(0)
       buf.push(11)
       buf.push(11)
@@ -386,10 +673,16 @@ impl {
     if k == parser.NK_FOR {
       if a != parser.NO_NODE {
         if ast.kind[a] == parser.NK_VAR_DECL {
-          emitStmt(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot, brkDepth, cntDepth)
+          emitStmt(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot, brkDepth, cntDepth, hasSimd)
         } else {
           emitExpr(ast, tbl, plan, fnIdx, a, buf, tmpSlot, tmpAddrSlot)
           buf.push(26)
+        }
+      }
+      if hasSimd {
+        sp = matchSimdLoop(ast, plan, b, d, c)
+        if sp.kind != SIMD_NONE {
+          emitSimdReduction(ast, tbl, plan, fnIdx, sp, buf, tmpSlot, tmpAddrSlot)
         }
       }
       buf.push(2); buf.push(64)
@@ -400,7 +693,7 @@ impl {
         buf.push(13); buf.push(1)
       }
       buf.push(2); buf.push(64)
-      emitStmt(ast, tbl, plan, fnIdx, d, buf, tmpSlot, tmpAddrSlot, 2, 0)
+      emitStmt(ast, tbl, plan, fnIdx, d, buf, tmpSlot, tmpAddrSlot, 2, 0, hasSimd)
       buf.push(11)
       if c != parser.NO_NODE {
         emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
@@ -476,12 +769,21 @@ impl {
       expBodies.push(0)
       pushUleb(expBodies, fnIdx)
 
-      // Function body: extra f64 locals (non-param locals + 2 scratch f64 tmps) + optional 1 i32 scratch addr local
+      // Function body: extra f64 locals (non-param locals + 2 scratch f64 tmps) + optional i32/v128 locals
       extraF64 = (plan.localCount - plan.paramCount) + 2
       tmpSlot = plan.localCount
       tmpAddrSlot = plan.localCount + 2
+      fnHasSimd = plan.usesMemory && hasSimdReduction(ast, plan, ast.d[stmt])
       fnBody = u8[](cap: 128)
-      if plan.usesMemory {
+      if fnHasSimd {
+        fnBody.push(3) // 3 local declaration groups: f64s, 5 i32s, 2 v128s
+        pushUleb(fnBody, extraF64)
+        fnBody.push(VAL_F64)
+        fnBody.push(5)
+        fnBody.push(VAL_I32)
+        fnBody.push(2)
+        fnBody.push(VAL_V128)
+      } else if plan.usesMemory {
         fnBody.push(2) // 2 local declaration groups: f64s then 1 i32
         pushUleb(fnBody, extraF64)
         fnBody.push(VAL_F64)
@@ -492,7 +794,7 @@ impl {
         pushUleb(fnBody, extraF64)
         fnBody.push(VAL_F64)
       }
-      emitStmt(ast, tbl, plan, fnIdx, ast.d[stmt], fnBody, tmpSlot, tmpAddrSlot, 0, 0)
+      emitStmt(ast, tbl, plan, fnIdx, ast.d[stmt], fnBody, tmpSlot, tmpAddrSlot, 0, 0, fnHasSimd)
       pushF64Const(fnBody, 0, 0)
       fnBody.push(11) // end function
 
@@ -508,6 +810,8 @@ impl {
       exportedJson.push(builtins.formatNum(plan.localCount + 0.0))
       exportedJson.push(",\"usesMemory\":")
       exportedJson.push(plan.usesMemory ? "true" : "false")
+      exportedJson.push(",\"simd\":")
+      exportedJson.push(fnHasSimd ? "true" : "false")
       exportedJson.push("}")
       expCount += 1
     }
@@ -536,7 +840,7 @@ impl {
         stmt = ast.children[rootOff + i]
         sk = ast.kind[stmt]
         if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY) { continue }
-        emitStmt(ast, tbl, mainPlan, mainIdx, stmt, fnBodyM, tmpSlotM, tmpSlotM + 2, 0, 0)
+        emitStmt(ast, tbl, mainPlan, mainIdx, stmt, fnBodyM, tmpSlotM, tmpSlotM + 2, 0, 0, false)
       }
       pushF64Const(fnBodyM, 0, 0)
       fnBodyM.push(11)
