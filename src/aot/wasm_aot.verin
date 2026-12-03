@@ -273,7 +273,12 @@ impl {
         return
       }
       ci = guard.resolveModConst(ast, tbl, a)
-      pushF64Const(buf, tbl.constLo[ci], tbl.constHi[ci])
+      if ci >= 0 {
+        pushF64Const(buf, tbl.constLo[ci], tbl.constHi[ci])
+      } else {
+        gc = guard.matchGlobalNumConst(ast, a)
+        pushF64Const(buf, 0, gc == 1 ? 2146435072 : 2146959360)
+      }
       return
     }
     if k == parser.NK_MEMBER {

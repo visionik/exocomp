@@ -122,7 +122,9 @@ impl {
         return r
       }
       ci = guard.resolveModConst(ast, tbl, a)
-      return formatF64Llvm(tbl.constLo[ci], tbl.constHi[ci])
+      if ci >= 0 { return formatF64Llvm(tbl.constLo[ci], tbl.constHi[ci]) }
+      gc = guard.matchGlobalNumConst(ast, a)
+      return formatF64Llvm(0, gc == 1 ? 2146435072 : 2146959360)
     }
     if k == parser.NK_MEMBER {
       mc = guard.matchMathConst(ast, nodeId, plan.varNameIds)
@@ -233,7 +235,7 @@ impl {
     if k == parser.NK_CALL {
       mathOp = guard.matchMathIntrinsic(ast, a, c, plan.varNameIds)
       if mathOp != guard.MATH_NONE {
-        usedMath[mathOp] = 1
+        if (mathOp != guard.MATH_POW) { usedMath[mathOp] = 1 }
         a0 = emitExpr(ast, tbl, plan, ast.children[b], sb, st, usedMath)
         res = reg(nextId(st))
         if mathOp == guard.MATH_ABS {
@@ -277,9 +279,32 @@ impl {
           if (pExp == 1) { return a0 }
           if (pExp == 2) {
             sb.push("  "); sb.push(res); sb.push(" = fmul double "); sb.push(a0); sb.push(", "); sb.push(a0); sb.push("\n")
-          } else {
+          } else if (pExp == -1) {
             sb.push("  "); sb.push(res); sb.push(" = fdiv double 1.000000e+00, "); sb.push(a0); sb.push("\n")
+          } else {
+            usedMath[guard.MATH_POW] = 1
+            a1 = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
+            sb.push("  "); sb.push(res); sb.push(" = call double @llvm.pow.f64(double "); sb.push(a0); sb.push(", double "); sb.push(a1); sb.push(")\n")
           }
+        } else if (mathOp == guard.MATH_EXP) {
+          sb.push("  "); sb.push(res); sb.push(" = call double @llvm.exp.f64(double "); sb.push(a0); sb.push(")\n")
+        } else if (mathOp == guard.MATH_LOG) {
+          sb.push("  "); sb.push(res); sb.push(" = call double @llvm.log.f64(double "); sb.push(a0); sb.push(")\n")
+        } else if (mathOp == guard.MATH_LOG2) {
+          sb.push("  "); sb.push(res); sb.push(" = call double @llvm.log2.f64(double "); sb.push(a0); sb.push(")\n")
+        } else if (mathOp == guard.MATH_LOG10) {
+          sb.push("  "); sb.push(res); sb.push(" = call double @llvm.log10.f64(double "); sb.push(a0); sb.push(")\n")
+        } else if (mathOp == guard.MATH_SIN) {
+          sb.push("  "); sb.push(res); sb.push(" = call double @llvm.sin.f64(double "); sb.push(a0); sb.push(")\n")
+        } else if (mathOp == guard.MATH_COS) {
+          sb.push("  "); sb.push(res); sb.push(" = call double @llvm.cos.f64(double "); sb.push(a0); sb.push(")\n")
+        } else if (mathOp == guard.MATH_TAN) {
+          sb.push("  "); sb.push(res); sb.push(" = call double @tan(double "); sb.push(a0); sb.push(")\n")
+        } else if (mathOp == guard.MATH_TANH) {
+          sb.push("  "); sb.push(res); sb.push(" = call double @tanh(double "); sb.push(a0); sb.push(")\n")
+        } else if (mathOp == guard.MATH_ATAN2) {
+          a1 = emitExpr(ast, tbl, plan, ast.children[b + 1], sb, st, usedMath)
+          sb.push("  "); sb.push(res); sb.push(" = call double @atan2(double "); sb.push(a0); sb.push(", double "); sb.push(a1); sb.push(")\n")
         } else {
           // MATH_SIGN: >0 -> 1, <0 -> -1, else x (+0/-0/NaN)
           gt = reg(nextId(st)); lt = reg(nextId(st)); s1 = reg(nextId(st))
@@ -321,8 +346,12 @@ impl {
         resP = reg(nextId(st))
         if (pExp == 2) {
           sb.push("  "); sb.push(resP); sb.push(" = fmul double "); sb.push(lvP); sb.push(", "); sb.push(lvP); sb.push("\n")
-        } else {
+        } else if (pExp == -1) {
           sb.push("  "); sb.push(resP); sb.push(" = fdiv double 1.000000e+00, "); sb.push(lvP); sb.push("\n")
+        } else {
+          usedMath[guard.MATH_POW] = 1
+          rvP = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
+          sb.push("  "); sb.push(resP); sb.push(" = call double @llvm.pow.f64(double "); sb.push(lvP); sb.push(", double "); sb.push(rvP); sb.push(")\n")
         }
         return resP
       }
@@ -539,11 +568,11 @@ impl {
   }
 
   fn compileModule {
-    tbl = guard.buildModTable(ast)
+    tbl = guard.buildModTableForTarget(ast, true)
     rootOff = ast.a[ast.rootNode]
     rootLen = ast.b[ast.rootNode]
     bodyLl = str.builder(cap: 512)
-    usedMath = u8[16]
+    usedMath = u8[24]
     exportedJson = str.builder(cap: 128)
     skippedJson = str.builder(cap: 128)
     expCount = 0
@@ -636,6 +665,16 @@ impl {
     if usedMath[guard.MATH_MIN] == 1 { ll.push("declare double @llvm.minimum.f64(double, double)\n") }
     if usedMath[guard.MATH_MAX] == 1 { ll.push("declare double @llvm.maximum.f64(double, double)\n") }
     if usedMath[guard.MATH_CLZ32] == 1 { ll.push("declare i32 @llvm.ctlz.i32(i32, i1 immarg)\n") }
+    if usedMath[guard.MATH_POW] == 1 { ll.push("declare double @llvm.pow.f64(double, double)\n") }
+    if usedMath[guard.MATH_EXP] == 1 { ll.push("declare double @llvm.exp.f64(double)\n") }
+    if usedMath[guard.MATH_LOG] == 1 { ll.push("declare double @llvm.log.f64(double)\n") }
+    if usedMath[guard.MATH_LOG2] == 1 { ll.push("declare double @llvm.log2.f64(double)\n") }
+    if usedMath[guard.MATH_LOG10] == 1 { ll.push("declare double @llvm.log10.f64(double)\n") }
+    if usedMath[guard.MATH_SIN] == 1 { ll.push("declare double @llvm.sin.f64(double)\n") }
+    if usedMath[guard.MATH_COS] == 1 { ll.push("declare double @llvm.cos.f64(double)\n") }
+    if usedMath[guard.MATH_TAN] == 1 { ll.push("declare double @tan(double)\n") }
+    if usedMath[guard.MATH_TANH] == 1 { ll.push("declare double @tanh(double)\n") }
+    if usedMath[guard.MATH_ATAN2] == 1 { ll.push("declare double @atan2(double, double)\n") }
     ll.push(bodyLl.str())
 
     irStr = ll.str()

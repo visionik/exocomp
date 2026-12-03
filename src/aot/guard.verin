@@ -28,6 +28,16 @@ interface {
   const MATH_SIGN: int = 10
   const MATH_FROUND: int = 11
   const MATH_POW: int = 12
+  // Transcendental Math.* intrinsics (LLVM IR AOT target; zero-import WASM keeps Tier 0 fallback)
+  const MATH_EXP: int = 13
+  const MATH_LOG: int = 14
+  const MATH_LOG2: int = 15
+  const MATH_LOG10: int = 16
+  const MATH_SIN: int = 17
+  const MATH_COS: int = 18
+  const MATH_TAN: int = 19
+  const MATH_TANH: int = 20
+  const MATH_ATAN2: int = 21
 
   // Supported exact IEEE-754 Math.* numeric constants
   const MC_NONE: int = 0
@@ -54,6 +64,7 @@ interface {
     constLo: i32[]
     constHi: i32[]
     constCount: int
+    allowTranscendental: bool
   }
 
   /// AOT compilation plan for a single top-level TypeScript function.
@@ -97,8 +108,14 @@ interface {
   /// Resolve a module-level `const` numeric/boolean binding by nameId, or -1 if not found.
   pure fn resolveModConst(ast: parser.AstPool, tbl: AotModTable, nameId: int): int
 
-  /// Build module-wide fixed-point AOT eligibility table for cross-function calls.
+  /// Match global IEEE-754 numeric identifier (`Infinity` -> 1, `NaN` -> 2, else 0).
+  pure fn matchGlobalNumConst(ast: parser.AstPool, nameId: int): int
+
+  /// Build module-wide fixed-point AOT eligibility table for cross-function calls (default zero-import WASM mode).
   pure fn buildModTable(ast: parser.AstPool): AotModTable
+
+  /// Build module-wide fixed-point AOT eligibility table with target transcendental capability flag.
+  pure fn buildModTableForTarget(ast: parser.AstPool, allowTranscendental: bool): AotModTable
 
   /// Resolve a callee identifier nameId to its dense exported AOT function index, or -1.
   pure fn resolveCalleeExportIdx(ast: parser.AstPool, tbl: AotModTable, nameId: int): int
@@ -202,6 +219,14 @@ impl {
       if astNameEqStr(ast, propId, "clz32") { return MATH_CLZ32 }
       if astNameEqStr(ast, propId, "sign") { return MATH_SIGN }
       if astNameEqStr(ast, propId, "fround") { return MATH_FROUND }
+      if astNameEqStr(ast, propId, "exp") { return MATH_EXP }
+      if astNameEqStr(ast, propId, "log") { return MATH_LOG }
+      if astNameEqStr(ast, propId, "log2") { return MATH_LOG2 }
+      if astNameEqStr(ast, propId, "log10") { return MATH_LOG10 }
+      if astNameEqStr(ast, propId, "sin") { return MATH_SIN }
+      if astNameEqStr(ast, propId, "cos") { return MATH_COS }
+      if astNameEqStr(ast, propId, "tan") { return MATH_TAN }
+      if astNameEqStr(ast, propId, "tanh") { return MATH_TANH }
       return MATH_NONE
     }
     if argCount == 2 {
@@ -209,6 +234,7 @@ impl {
       if astNameEqStr(ast, propId, "max") { return MATH_MAX }
       if astNameEqStr(ast, propId, "imul") { return MATH_IMUL }
       if astNameEqStr(ast, propId, "pow") { return MATH_POW }
+      if astNameEqStr(ast, propId, "atan2") { return MATH_ATAN2 }
       return MATH_NONE
     }
     return MATH_NONE
@@ -287,6 +313,12 @@ impl {
     return -1
   }
 
+  fn matchGlobalNumConst {
+    if astNameEqStr(ast, nameId, "Infinity") { return 1 }
+    if astNameEqStr(ast, nameId, "NaN") { return 2 }
+    return 0
+  }
+
   pure fn isSupportedBinOp(op: int): bool {
     return op == lexer.TK_PLUS || op == lexer.TK_MINUS || op == lexer.TK_STAR || op == lexer.TK_SLASH || op == lexer.TK_PERCENT || op == lexer.TK_AMP || op == lexer.TK_PIPE || op == lexer.TK_CARET || op == lexer.TK_SHL || op == lexer.TK_SHR || op == lexer.TK_USHR || op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE || op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ
   }
@@ -340,7 +372,7 @@ impl {
     if k == parser.NK_IDENT {
       sl = resolveSlotList(ast, vars, a)
       if sl >= 0 { return vTypes[sl] == VT_F64 }
-      return resolveModConst(ast, tbl, a) >= 0
+      return resolveModConst(ast, tbl, a) >= 0 || matchGlobalNumConst(ast, a) != 0
     }
     if k == parser.NK_MEMBER {
       if matchMathConst(ast, nodeId, vars) != MC_NONE { return true }
@@ -357,8 +389,8 @@ impl {
     }
     if k == parser.NK_BINARY {
       if (a == lexer.TK_STARSTAR) {
-        if (matchExactIntPowExp(ast, c) == 99) { return false }
-        return checkExpr(ast, tbl, b, vars, vTypes, depth + 1)
+        if (!tbl.allowTranscendental && matchExactIntPowExp(ast, c) == 99) { return false }
+        return checkExpr(ast, tbl, b, vars, vTypes, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
       }
       if !isSupportedBinOp(a) { return false }
       return checkExpr(ast, tbl, b, vars, vTypes, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
@@ -385,7 +417,8 @@ impl {
     if k == parser.NK_CALL {
       mOp = matchMathIntrinsic(ast, a, c, vars)
       if mOp != MATH_NONE {
-        if (mOp == MATH_POW && matchExactIntPowExp(ast, ast.children[b + 1]) == 99) { return false }
+        if (mOp >= MATH_EXP && !tbl.allowTranscendental) { return false }
+        if (mOp == MATH_POW && !tbl.allowTranscendental && matchExactIntPowExp(ast, ast.children[b + 1]) == 99) { return false }
         for i in 0..c {
           if !checkExpr(ast, tbl, ast.children[b + i], vars, vTypes, depth + 1) { return false }
         }
@@ -508,6 +541,10 @@ impl {
   }
 
   fn buildModTable {
+    return buildModTableForTarget(ast, false)
+  }
+
+  fn buildModTableForTarget {
     rootOff = ast.a[ast.rootNode]
     rootLen = ast.b[ast.rootNode]
     fnNodeIds = u32[](cap: 16)
@@ -606,6 +643,7 @@ impl {
       constLo: constLo,
       constHi: constHi,
       constCount: constCnt,
+      allowTranscendental: allowTranscendental,
     }
 
     // Monotone fixed-point pruning
