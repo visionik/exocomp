@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { buildExocompDist } from "../scripts/build-dist.ts";
 import { createWasmRtMachine, llvmToolchain } from "./diff-harness.ts";
 
@@ -60,6 +60,20 @@ int main(void) {
       const env = JSON.parse(out);
       assert.equal(env.status, "completed");
       assert.equal(env.value, 42);
+
+      // 3. Compile, link, and execute standalone C11 example `examples/embed.c`
+      const embedBin = join(outDir, "embed");
+      execFileSync("clang", ["-O1", "-I", outDir, resolve("examples/embed.c"), join(outDir, "libexocomp.a"), "-lm", "-o", embedBin], {
+        stdio: "pipe",
+      });
+      const embedLines = execFileSync(embedBin, { encoding: "utf8" }).trim().split("\n").map((l) => JSON.parse(l));
+      assert.equal(embedLines[0].status, "completed");
+      assert.equal(embedLines[0].value, 55);
+      assert.equal(embedLines[1].status, "rejected");
+      assert.equal(embedLines[1].kind, "ForbiddenConstruct");
+      assert.equal(embedLines[2].status, "completed");
+      assert.equal(embedLines[2].exported[0].name, "sq");
+
       console.log(
         `  [Dist Packaging] exocomp.wasm=${(manifest.artifacts.wasm.bytes / 1024).toFixed(0)}KB, libexocomp.a=${((manifest.artifacts as any).staticLib.bytes / 1024).toFixed(0)}KB, C11 FFI link=OK, ambientSyscalls=0`,
       );

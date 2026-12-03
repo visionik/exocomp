@@ -207,6 +207,29 @@ impl {
       sb.push("  "); sb.push(res); sb.push(" = select i1 "); sb.push(cBit); sb.push(", double "); sb.push(tV); sb.push(", double "); sb.push(eV); sb.push("\n")
       return res
     }
+    if (k == parser.NK_LOGICAL) {
+      tmpP = reg(nextId(st))
+      sb.push("  "); sb.push(tmpP); sb.push(" = alloca double\n")
+      lv = emitExpr(ast, tbl, plan, b, sb, st, usedMath)
+      sb.push("  store double "); sb.push(lv); sb.push(", ptr "); sb.push(tmpP); sb.push("\n")
+      cBit = reg(nextId(st))
+      sb.push("  "); sb.push(cBit); sb.push(" = fcmp one double "); sb.push(lv); sb.push(", 0.000000e+00\n")
+      lblR = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblD = "L" + builtins.formatNum(nextId(st) + 0.0)
+      if (a == lexer.TK_AND) {
+        sb.push("  br i1 "); sb.push(cBit); sb.push(", label %"); sb.push(lblR); sb.push(", label %"); sb.push(lblD); sb.push("\n")
+      } else {
+        sb.push("  br i1 "); sb.push(cBit); sb.push(", label %"); sb.push(lblD); sb.push(", label %"); sb.push(lblR); sb.push("\n")
+      }
+      sb.push(lblR); sb.push(":\n")
+      rv = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
+      sb.push("  store double "); sb.push(rv); sb.push(", ptr "); sb.push(tmpP); sb.push("\n")
+      sb.push("  br label %"); sb.push(lblD); sb.push("\n")
+      sb.push(lblD); sb.push(":\n")
+      res = reg(nextId(st))
+      sb.push("  "); sb.push(res); sb.push(" = load double, ptr "); sb.push(tmpP); sb.push("\n")
+      return res
+    }
     if k == parser.NK_CALL {
       mathOp = guard.matchMathIntrinsic(ast, a, c, plan.varNameIds)
       if mathOp != guard.MATH_NONE {
@@ -393,6 +416,21 @@ impl {
       if !emitStmt(ast, tbl, plan, b, sb, st, usedMath, lblX, lblH) {
         sb.push("  br label %"); sb.push(lblH); sb.push("\n")
       }
+      sb.push(lblX); sb.push(":\n")
+      return false
+    }
+    if (k == parser.NK_DO_WHILE) {
+      lblB = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblC = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblX = "L" + builtins.formatNum(nextId(st) + 0.0)
+      sb.push("  br label %"); sb.push(lblB); sb.push("\n")
+      sb.push(lblB); sb.push(":\n")
+      if !emitStmt(ast, tbl, plan, a, sb, st, usedMath, lblX, lblC) {
+        sb.push("  br label %"); sb.push(lblC); sb.push("\n")
+      }
+      sb.push(lblC); sb.push(":\n")
+      cv = emitCond(ast, tbl, plan, b, sb, st, usedMath)
+      sb.push("  br i1 "); sb.push(cv); sb.push(", label %"); sb.push(lblB); sb.push(", label %"); sb.push(lblX); sb.push("\n")
       sb.push(lblX); sb.push(":\n")
       return false
     }
