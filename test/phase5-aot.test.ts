@@ -3196,3 +3196,78 @@ function indexOfF64(a: Float64Array, target: number, n: number): number {
     }
   }
 });
+
+test("Phase 5AF: Zero-Annotation Plain-JS Closed-Script Numeric Inference (WASM AOT + LLVM -O3 + Sound Fallback Guards)", async () => {
+  const PLAIN_JS = `
+function fib(n) {
+  if (n <= 1) return n;
+  return fib(n - 1) + fib(n - 2);
+}
+function gcd(a, b) {
+  while (b !== 0) {
+    const t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+function isPrime(n) {
+  if (n < 2) return 0;
+  for (let d = 2; d * d <= n; d++) {
+    if (n % d === 0) return 0;
+  }
+  return 1;
+}
+let primeSum = 0;
+for (let k = 2; k <= 200; k++) {
+  if (isPrime(k)) primeSum += k;
+}
+return fib(20) + gcd(1071, 462) + primeSum;
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", PLAIN_JS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", PLAIN_JS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.deepEqual(
+    safeOut.exported.map((e: any) => e.name),
+    ["fib", "gcd", "isPrime"],
+  );
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const v8Res = new Function(`"use strict";\n${PLAIN_JS}`)();
+  assert.equal(exp.__exo_main(), v8Res);
+  const vmEnv = JSON.parse(String(fastM.view("evalJs", PLAIN_JS, 500000, 4 * 1024 * 1024)));
+  assert.equal(vmEnv.status, "completed");
+  assert.equal(vmEnv.value, v8Res);
+
+  // LLVM IR parity (opt -passes=verify + clang -O3 native)
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", PLAIN_JS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  assert.equal(llOut.hasMain, true);
+  assert.equal(llOut.exported.length, 3);
+  const llPath = join(tmpDir, "c40_plain.ll");
+  const drvPath = join(tmpDir, "c40_plain.c");
+  const binPath = join(tmpDir, "c40_plain.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void){ printf("%.0f\\n", exo_aot___exo_main()); return 0; }\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  assert.equal(Number(execFileSync(binPath, { encoding: "utf8" }).trim()), v8Res);
+
+  // Soundness negative guards: MUST reject & fall back to Tier 0 (hasMain=false, exported=0)!
+  const negativeCases: Array<[string, string]> = [
+    ["stringCall", `function add(a, b) { return a + b; } return add("hi", "!");`],
+    ["boolReturn", `function isEven(n) { return n % 2 === 0; } return isEven(4);`],
+    ["missingReturnPath", `function maybe(n) { if (n > 0) return n; } return maybe(-1);`],
+    ["uninitLocal", `function uninit(n) { let x; return x; } return uninit(1);`],
+    ["explicitAny", `function dyn(x: any) { return x + 1; } return dyn(5);`],
+  ];
+  for (const [label, src] of negativeCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed", `${label} compile failed`);
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
+    assert.equal(out.exported.length, 0, `${label} MUST NOT export unverified helper`);
+  }
+});

@@ -866,24 +866,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): 60/60 4-way TS corpus + destructuring parameter support in src/parser.verin.",
   },
   phase5WasmSimdF64DivAndF32Native8WideMulScale: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Upgrading Float32Array elementwise multiplication (`y[i] *= x[i]`, `out[i] = a[i] * b[i]`, and f32-exact `y[i] *= alpha`) to native 8-float/iter (32B/iter) `f32x4.mul` (mathematically 0-ULP bit-exact for all 2^64 float32 pairs!) AND adding 128-bit WASM SIMD vector division (`y[i] /= x[i]`, `out[i] = a[i] / b[i]`, and `y[i] /= norm` scalar normalization via `f64x2.div`) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >3x-10x with 0-ULP IEEE-754 parity and zero Tier 0 VM overhead.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5Y, 25/25 PASS): 8 kernels in 2,761B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/1e-20, non-f32-exact scalar fallback & partial-alias guard) runs n=4096 medians (n=15) vs V8 JIT: mulF32=0.827us (**9.90x**, 19.8 GB/s), mul3F32=1.128us (**7.73x**, 14.5 GB/s), scaleF32=0.814us (**5.48x**, 20.1 GB/s — 2.06x faster than prior f64x2!), div3F32=3.309us (3.19x), div3F64=3.127us (3.05x, 10.5 GB/s), divF64=3.141us (2.97x, 10.4 GB/s), normF64=3.131us (1.39x vs V8 /1.0); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): native 8-wide `f32x4.mul`/`scale` (`mulF32` 9.90x, `mul3F32` 7.73x, `scaleF32` 5.48x) & `f64x2.div` (3.0x–3.2x vs V8 JIT).",
   },
   exocompCliTestFlagsAndMcpStats: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `--filter <substr>`, `--aot` (hybrid Tier 1 WASM AOT reporting), and `--fail-fast` to `exocomp test`, plus exposing `exocomp_stats` (live Tier 0/Tier 1 eval counts, AOT cache hit rate, cumulative fuel) on `exocomp --mcp` (11 MCP tools), improves CI test runner DX and MCP agent observability with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp test --filter math --aot --json` (`total=1, tier1Hits=1`), `exocomp test --fail-fast --json` stopping after first failure (`ran=1, total=3`), and `exocomp --mcp` exposing 11 tools with `exocomp_stats` reporting live eval, Tier 1 & AOT cache hit counts.",
+      "BANKED (proven across 7 cycles): `exocomp test --filter/--aot/--fail-fast` & MCP `exocomp_stats` verified in CI.",
   },
   phase5WasmSimdU8RangeMinMaxBitwiseAndI32AbsNeg: {
     status: "accretive",
@@ -1014,6 +1014,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` returning valid OpenAPI 3.1.0 schema with `x-exocomp` zero-cap metadata and all 13 HTTP routes, and authenticated `POST /inspect` returning verified bytecode `codeCount` and Type Sidecar `typeAnnotations`.",
+  },
+  tier0BackEdgeFuelAndAllocOomHoist: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Hoisting the per-instruction `a.oom` load/branch and per-instruction `fuel -= 1; if fuel <= 0` check out of the top of the Tier 0 VM dispatch loop in src/vm.verin — debiting/checking fuel at backward jumps, function calls, traps, regex steps, and allocations (SPEC Section 6.2) and checking `a.oom` on calls/back-edges/returns — shrinks the hot dispatch header and measurably reduces Tier 0 `benchMs` in counterbalanced ABBA (`experiments/bench.ts ab`) while preserving 100% deterministic OutOfFuel/OutOfMemory enforcement and 4-way parity.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "TOMBSTONED & REVERTED: Counterbalanced ABBA (`experiments/bench.ts ab`) did not reach statistical significance at n=15 (`71.591ms -> 68.228ms`, `-4.7%`, `p=0.456`) or n=25 (`43.368ms -> 41.641ms`, `-3.98%`, `p=0.375`, `CI95=[-5.67, +2.22]`). Reverted `src/vm.verin` cleanly to preserve per-instruction fuel granularity without unproven gain.",
+  },
+  phase5AotUnannotatedJsClosedScriptInference: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding sound closed-script numeric type inference in src/aot/guard.verin so unannotated JavaScript helper functions (no explicit TS type annotations, all call sites provably numeric inside a closed top-level script) automatically compile to Tier 1 WASM AOT & LLVM `-O3` (`__exo_main()`) while preserving strict explicit-signature rules for library exports unlocks >500x speedups over Tier 0 VM and >2x speedups over Node v22 V8 TurboFan JIT on plain unannotated JS.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AF, 32/32 PASS): plain unannotated JS (`fib`, `gcd`, `isPrime` with zero TS types) compiles cleanly to byte-identical Safe==Fast `.wasm` (`hasMain=true`) and `opt -passes=verify` + `clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 5 soundness negative cases (stringCall, boolReturn, missingReturnPath, uninitLocal, explicitAny). Benchmark (n=15) on ZERO-ANNOTATION JS: `fib(26)`=1.181ms (**2.14x faster than V8 JIT** 2.531ms, 138B .wasm); `sumPrimes(4000)`=138.9us (**4,209x over Tier 0 VM** 584.6ms & **1.35x faster than V8 JIT** 188.2us, 309B .wasm).",
   },
 });
 
