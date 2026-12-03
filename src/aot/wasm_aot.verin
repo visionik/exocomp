@@ -2986,6 +2986,37 @@ impl {
               buf.push(65); buf.push(0)
               buf.push(65); pushSleb(buf, byteLen)
               buf.push(252); buf.push(11); buf.push(0) // memory.fill 0
+            } else if hasSimd && sLen >= 4 {
+              // 32-byte/iter (4 doubles/iter) WASM 128-bit SIMD splat initialization!
+              vTmp = tmpAddrSlot + 8
+              simdCnt = sLen.and(-4)
+              endSimd = off + simdCnt * 8
+              emitExpr(ast, tbl, plan, fnIdx, fillArg, buf, tmpSlot, tmpAddrSlot)
+              buf.push(34); pushUleb(buf, tmpSlot)
+              buf.push(253); buf.push(20) // 0x14 f64x2.splat
+              buf.push(33); pushUleb(buf, vTmp)
+              buf.push(65); pushSleb(buf, off)
+              buf.push(33); pushUleb(buf, tmpAddrSlot)
+              buf.push(3); buf.push(64) // loop void (32 bytes/iter)
+              buf.push(32); pushUleb(buf, tmpAddrSlot)
+              buf.push(32); pushUleb(buf, vTmp)
+              buf.push(253); buf.push(11); buf.push(3); buf.push(0) // v128.store align=3 offset=0
+              buf.push(32); pushUleb(buf, tmpAddrSlot)
+              buf.push(32); pushUleb(buf, vTmp)
+              buf.push(253); buf.push(11); buf.push(3); buf.push(16) // v128.store align=3 offset=16
+              buf.push(32); pushUleb(buf, tmpAddrSlot)
+              buf.push(65); buf.push(32); buf.push(106) // ptr += 32
+              buf.push(34); pushUleb(buf, tmpAddrSlot)
+              buf.push(65); pushSleb(buf, endSimd)
+              buf.push(73) // i32.lt_u
+              buf.push(13); buf.push(0) // br_if 0
+              buf.push(11) // end loop
+              remTail = sLen - simdCnt
+              for ti in 0..remTail {
+                buf.push(65); pushSleb(buf, endSimd + ti * 8)
+                buf.push(32); pushUleb(buf, tmpSlot)
+                buf.push(57); buf.push(3); buf.push(0) // f64.store
+              }
             } else {
               emitExpr(ast, tbl, plan, fnIdx, fillArg, buf, tmpSlot, tmpAddrSlot)
               buf.push(33); pushUleb(buf, tmpSlot)
@@ -3245,7 +3276,8 @@ impl {
 
     for i in 0..rootLen {
       stmt = ast.children[rootOff + i]
-      if (ast.kind[stmt] != parser.NK_FUNC_DECL) { continue }
+      fnN = guard.topFnNode(ast, stmt)
+      if (fnN == parser.NO_NODE) { continue }
       plan = guard.analyzeNumericFnWithTable(ast, tbl, stmt)
       if !plan.eligible {
         if skipCount > 0 { skippedJson.push(",") }
@@ -3278,7 +3310,9 @@ impl {
       extraF64 = (plan.localCount - plan.paramCount) + 3
       tmpSlot = plan.localCount
       tmpAddrSlot = plan.localCount + 3
-      fnHasSimd = plan.usesMemory && hasSimdReduction(ast, tbl, plan, ast.d[stmt])
+      bNode = guard.fnBodyNode(ast, fnN)
+      isExprB = guard.fnIsExprBody(ast, fnN)
+      fnHasSimd = !isExprB && plan.usesMemory && hasSimdReduction(ast, tbl, plan, bNode)
       fnBody = u8[](cap: 128)
       if fnHasSimd {
         fnBody.push(3) // 3 local declaration groups: f64s, 6 i32s, 3 v128s
@@ -3299,9 +3333,14 @@ impl {
         pushUleb(fnBody, extraF64)
         fnBody.push(VAL_F64)
       }
-      emitStmt(ast, tbl, plan, fnIdx, ast.d[stmt], fnBody, tmpSlot, tmpAddrSlot, 0, 0, fnHasSimd)
-      pushF64Const(fnBody, 0, 0)
-      fnBody.push(11) // end function
+      if isExprB {
+        emitExpr(ast, tbl, plan, fnIdx, bNode, fnBody, tmpSlot, tmpAddrSlot)
+        fnBody.push(11) // end function
+      } else {
+        emitStmt(ast, tbl, plan, fnIdx, bNode, fnBody, tmpSlot, tmpAddrSlot, 0, 0, fnHasSimd)
+        pushF64Const(fnBody, 0, 0)
+        fnBody.push(11) // end function
+      }
 
       pushUleb(codeBodies, fnBody.len)
       for bi in 0..fnBody.len { codeBodies.push(fnBody[bi]) }
@@ -3331,10 +3370,17 @@ impl {
         for i in 0..rootLen {
           stS = ast.children[rootOff + i]
           skS = ast.kind[stS]
-          if (skS == parser.NK_FUNC_DECL || skS == parser.NK_EMPTY) { continue }
+          if (skS == parser.NK_FUNC_DECL || skS == parser.NK_EMPTY || guard.isEligibleTopFnStmt(tbl, stS)) { continue }
           if hasSimdReduction(ast, tbl, mainPlan, stS) {
             mainHasSimd = true
             break
+          }
+          if (skS == parser.NK_VAR_DECL && ast.c[stS] != parser.NO_NODE && ast.kind[ast.c[stS]] == parser.NK_CALL) {
+            slChk = guard.resolveVarSlot(ast, mainPlan, ast.b[stS])
+            if (slChk >= 0 && mainPlan.varTypes[slChk] != guard.VT_F64 && mainPlan.varStaticLen[slChk] >= 4) {
+              mainHasSimd = true
+              break
+            }
           }
         }
       }
@@ -3382,7 +3428,7 @@ impl {
       for i in 0..rootLen {
         stmt = ast.children[rootOff + i]
         sk = ast.kind[stmt]
-        if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY) { continue }
+        if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY || guard.isEligibleTopFnStmt(tbl, stmt)) { continue }
         emitStmt(ast, tbl, mainPlan, mainIdx, stmt, fnBodyM, tmpSlotM, tmpAddrSlotM, 0, 0, mainHasSimd)
       }
       pushF64Const(fnBodyM, 0, 0)

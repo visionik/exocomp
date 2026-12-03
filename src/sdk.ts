@@ -704,6 +704,10 @@ export interface ExocompPool {
     scripts: string[],
     opts?: EvalOptions & { hybrid?: boolean },
   ): Promise<Array<ExocompEnvelope | HybridEvalResult>>;
+  /** Run a batch of Code Mode agent tasks with bounded concurrency (`pool.size`), preserving input order. */
+  runAgentAll(
+    tasks: Array<{ code: string; handlers: Record<string, ToolHandler>; opts?: AgentRunOptions }>,
+  ): Promise<AgentRunResult[]>;
   stats(): ExocompPoolStats;
   close(): void;
 }
@@ -793,6 +797,12 @@ export async function createExocompPool(opts?: ExocompPoolOptions): Promise<Exoc
       return Promise.all(
         scripts.map((s) => (evalOpts?.hybrid ? pool.evalHybrid(s, evalOpts) : pool.eval(s, evalOpts))),
       );
+    },
+
+    async runAgentAll(
+      tasks: Array<{ code: string; handlers: Record<string, ToolHandler>; opts?: AgentRunOptions }>,
+    ): Promise<AgentRunResult[]> {
+      return Promise.all(tasks.map((t) => pool.runAgent(t.code, t.handlers, t.opts)));
     },
 
     stats(): ExocompPoolStats {

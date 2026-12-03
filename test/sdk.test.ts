@@ -342,21 +342,19 @@ test("Exocomp Isolate Pool: createExocompPool bounded concurrency, evalAll hybri
     // 5 concurrent async runAgent tasks on a 2-worker pool -> peakConcurrency stays <= 2 & all 5 complete!
     let inFlight = 0;
     let maxInFlight = 0;
-    const agentRuns = await Promise.all(
-      [1, 2, 3, 4, 5].map((id) =>
-        pool.runAgent(
-          `const v = await tools.svc.fetch(${id}); return v * 10;`,
-          {
-            "svc.fetch": async (k: number) => {
-              inFlight += 1;
-              if (inFlight > maxInFlight) maxInFlight = inFlight;
-              await new Promise((r) => setTimeout(r, 15));
-              inFlight -= 1;
-              return k + 1;
-            },
+    const agentRuns = await pool.runAgentAll(
+      [1, 2, 3, 4, 5].map((id) => ({
+        code: `const v = await tools.svc.fetch(${id}); return v * 10;`,
+        handlers: {
+          "svc.fetch": async (k: number) => {
+            inFlight += 1;
+            if (inFlight > maxInFlight) maxInFlight = inFlight;
+            await new Promise((r) => setTimeout(r, 15));
+            inFlight -= 1;
+            return k + 1;
           },
-        ),
-      ),
+        },
+      })),
     );
     assert.deepEqual(
       agentRuns.map((r) => [r.status, r.value]),

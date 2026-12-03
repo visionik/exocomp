@@ -643,7 +643,8 @@ impl {
 
     for i in 0..rootLen {
       stmt = ast.children[rootOff + i]
-      if (ast.kind[stmt] != parser.NK_FUNC_DECL) { continue }
+      fnN = guard.topFnNode(ast, stmt)
+      if (fnN == parser.NO_NODE) { continue }
       plan = guard.analyzeNumericFnWithTable(ast, tbl, stmt)
       if !plan.eligible {
         if skipCount > 0 { skippedJson.push(",") }
@@ -675,7 +676,11 @@ impl {
         if (plan.varTypes[p] != guard.VT_F64) { continue }
         bodyLl.push("  store double "); bodyLl.push(paramReg(p)); bodyLl.push(", ptr "); bodyLl.push(slotPtr(p)); bodyLl.push("\n")
       }
-      if !emitStmt(ast, tbl, plan, ast.d[stmt], bodyLl, st, usedMath, "", "") {
+      bNode = guard.fnBodyNode(ast, fnN)
+      if guard.fnIsExprBody(ast, fnN) {
+        rv = emitExpr(ast, tbl, plan, bNode, bodyLl, st, usedMath)
+        bodyLl.push("  ret double "); bodyLl.push(rv); bodyLl.push("\n")
+      } else if !emitStmt(ast, tbl, plan, bNode, bodyLl, st, usedMath, "", "") {
         bodyLl.push("  ret double 0.000000e+00\n")
       }
       bodyLl.push("}\n\n")
@@ -713,7 +718,7 @@ impl {
       for i in 0..rootLen {
         stmt = ast.children[rootOff + i]
         sk = ast.kind[stmt]
-        if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY) { continue }
+        if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY || guard.isEligibleTopFnStmt(tbl, stmt)) { continue }
         if emitStmt(ast, tbl, mainPlan, stmt, bodyLl, stM, usedMath, "", "") {
           terminated = true
           break

@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 14 | `true` |
-| **Banked** (folded into core) | 78 | core |
+| **Banked** (folded into core) | 80 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 13 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5WasmSimdElementwiseMinMaxAllTypedArrays` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AD, 30/30 PASS): 8 kernels in 3,244B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/INT32_MIN/0..255 + partial-overlap alias fallback) runs n=15 medians vs V8 JIT: min3U8(16KB)=1.045us (**41.27x**, 15.7 GB/s), maxBufU8(16KB)=1.282us (**30.59x**), maxBufI32(4K)=0.710us (**14.22x**, 23.1 GB/s), min3I32(4K)=1.041us (**10.43x**), min3F32(4K)=1.634us (**7.40x**), maxBufF32(4K)=1.633us (**7.15x**), min3F64(4K)=3.286us (**4.97x**), maxBufF64(4K)=3.718us (**4.65x**); zero edits to Tier 0 VM/arena/IR. |
-| `exocompSdkToolTraceAndRetryPolicy` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified `toolTrace` capturing turn/id/name/args/ok/durationMs/attempts/error, `toolRetries: 2` recovering a flaky tool on attempt #3, and `toolTimeoutMs: 25` cleanly surfacing timeout errors to isolate `try/catch` while logging failed trace entries. |
 | `phase5WasmSimdFloatEqIndexOfAndU8I32Bitwise3` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AE, 31/31 PASS): 9 kernels in 3,282B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on -0==+0, NaN!=NaN, non-f32-exact 0.1 fallback & 3-array bitwise) runs n=15 medians vs V8 JIT: xor3U8(16KB)=1.042us (**35.56x**, 15.7 GB/s), and3U8(16KB)=1.057us (**35.21x**), or3U8(16KB)=1.049us (**34.96x**), eqF32(4K)=1.084us (**10.00x**, 15.1 GB/s), and3I32(4K)=1.028us (**6.37x**, 15.9 GB/s), or3I32(4K)=1.097us (**6.12x**), indexOfF32(4K)=1.177us (**4.69x**), eqF64(4K)=4.740us (**3.26x**), indexOfF64(4K)=6.929us (1.53x); zero edits to Tier 0 VM/arena/IR. |
 | `exocompServeOpenApiSchemaAndInspectEndpoint` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` returning valid OpenAPI 3.1.0 schema with `x-exocomp` zero-cap metadata and all 13 HTTP routes, and authenticated `POST /inspect` returning verified bytecode `codeCount` and Type Sidecar `typeAnnotations`. |
 | `phase5AotUnannotatedJsClosedScriptInference` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AF, 32/32 PASS): plain unannotated JS (`fib`, `gcd`, `isPrime` with zero TS types) compiles cleanly to byte-identical Safe==Fast `.wasm` (`hasMain=true`) and `opt -passes=verify` + `clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 5 soundness negative cases (stringCall, boolReturn, missingReturnPath, uninitLocal, explicitAny). Benchmark (n=15) on ZERO-ANNOTATION JS: `fib(26)`=1.181ms (**2.14x faster than V8 JIT** 2.531ms, 138B .wasm); `sumPrimes(4000)`=138.9us (**4,209x over Tier 0 VM** 584.6ms & **1.35x faster than V8 JIT** 188.2us, 309B .wasm). |
@@ -42,8 +40,10 @@
 | `expandedTsCorpus80RealWorldPrograms` | dxAxScore, parityPassRate | test/corpus.test.ts PASS: 80/80 standalone real-world `.ts` programs verified 100% 4-way identical across Safe WASM == Fast WASM == LLVM Native == Node.js V8 (zero edits to Tier 0 VM/parser required). |
 | `phase5AotLocalDenseNumericArraysInMain` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AJ, 36/36 PASS): plain-JS `[...]` & `new Array(N).fill(v)` compile to Safe==Fast byte-identical WASM (`hasMain=true`, `mainSimd=true`, call-site helper SIMD inference) & `opt -passes=verify`/`clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 5 negative guards (bare `new Array(8)` holes, string elems, sparse holes, `.push()`, escaping array). Benchmark (n=15, warmup=3, zero annotations, zero TypedArrays): `plainJsArrayDot4096` (494B .wasm) = 5.57us (**4.92x faster than Node V8 JIT** 27.40us & **102,377x vs Tier 0 VM** 570.07ms); `plainJsSieve4096` (271B .wasm) = 40.62us (**848x vs Tier 0 VM**); `plainJsFibDp4096` (340B .wasm) = 63.64us (**542x vs Tier 0 VM**). |
 | `exocompCliProfileSubcommand` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp profile -e ... --iters 3 --compare-v8 --json` and human output reporting Tier 0 VM median/cold/fuel/mem, Tier 1 WASM + 128-bit SIMD compile/median/speedup, Node V8 parity & speedup, and shell completion registration. |
+| `phase5AotArrowHelpersAndSimdArrayFill` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AK, 37/37 PASS): typed TS arrow libraries (`sq`, `dot`, `addFn`) and zero-annotation plain JS arrow/funcExpr scripts with 32B/iter SIMD `new Array(N).fill(nonZero)` (incl. odd tail N=7) compile cleanly to Safe==Fast byte-identical `.wasm` & `opt -passes=verify`/`clang -O3` LLVM native matching V8 bit-for-bit, while rejecting all 3 soundness guards (TDZ order, mutable `let`, closure capture). Benchmark (n=15, zero annotations, zero TypedArrays): `arrowDot4096_plainJs` (555B .wasm) = 4.09us (**7.88x faster than Node V8 JIT** 32.20us & **9,415x vs Tier 0 VM** 38.48ms); `plainJsArrayDot4096_simdFill` (520B .wasm) = 5.66us (**7.01x faster than V8 JIT** 39.72us & **108,591x vs Tier 0 VM** 614.80ms). |
+| `exocompMcpProfileToolAndSdkRunAgentAll` | dxAxScore, parityPassRate | test/cli.test.ts (dxAxScore=100/100) & test/sdk.test.ts (2/2 PASS): verified MCP exposing 12 tools including `exocomp_profile` returning Tier 0 fuel/timing & Tier 1 eligibility/speedup, and `pool.runAgentAll()` running 5 concurrent multi-turn Code Mode agents capped at `size=2` in exact input order. |
 
-## Banked (Permanent Core) (78)
+## Banked (Permanent Core) (80)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -125,6 +125,8 @@
 | `exocompMcpResourcesCapabilitiesAndStats` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): MCP `resources/list` & `resources/read` (`exocomp://capabilities`, `exocomp://stats`) verified in CI. |
 | `phase5LlvmAotTranscendentalMathIntrinsics` | benchMs, parityPassRate | BANKED (proven across 7 cycles): LLVM IR transcendentals (`sigmoidVec` 2.20x, `softmaxEntropy` 1.88x / 60,525x vs Tier 0, `geluVec` 1.18x vs V8) verified in Phase 5AC. |
 | `expandedTsCorpus70RealWorldPrograms` | dxAxScore, parityPassRate | BANKED (superseded by 80-program corpus): 70/70 4-way parity verified across 7 cycles. |
+| `phase5WasmSimdElementwiseMinMaxAllTypedArrays` | benchMs, parityPassRate | BANKED (proven across 7 cycles): 8 elementwise min/max SIMD kernels across all 4 TypedArrays (`min3U8` 41.27x, `maxBufU8` 30.59x, `maxBufI32` 14.22x, `min3F32` 7.40x, `min3F64` 4.97x vs V8) verified in Phase 5AD. |
+| `exocompSdkToolTraceAndRetryPolicy` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): SDK `toolTrace`, `toolRetries`, and `toolTimeoutMs` verified in CI. |
 
 ## Open Bets (Opt-in) (0)
 

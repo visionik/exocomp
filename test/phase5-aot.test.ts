@@ -3666,3 +3666,98 @@ return dp[N - 1] + sumArr(ones, ones.length) + wSum + empty.length;
     assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
   }
 });
+
+test("Phase 5AK: Top-Level Arrow & Function-Expression AOT (Typed TS Library + Zero-Annotation JS + 32B/Iter SIMD Array.fill Init + TDZ Guards)", async () => {
+  // 1. Standalone typed TS library using `const fn = (...): number => ...` (no __exo_main)
+  const TYPED_ARROW_LIB = `
+const sq = (x: number): number => x * x;
+const dot = (a: Float64Array, b: Float64Array, n: number): number => {
+  let s: number = 0;
+  for (let i: number = 0; i < n; i++) s += a[i] * b[i];
+  return s;
+};
+const addFn = function(a: number, b: number): number { return a + b; };
+`;
+  const libSafe = JSON.parse(String(safeM.view("aotCompileJs", TYPED_ARROW_LIB, "wasm")));
+  const libFast = JSON.parse(String(fastM.view("aotCompileJs", TYPED_ARROW_LIB, "wasm")));
+  assert.equal(libSafe.status, "completed");
+  assert.equal(libSafe.wasmHex, libFast.wasmHex);
+  assert.deepEqual(
+    libSafe.exported.map((e: any) => [e.name, e.simd]),
+    [
+      ["sq", false],
+      ["dot", true],
+      ["addFn", false],
+    ],
+  );
+  const { instance: libInst } = await WebAssembly.instantiate(Buffer.from(libSafe.wasmHex, "hex"));
+  const libExp = libInst.exports as Record<string, (...a: number[]) => number>;
+  assert.equal(libExp.sq(9), 81);
+  assert.equal(libExp.addFn(19, 23), 42);
+
+  // 2. Closed zero-annotation plain JS mixing concise arrow, block arrow, funcExpr & 32B/iter SIMD `new Array(N).fill(nonZero)` (incl. odd tail N=7!)
+  const ARROW_JS = `
+const scale = (x) => x * 2;
+const dot = (a, b, n) => {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += a[i] * b[i];
+  return s;
+};
+const sumTail = function(a, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += a[i];
+  return s;
+};
+const a = new Array(256).fill(1.5);
+const b = new Array(256).fill(2.25);
+const odd = new Array(7).fill(3.5);
+return scale(dot(a, b, a.length)) + sumTail(odd, odd.length);
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", ARROW_JS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", ARROW_JS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.equal(safeOut.mainSimd, true);
+  assert.deepEqual(
+    safeOut.exported.map((e: any) => [e.name, e.simd]),
+    [
+      ["scale", false],
+      ["dot", true],
+      ["sumTail", true],
+    ],
+  );
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const wMain = (instance.exports as Record<string, () => number>).__exo_main;
+  const v8Res = new Function(`"use strict";\n${ARROW_JS}`)();
+  assert.equal(wMain(), v8Res);
+  assert.equal(wMain(), v8Res);
+
+  // LLVM IR parity (opt -passes=verify + clang -O3 native)
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", ARROW_JS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  assert.equal(llOut.hasMain, true);
+  assert.equal(llOut.exported.length, 3);
+  const llPath = join(tmpDir, "c45_arrow.ll");
+  const drvPath = join(tmpDir, "c45_arrow.c");
+  const binPath = join(tmpDir, "c45_arrow.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void){ printf("%.6f\\n", exo_aot___exo_main()); return 0; }\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  assert.ok(Math.abs(Number(execFileSync(binPath, { encoding: "utf8" }).trim()) - v8Res) < 1e-6);
+
+  // 3. Soundness negative guards: TDZ, mutable `let`, and closure capture MUST fall back to Tier 0!
+  const negArrowCases: Array<[string, string]> = [
+    ["tdzOrder", `const r = f(5); const f = (n) => n + 1; return r;`],
+    ["mutableLet", `let f = (n) => n + 1; return f(5);`],
+    ["closureCapture", `let k = 10; const f = (n) => n + k; return f(5);`],
+  ];
+  for (const [label, src] of negArrowCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed");
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
+    assert.equal(out.exported.length, 0, `${label} MUST NOT export unsafe arrow`);
+  }
+});

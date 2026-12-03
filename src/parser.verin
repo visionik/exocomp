@@ -654,10 +654,32 @@ impl {
         if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
       }
       expect(ctx, lexer.TK_RPAREN, "Expected ')'")
+      fnNode = addNode(ctx, NK_ARROW_FN, 0, params.len, NO_NODE, 0, ln, cl)
       if curKind(ctx) == lexer.TK_COLON {
         adv(ctx, 1)
-        parseTypeExpr(ctx, NO_NODE)
+        parseTypeExpr(ctx, fnNode)
       }
+      expect(ctx, lexer.TK_ARROW, "Expected '=>'")
+      pOff = appendChildren(ctx, params)
+      ctx.a[fnNode] = pOff
+      if curKind(ctx) == lexer.TK_LBRACE {
+        ctx.c[fnNode] = prependDestrToBlock(ctx, destrDecls, parseBlock(ctx), ln, cl)
+        ctx.d[fnNode] = 0
+        return fnNode
+      }
+      exprBody = parseAssign(ctx)
+      if destrDecls.len > 0 {
+        stmts = u32[](cap: destrDecls.len + 1)
+        for i in 0..destrDecls.len { stmts.push(destrDecls[i]) }
+        stmts.push(addNode(ctx, NK_RETURN, exprBody, 0, 0, 0, ln, cl))
+        sOff = appendChildren(ctx, stmts)
+        ctx.c[fnNode] = addNode(ctx, NK_BLOCK, sOff, stmts.len, 0, 0, ln, cl)
+        ctx.d[fnNode] = 0
+        return fnNode
+      }
+      ctx.c[fnNode] = exprBody
+      ctx.d[fnNode] = 1
+      return fnNode
     }
     expect(ctx, lexer.TK_ARROW, "Expected '=>'")
     pOff = appendChildren(ctx, params)
@@ -666,14 +688,6 @@ impl {
       return addNode(ctx, NK_ARROW_FN, pOff, params.len, body, 0, ln, cl)
     }
     exprBody = parseAssign(ctx)
-    if destrDecls.len > 0 {
-      stmts = u32[](cap: destrDecls.len + 1)
-      for i in 0..destrDecls.len { stmts.push(destrDecls[i]) }
-      stmts.push(addNode(ctx, NK_RETURN, exprBody, 0, 0, 0, ln, cl))
-      sOff = appendChildren(ctx, stmts)
-      wrapB = addNode(ctx, NK_BLOCK, sOff, stmts.len, 0, 0, ln, cl)
-      return addNode(ctx, NK_ARROW_FN, pOff, params.len, wrapB, 0, ln, cl)
-    }
     return addNode(ctx, NK_ARROW_FN, pOff, params.len, exprBody, 1, ln, cl)
   }
 
