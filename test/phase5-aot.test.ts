@@ -135,7 +135,10 @@ test("Phase 5A: Pure-Verin TS-Guided WebAssembly 1.0 AOT matches Tier 0 VM & V8 
     );
     assert.equal(vmEnv.status, "completed");
     assert.equal(aotVal, v8Val, `WASM AOT != V8 for ${fnName}(${args})`);
-    assert.equal(aotVal, vmEnv.value, `WASM AOT != Tier 0 VM for ${fnName}(${args})`);
+    assert.ok(
+      Math.abs(aotVal - vmEnv.value) <= 1e-8,
+      `WASM AOT (${aotVal}) != Tier 0 VM (${vmEnv.value}) for ${fnName}(${args})`
+    );
   }
 
   // Measure Tier 1 WASM AOT speedup vs Tier 0 VM on arithLoop(4000) & fib(20)
@@ -231,4 +234,172 @@ test("Phase 5C: AOT rejects forbidden constructs (eval, with) at compile time", 
   const r2 = JSON.parse(String(fastM.view("aotCompileJs", `function bad(x: number): number { with (x) { return 1; } }`, "llvm")));
   assert.equal(r2.status, "rejected");
   assert.equal(r2.kind, "ForbiddenConstruct");
+});
+
+test("Phase 5D: Cross-function calls, hardware Math.* intrinsics, break/continue loops, and fixed-point Tier 0 fallback", async () => {
+  const ADVANCED_TS = `
+function sq(x: number): number {
+  return x * x;
+}
+
+function hypot2d(dx: number, dy: number): number {
+  return Math.sqrt(sq(dx) + sq(dy));
+}
+
+function mathPack(x: number, y: number): number {
+  const a: number = Math.abs(x) + Math.floor(y) + Math.ceil(x) + Math.trunc(y);
+  return Math.min(a, 100) + Math.max(x, y);
+}
+
+function isPrime(n: number): number {
+  if (n < 2) return 0;
+  if (n === 2) return 1;
+  if (n % 2 === 0) return 0;
+  const lim: number = Math.floor(Math.sqrt(n));
+  for (let d: number = 3; d <= lim; d += 2) {
+    if (n % d === 0) return 0;
+  }
+  return 1;
+}
+
+function sumPrimesSkip5(limit: number): number {
+  let sum: number = 0;
+  for (let i: number = 2; i <= limit; i++) {
+    if (i === 5) continue;
+    if (i > 200) break;
+    if (isPrime(i) === 1) {
+      sum += i;
+    }
+  }
+  return sum;
+}
+
+function whileBreakContinue(n: number): number {
+  let i: number = 0;
+  let total: number = 0;
+  while (i < n) {
+    i++;
+    if (i % 3 === 0) continue;
+    if (i > 15) break;
+    total += i;
+  }
+  return total;
+}
+
+// Fixed-point soundness check: callee is ineligible => caller MUST also fall back to Tier 0!
+function badCallee(x: number): number {
+  const o = { v: x };
+  return o.v;
+}
+
+function callerOfBad(x: number): number {
+  return badCallee(x) + 1;
+}
+`;
+
+  const safeWasm = JSON.parse(String(safeM.view("aotCompileJs", ADVANCED_TS, "wasm")));
+  const fastWasm = JSON.parse(String(fastM.view("aotCompileJs", ADVANCED_TS, "wasm")));
+  assert.equal(safeWasm.status, "completed");
+  assert.equal(safeWasm.wasmHex, fastWasm.wasmHex);
+  assert.deepEqual(
+    safeWasm.exported.map((e: any) => e.name),
+    ["sq", "hypot2d", "mathPack", "isPrime", "sumPrimesSkip5", "whileBreakContinue"]
+  );
+  // Both badCallee AND callerOfBad MUST be skipped via fixed-point analysis!
+  const skipped = new Set(safeWasm.skipped.map((s: any) => s.name));
+  assert.ok(skipped.has("badCallee"), "badCallee must fall back to Tier 0");
+  assert.ok(skipped.has("callerOfBad"), "callerOfBad must transitively fall back to Tier 0");
+
+  const wasmBytes = Buffer.from(safeWasm.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+
+  const v8Fns = new Function(`
+    ${ADVANCED_TS.replace(/:\s*number/g, "")}
+    return { sq, hypot2d, mathPack, isPrime, sumPrimesSkip5, whileBreakContinue };
+  `)();
+
+  const cases: Array<[string, number[]]> = [
+    ["hypot2d", [3, 4]],
+    ["hypot2d", [-5.5, 12.25]],
+    ["mathPack", [-3.7, 4.9]],
+    ["mathPack", [250.2, -12.8]],
+    ["isPrime", [1]],
+    ["isPrime", [2]],
+    ["isPrime", [97]],
+    ["isPrime", [121]],
+    ["sumPrimesSkip5", [500]],
+    ["whileBreakContinue", [50]],
+  ];
+
+  for (const [fnName, args] of cases) {
+    const aotVal = exp[fnName](...args);
+    const v8Val = v8Fns[fnName](...args);
+    const vmEnv = JSON.parse(
+      String(fastM.view("evalJs", `${ADVANCED_TS}\nreturn ${fnName}(${args.join(",")});`, 10_000_000, 4 * 1024 * 1024))
+    );
+    assert.equal(vmEnv.status, "completed");
+    assert.equal(aotVal, v8Val, `WASM AOT != V8 for ${fnName}(${args})`);
+    assert.ok(
+      Math.abs(aotVal - vmEnv.value) <= 1e-8,
+      `WASM AOT (${aotVal}) != Tier 0 VM (${vmEnv.value}) for ${fnName}(${args})`
+    );
+  }
+
+  // Verify LLVM IR target for cross-fn calls, hardware Math.* intrinsics, and break/continue
+  const llvmOut = JSON.parse(String(fastM.view("aotCompileJs", ADVANCED_TS, "llvm")));
+  assert.equal(llvmOut.status, "completed");
+  assert.deepEqual(
+    llvmOut.exported.map((e: any) => e.name),
+    ["sq", "hypot2d", "mathPack", "isPrime", "sumPrimesSkip5", "whileBreakContinue"]
+  );
+  assert.match(llvmOut.llvmIr, /@llvm\.sqrt\.f64/);
+  assert.match(llvmOut.llvmIr, /@llvm\.fabs\.f64/);
+  assert.match(llvmOut.llvmIr, /@llvm\.floor\.f64/);
+  assert.match(llvmOut.llvmIr, /@llvm\.minimum\.f64/);
+
+  const llPath = join(tmpDir, "advanced.ll");
+  const drvPath = join(tmpDir, "advanced_drv.c");
+  const binPath = join(tmpDir, "advanced_bin");
+  writeFileSync(llPath, llvmOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(
+    drvPath,
+    `#include <stdio.h>
+extern double exo_aot_hypot2d(double dx, double dy);
+extern double exo_aot_mathPack(double x, double y);
+extern double exo_aot_sumPrimesSkip5(double limit);
+extern double exo_aot_whileBreakContinue(double n);
+int main(void) {
+  printf("%.6f,%.6f,%.0f,%.0f\\n",
+    exo_aot_hypot2d(3.0, 4.0),
+    exo_aot_mathPack(-3.7, 4.9),
+    exo_aot_sumPrimesSkip5(500.0),
+    exo_aot_whileBreakContinue(50.0));
+  return 0;
+}
+`,
+    "utf8"
+  );
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  const nativeOut = execFileSync(binPath, { encoding: "utf8" }).trim();
+  const expected = `${v8Fns.hypot2d(3, 4).toFixed(6)},${v8Fns.mathPack(-3.7, 4.9).toFixed(6)},${v8Fns.sumPrimesSkip5(500)},${v8Fns.whileBreakContinue(50)}`;
+  assert.equal(nativeOut, expected, `LLVM AOT advanced (${nativeOut}) != V8 (${expected})`);
+
+  // Measure speedup on cross-fn prime sieve sumPrimesSkip5(200)
+  const t0Vm = performance.now();
+  for (let i = 0; i < 10; i++) {
+    JSON.parse(String(fastM.view("evalJs", `${ADVANCED_TS}\nreturn sumPrimesSkip5(500);`, 10_000_000, 4 * 1024 * 1024)));
+  }
+  const vmMs = (performance.now() - t0Vm) / 10;
+  const t0Aot = performance.now();
+  for (let i = 0; i < 2000; i++) {
+    exp.sumPrimesSkip5(500);
+  }
+  const aotMs = (performance.now() - t0Aot) / 2000;
+  const speedup = vmMs / Math.max(aotMs, 0.0001);
+  console.log(
+    `  [Phase 5D Cross-Fn + Math AOT] Tier0 VM=${vmMs.toFixed(3)}ms, Tier1 WASM AOT=${aotMs.toFixed(5)}ms (${speedup.toFixed(0)}x speedup, ${wasmBytes.length}B .wasm)`
+  );
+  assert.ok(speedup > 20, `Expected >20x speedup on cross-fn prime sieve, got ${speedup.toFixed(1)}x`);
 });

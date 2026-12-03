@@ -6,6 +6,26 @@ use ../lexer
 use ../parser
 
 interface {
+  // Supported native hardware Math.* intrinsics (lowered to WASM f64.* & LLVM intrinsics)
+  const MATH_NONE: int = 0
+  const MATH_ABS: int = 1
+  const MATH_SQRT: int = 2
+  const MATH_CEIL: int = 3
+  const MATH_FLOOR: int = 4
+  const MATH_TRUNC: int = 5
+  const MATH_MIN: int = 6
+  const MATH_MAX: int = 7
+
+  /// Module-wide table of top-level functions with fixed-point AOT eligibility.
+  struct AotModTable {
+    fnNodeIds: u32[]
+    fnNameIds: u32[]
+    fnParams: u32[]
+    fnEligible: u8[]
+    fnExportIdx: i32[]
+    count: int
+  }
+
   /// AOT compilation plan for a single top-level TypeScript function.
   struct AotFnPlan {
     eligible: bool
@@ -24,7 +44,19 @@ interface {
   /// Resolve a variable identifier nodeId to its flat AOT f64 slot index, or -1 if not found.
   pure fn resolveVarSlot(ast: parser.AstPool, plan: AotFnPlan, nameId: int): int
 
+  /// Match a supported `Math.<op>(...)` call (returns MATH_* or MATH_NONE).
+  pure fn matchMathIntrinsic(ast: parser.AstPool, calleeNode: int, argCount: int, vars: u32[]): int
+
+  /// Build module-wide fixed-point AOT eligibility table for cross-function numeric calls.
+  pure fn buildModTable(ast: parser.AstPool): AotModTable
+
+  /// Resolve a callee identifier nameId to its dense exported AOT function index, or -1.
+  pure fn resolveCalleeExportIdx(ast: parser.AstPool, tbl: AotModTable, nameId: int): int
+
   /// Analyze whether a top-level NK_FUNC_DECL is eligible for pure numeric Tier 1 AOT compilation.
+  pure fn analyzeNumericFnWithTable(ast: parser.AstPool, tbl: AotModTable, fnNodeId: int): AotFnPlan
+
+  /// Single-function eligibility analyzer (backwards-compatible helper).
   pure fn analyzeNumericFn(ast: parser.AstPool, fnNodeId: int): AotFnPlan
 }
 
@@ -50,6 +82,16 @@ impl {
     return true
   }
 
+  pure fn astNameEqStr(ast: parser.AstPool, id: int, s: str): bool {
+    n = ast.nameLen[id]
+    if n != s.len { return false }
+    o = ast.nameOff[id]
+    for i in 0..n {
+      if ast.nameBytes[o + i] != s.byte(i) { return false }
+    }
+    return true
+  }
+
   fn resolveVarSlot {
     for i in 0..plan.varNameIds.len {
       if astNamesEq(ast, plan.varNameIds[i], nameId) {
@@ -66,11 +108,55 @@ impl {
     return -1
   }
 
+  fn matchMathIntrinsic {
+    if ast.kind[calleeNode] != parser.NK_MEMBER { return MATH_NONE }
+    if ast.c[calleeNode] != 0 || ast.d[calleeNode] != 0 { return MATH_NONE }
+    objN = ast.a[calleeNode]
+    if ast.kind[objN] != parser.NK_IDENT { return MATH_NONE }
+    objNameId = ast.a[objN]
+    if !astNameEqStr(ast, objNameId, "Math") { return MATH_NONE }
+    // Ensure local variable does not shadow global `Math`
+    if resolveSlotList(ast, vars, objNameId) >= 0 { return MATH_NONE }
+    propId = ast.b[calleeNode]
+    if argCount == 1 {
+      if astNameEqStr(ast, propId, "abs") { return MATH_ABS }
+      if astNameEqStr(ast, propId, "sqrt") { return MATH_SQRT }
+      if astNameEqStr(ast, propId, "ceil") { return MATH_CEIL }
+      if astNameEqStr(ast, propId, "floor") { return MATH_FLOOR }
+      if astNameEqStr(ast, propId, "trunc") { return MATH_TRUNC }
+      return MATH_NONE
+    }
+    if argCount == 2 {
+      if astNameEqStr(ast, propId, "min") { return MATH_MIN }
+      if astNameEqStr(ast, propId, "max") { return MATH_MAX }
+      return MATH_NONE
+    }
+    return MATH_NONE
+  }
+
   pure fn isSupportedBinOp(op: int): bool {
     return op == lexer.TK_PLUS || op == lexer.TK_MINUS || op == lexer.TK_STAR || op == lexer.TK_SLASH || op == lexer.TK_PERCENT || op == lexer.TK_AMP || op == lexer.TK_PIPE || op == lexer.TK_CARET || op == lexer.TK_SHL || op == lexer.TK_SHR || op == lexer.TK_USHR || op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE || op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ
   }
 
-  pure fn checkExpr(ast: parser.AstPool, nodeId: int, fnNameId: int, paramCount: int, vars: u32[], depth: int): bool {
+  pure fn findEligibleCallee(ast: parser.AstPool, tbl: AotModTable, nameId: int, argCount: int): int {
+    for i in 0..tbl.count {
+      if tbl.fnEligible[i] == 1 && tbl.fnParams[i] == argCount && astNamesEq(ast, tbl.fnNameIds[i], nameId) {
+        return i
+      }
+    }
+    return -1
+  }
+
+  fn resolveCalleeExportIdx {
+    for i in 0..tbl.count {
+      if tbl.fnEligible[i] == 1 && astNamesEq(ast, tbl.fnNameIds[i], nameId) {
+        return tbl.fnExportIdx[i]
+      }
+    }
+    return -1
+  }
+
+  pure fn checkExpr(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], depth: int): bool {
     if nodeId == parser.NO_NODE || depth > 32 { return false }
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
@@ -83,7 +169,7 @@ impl {
     }
     if k == parser.NK_UNARY {
       if a != lexer.TK_MINUS && a != lexer.TK_PLUS && a != lexer.TK_TILDE && a != lexer.TK_BANG { return false }
-      return checkExpr(ast, b, fnNameId, paramCount, vars, depth + 1)
+      return checkExpr(ast, tbl, b, vars, depth + 1)
     }
     if k == parser.NK_UPDATE {
       if ast.kind[b] != parser.NK_IDENT { return false }
@@ -91,31 +177,38 @@ impl {
     }
     if k == parser.NK_BINARY {
       if !isSupportedBinOp(a) { return false }
-      return checkExpr(ast, b, fnNameId, paramCount, vars, depth + 1) && checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1)
+      return checkExpr(ast, tbl, b, vars, depth + 1) && checkExpr(ast, tbl, c, vars, depth + 1)
     }
     if k == parser.NK_COND {
-      return checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1) && checkExpr(ast, b, fnNameId, paramCount, vars, depth + 1) && checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1)
+      return checkExpr(ast, tbl, a, vars, depth + 1) && checkExpr(ast, tbl, b, vars, depth + 1) && checkExpr(ast, tbl, c, vars, depth + 1)
     }
     if k == parser.NK_ASSIGN {
       if ast.kind[b] != parser.NK_IDENT { return false }
       if resolveSlotList(ast, vars, ast.a[b]) < 0 { return false }
       if a != lexer.TK_ASSIGN && a != lexer.TK_PLUSEQ && a != lexer.TK_MINUSEQ && a != lexer.TK_STAREQ && a != lexer.TK_SLASHEQ { return false }
-      return checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1)
+      return checkExpr(ast, tbl, c, vars, depth + 1)
     }
     if k == parser.NK_CALL {
-      // Allow direct self-recursion with exact arity
-      if ast.kind[a] != parser.NK_IDENT || !astNamesEq(ast, ast.a[a], fnNameId) || c != paramCount {
-        return false
+      // Allow native Math.* intrinsics (abs/sqrt/ceil/floor/trunc/min/max)
+      if matchMathIntrinsic(ast, a, c, vars) != MATH_NONE {
+        for i in 0..c {
+          if !checkExpr(ast, tbl, ast.children[b + i], vars, depth + 1) { return false }
+        }
+        return true
       }
+      // Allow direct self-recursion AND cross-function calls to any AOT-eligible module function
+      if ast.kind[a] != parser.NK_IDENT { return false }
+      if resolveSlotList(ast, vars, ast.a[a]) >= 0 { return false } // local shadows function name
+      if findEligibleCallee(ast, tbl, ast.a[a], c) < 0 { return false }
       for i in 0..c {
-        if !checkExpr(ast, ast.children[b + i], fnNameId, paramCount, vars, depth + 1) { return false }
+        if !checkExpr(ast, tbl, ast.children[b + i], vars, depth + 1) { return false }
       }
       return true
     }
     return false
   }
 
-  fn checkStmt(ast: parser.AstPool, nodeId: int, fnNameId: int, paramCount: int, vars: u32[], depth: int): bool {
+  fn checkStmt(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[], loopDepth: int, depth: int): bool {
     if nodeId == parser.NO_NODE { return true }
     if depth > 32 { return false }
     k = ast.kind[nodeId]
@@ -124,52 +217,137 @@ impl {
     c = ast.c[nodeId]
     d = ast.d[nodeId]
     if k == parser.NK_EMPTY { return true }
+    if k == parser.NK_BREAK || k == parser.NK_CONTINUE {
+      return loopDepth > 0
+    }
     if k == parser.NK_BLOCK {
       for i in 0..b {
-        if !checkStmt(ast, ast.children[a + i], fnNameId, paramCount, vars, depth + 1) { return false }
+        if !checkStmt(ast, tbl, ast.children[a + i], vars, loopDepth, depth + 1) { return false }
       }
       return true
     }
     if k == parser.NK_VAR_DECL {
       if d != parser.NO_NODE { return false } // no destructuring in Tier 1 numeric kernel
-      if c != parser.NO_NODE && !checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, depth + 1) { return false }
       if resolveSlotList(ast, vars, b) < 0 {
         vars.push(b)
       }
       return true
     }
     if k == parser.NK_EXPR_STMT {
-      return checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1)
+      return checkExpr(ast, tbl, a, vars, depth + 1)
     }
     if k == parser.NK_RETURN {
       if a == parser.NO_NODE { return true }
-      return checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1)
+      return checkExpr(ast, tbl, a, vars, depth + 1)
     }
     if k == parser.NK_IF {
-      if !checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1) { return false }
-      if !checkStmt(ast, b, fnNameId, paramCount, vars, depth + 1) { return false }
-      if c != parser.NO_NODE && !checkStmt(ast, c, fnNameId, paramCount, vars, depth + 1) { return false }
+      if !checkExpr(ast, tbl, a, vars, depth + 1) { return false }
+      if !checkStmt(ast, tbl, b, vars, loopDepth, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkStmt(ast, tbl, c, vars, loopDepth, depth + 1) { return false }
       return true
     }
     if k == parser.NK_WHILE {
-      return checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1) && checkStmt(ast, b, fnNameId, paramCount, vars, depth + 1)
+      return checkExpr(ast, tbl, a, vars, depth + 1) && checkStmt(ast, tbl, b, vars, loopDepth + 1, depth + 1)
     }
     if k == parser.NK_FOR {
       if a != parser.NO_NODE {
         if ast.kind[a] == parser.NK_VAR_DECL {
-          if !checkStmt(ast, a, fnNameId, paramCount, vars, depth + 1) { return false }
+          if !checkStmt(ast, tbl, a, vars, loopDepth, depth + 1) { return false }
         } else {
-          if !checkExpr(ast, a, fnNameId, paramCount, vars, depth + 1) { return false }
+          if !checkExpr(ast, tbl, a, vars, depth + 1) { return false }
         }
       }
-      if b != parser.NO_NODE && !checkExpr(ast, b, fnNameId, paramCount, vars, depth + 1) { return false }
-      if c != parser.NO_NODE && !checkExpr(ast, c, fnNameId, paramCount, vars, depth + 1) { return false }
-      return checkStmt(ast, d, fnNameId, paramCount, vars, depth + 1)
+      if b != parser.NO_NODE && !checkExpr(ast, tbl, b, vars, depth + 1) { return false }
+      if c != parser.NO_NODE && !checkExpr(ast, tbl, c, vars, depth + 1) { return false }
+      return checkStmt(ast, tbl, d, vars, loopDepth + 1, depth + 1)
     }
     return false
   }
 
-  fn analyzeNumericFn {
+  pure fn checkSignature(ast: parser.AstPool, fnNodeId: int): bool {
+    if ast.kind[fnNodeId] != parser.NK_FUNC_DECL { return false }
+    fl = ast.flags[fnNodeId]
+    if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 { return false }
+    if ast.a[fnNodeId] == parser.NO_NODE { return false }
+    if lookupNodeType(ast, fnNodeId) != parser.TY_NUMBER { return false }
+    pOff = ast.b[fnNodeId]
+    pLen = ast.c[fnNodeId]
+    for i in 0..pLen {
+      pNode = ast.children[pOff + i]
+      if ast.b[pNode] != parser.NO_NODE || ast.c[pNode] == 1 { return false }
+      if lookupNodeType(ast, pNode) != parser.TY_NUMBER { return false }
+    }
+    return true
+  }
+
+  fn buildModTable {
+    rootOff = ast.a[ast.rootNode]
+    rootLen = ast.b[ast.rootNode]
+    fnNodeIds = u32[](cap: 16)
+    fnNameIds = u32[](cap: 16)
+    fnParams = u32[](cap: 16)
+    fnEligible = u8[](cap: 16)
+    fnExportIdx = i32[](cap: 16)
+    cnt = 0
+
+    // Pass 1: seed all signature-valid top-level numeric functions as tentatively eligible
+    for i in 0..rootLen {
+      stmt = ast.children[rootOff + i]
+      if (ast.kind[stmt] != parser.NK_FUNC_DECL) { continue }
+      nid = ast.a[stmt]
+      if (nid == parser.NO_NODE) { continue }
+      fnNodeIds.push(stmt)
+      fnNameIds.push(nid)
+      fnParams.push(ast.c[stmt])
+      fnEligible.push(checkSignature(ast, stmt) ? 1 : 0)
+      fnExportIdx.push(-1)
+      cnt += 1
+    }
+
+    tbl = AotModTable {
+      fnNodeIds: fnNodeIds,
+      fnNameIds: fnNameIds,
+      fnParams: fnParams,
+      fnEligible: fnEligible,
+      fnExportIdx: fnExportIdx,
+      count: cnt,
+    }
+
+    // Pass 2: monotone fixed-point pruning — if callee drops out, callers drop out too!
+    changed = true
+    rounds = 0
+    while changed && rounds < 16 {
+      changed = false
+      rounds += 1
+      for i in 0..cnt {
+        if tbl.fnEligible[i] == 0 { continue }
+        fnN = tbl.fnNodeIds[i]
+        pOff = ast.b[fnN]
+        pLen = ast.c[fnN]
+        vars = u32[](cap: pLen + 8)
+        for p in 0..pLen {
+          vars.push(ast.a[ast.children[pOff + p]])
+        }
+        if !checkStmt(ast, tbl, ast.d[fnN], vars, 0, 0) {
+          tbl.fnEligible[i] = 0
+          changed = true
+        }
+      }
+    }
+
+    // Assign dense exported function indices (0..expCount-1)
+    nextExp = 0
+    for i in 0..cnt {
+      if tbl.fnEligible[i] == 1 {
+        tbl.fnExportIdx[i] = nextExp
+        nextExp += 1
+      }
+    }
+    return tbl
+  }
+
+  fn analyzeNumericFnWithTable {
     empty = u32[](cap: 0)
     if ast.kind[fnNodeId] != parser.NK_FUNC_DECL {
       return AotFnPlan { eligible: false, reason: "not a function declaration", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, varNameIds: empty }
@@ -203,7 +381,7 @@ impl {
       vars.push(ast.a[pNode])
     }
 
-    if !checkStmt(ast, bodyNode, nameId, pLen, vars, 0) {
+    if !checkStmt(ast, tbl, bodyNode, vars, 0, 0) {
       return AotFnPlan { eligible: false, reason: "body contains dynamic/heap/Proxy operations (falling back to Tier 0)", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: vars.len, varNameIds: empty }
     }
 
@@ -216,5 +394,10 @@ impl {
       localCount: vars.len,
       varNameIds: vars,
     }
+  }
+
+  fn analyzeNumericFn {
+    tbl = buildModTable(ast)
+    return analyzeNumericFnWithTable(ast, tbl, fnNodeId)
   }
 }
