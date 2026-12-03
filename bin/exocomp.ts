@@ -199,6 +199,8 @@ Usage:
   exocomp repl [options]                   Interactive strict-TS/JS REPL (:inspect, :check, :aot, :fuel)
   exocomp test <dir|file.ts> [--diff]      Run .ts/.js scripts in zero-cap isolates (optional V8 diff)
   exocomp trace <file.ts|-e 'code'>        Execution telemetry + Type Sidecar & Tier 1 AOT advisor
+  exocomp snapshot <file.ts|-e 'code'>     Run to tool suspension & write SPEC 12 EXOC .exoc snapshot
+  exocomp resume <snap.exoc> [options]     Verify SHA-256 & resume a suspended .exoc snapshot
   exocomp doctor [--json]                  Verify runtime, toolchain, security gate, NFA & WASM AOT
   exocomp --stdio [options]                Persistent CORE-style NDJSON Code Mode protocol
   exocomp --mcp [options]                  Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
@@ -208,7 +210,8 @@ Options:
   --max-mem <bytes>   Hard isolate memory cap in bytes (default: 4194304)
   --iters <n>         Benchmark iterations for 'bench' command (default: 20)
   --target wasm|llvm  AOT output target for 'aot' command (default: wasm)
-  --out <path>        Write emitted .wasm binary or .ll IR to disk
+  --results <json>    JSON array of host tool results for 'snapshot' / 'resume'
+  --out <path>        Write emitted .wasm, .ll, or .exoc binary to disk
   --engine fast|safe  Select Fast i64 WASM (default) or Safe WASM engine
   --json              Emit SPEC Section 13.2 compact JSON envelope
   --help, -h          Show this help message
@@ -1081,6 +1084,91 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       }
     }
     process.exit(allOk ? 0 : 1);
+  } else if (cmd === "snapshot") {
+    const inlineIdx = args.indexOf("-e");
+    const code =
+      inlineIdx >= 0 && inlineIdx + 1 < args.length
+        ? args[inlineIdx + 1]
+        : args[1] && !args[1].startsWith("-")
+          ? readFileSync(resolve(args[1]), "utf8")
+          : null;
+    if (code == null) {
+      console.error("Error: missing file or -e '<code>'. Usage: exocomp snapshot <file.ts|-e 'code'> [--out snap.exoc] [--results '[...]'] [--json]");
+      process.exit(2);
+    }
+    const resIdx = args.indexOf("--results");
+    const resultsJson = resIdx >= 0 && resIdx + 1 < args.length ? args[resIdx + 1]! : "[]";
+    const outIdx = args.indexOf("--out");
+    const outPath = outIdx >= 0 && outIdx + 1 < args.length ? resolve(args[outIdx + 1]!) : undefined;
+
+    const eng = await loadExocompEngine(mode);
+    const env = eng.snapshotJs(code, resultsJson, fuel, maxMem);
+    eng.close();
+
+    let snapshotBytes = 0;
+    if (typeof env.snapshot === "string" && env.snapshot.length > 0) {
+      const bin = Buffer.from(env.snapshot, "hex");
+      snapshotBytes = bin.length;
+      if (outPath) {
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, bin);
+      }
+    }
+    if (jsonOut) {
+      console.log(JSON.stringify({ ...env, snapshotBytes, outPath }));
+    } else if (env.status === "suspended") {
+      const calls = Array.isArray(env.calls) ? env.calls : [];
+      console.log(
+        `SUSPENDED (${mode}, caps: none) · ${calls.length} pending tool call(s) · ${snapshotBytes}B EXOC snapshot${outPath ? ` -> ${outPath}` : ""}`,
+      );
+      for (const c of calls) {
+        console.log(`  call[${c.id}]: ${c.name}(${JSON.stringify(c.args)})`);
+      }
+    } else if (env.status === "completed") {
+      console.log(`COMPLETED (${mode}) · value=${JSON.stringify(env.value)}`);
+    } else {
+      console.error(formatHumanError(env));
+    }
+    process.exit(env.status === "completed" || env.status === "suspended" ? 0 : 1);
+  } else if (cmd === "resume") {
+    const snapFile = args[1];
+    if (!snapFile || snapFile.startsWith("-")) {
+      console.error("Error: missing snapshot path. Usage: exocomp resume <snap.exoc> [--results '[...]'] [--out next.exoc] [--json]");
+      process.exit(2);
+    }
+    const resIdx = args.indexOf("--results");
+    const resultsJson = resIdx >= 0 && resIdx + 1 < args.length ? args[resIdx + 1]! : "[]";
+    const outIdx = args.indexOf("--out");
+    const outPath = outIdx >= 0 && outIdx + 1 < args.length ? resolve(args[outIdx + 1]!) : undefined;
+
+    const rawBin = readFileSync(resolve(snapFile));
+    const snapHex = rawBin.toString("hex");
+    const eng = await loadExocompEngine(mode);
+    const env = eng.resumeJs(snapHex, resultsJson, fuel, maxMem);
+    eng.close();
+
+    let snapshotBytes = 0;
+    if (typeof env.snapshot === "string" && env.snapshot.length > 0) {
+      const bin = Buffer.from(env.snapshot, "hex");
+      snapshotBytes = bin.length;
+      if (outPath) {
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, bin);
+      }
+    }
+    if (jsonOut) {
+      console.log(JSON.stringify({ ...env, snapshotBytes, outPath }));
+    } else if (env.status === "completed") {
+      console.log(typeof env.value === "string" ? env.value : JSON.stringify(env.value));
+    } else if (env.status === "suspended") {
+      const calls = Array.isArray(env.calls) ? env.calls : [];
+      console.log(
+        `SUSPENDED (${mode}, caps: none) · ${calls.length} pending tool call(s) · ${snapshotBytes}B EXOC snapshot${outPath ? ` -> ${outPath}` : ""}`,
+      );
+    } else {
+      console.error(formatHumanError(env));
+    }
+    process.exit(env.status === "completed" || env.status === "suspended" ? 0 : 1);
   } else {
     console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);
     process.exit(2);

@@ -1,7 +1,8 @@
 /// Pure-Verin ES2023+ Map and Set slabs (SPEC Section 7.1).
 ///
 /// Preserves exact ES2015+ insertion order and SameValueZero key equality
-/// (`NaN` equals `NaN`, `-0` equals `+0`, `Smi(5)` equals `5.0`).
+/// (`NaN` equals `NaN`, `-0` equals `+0`, `Smi(5)` equals `5.0`) with lazy O(1)
+/// open-addressed hash lookup across all Maps and Sets in the isolate.
 unit collections
 
 use ../val
@@ -19,7 +20,8 @@ interface {
     mapSize: u32[]
     mapCount: int
 
-    // Shared linked entry pool (insertion-order doubly/singly linked per collection)
+    // Shared linked entry pool (insertion-order singly linked per collection)
+    entOwner: u32[]   // handle * 2 for Map, handle * 2 + 1 for Set
     entKeyHi: u32[]
     entKeyLo: u32[]
     entValHi: u32[]
@@ -27,6 +29,11 @@ interface {
     entNext: u32[]
     entState: u8[]
     entCount: int
+
+    // Lazy open-addressed hash index storing (entryIdx + 1); 0 = empty; cap is power of 2
+    hashBuckets: u32[]
+    hashCap: int
+    hashUsed: int
 
     // Set descriptors (indexed by setHandle; reuses entry pool with val=undefined)
     setHead: u32[]
@@ -74,22 +81,109 @@ impl {
     return val.isNanVal(h1, l1) && val.isNanVal(h2, l2)
   }
 
+  /// Canonical SameValueZero hash for (owner, kHi, kLo).
+  pure fn hashKey(owner: int, kHi: int, kLo: int): int {
+    ch = kHi
+    cl = kLo
+    if kHi < val.HI_PRIM {
+      f = f64.fromHalves(kLo, kHi)
+      if f != f {
+        ch = val.CANON_NAN_HI
+        cl = 0
+      } else if f == 0.0 {
+        ch = val.HI_SMI
+        cl = 0
+      } else {
+        iv = val.toInt32(f)
+        if iv + 0.0 == f {
+          ch = val.HI_SMI
+          cl = val.encodeSmiLo(iv)
+        }
+      }
+    }
+    h = owner.wrap.mul(2654435761)
+    h = h.xor(ch).wrap.mul(16777619)
+    h = h.xor(cl).wrap.mul(16777619)
+    return h
+  }
+
+  pure fn findEntry(s: CollectionSlab, owner: int, kHi: int, kLo: int): int {
+    if s.hashCap == 0 { return -1 }
+    mask = s.hashCap - 1
+    slot = hashKey(owner, kHi, kLo).and(mask)
+    while true {
+      ent = s.hashBuckets[slot]
+      if ent == 0 { return -1 }
+      eid = ent - 1
+      if s.entState[eid] == ENTRY_LIVE && s.entOwner[eid] == owner && sameValueZero(s.entKeyHi[eid], s.entKeyLo[eid], kHi, kLo) {
+        return eid
+      }
+      slot = (slot + 1).and(mask)
+    }
+    return -1
+  }
+
+  fn hashInsert(var s: CollectionSlab, eid: int, owner: int, kHi: int, kLo: int) {
+    if s.hashCap == 0 {
+      s.hashCap = 64
+      s.hashBuckets = u32[64]
+      s.hashUsed = 0
+    } else if (s.hashUsed + 1) * 5 >= s.hashCap * 3 {
+      // Count live entries to avoid unbounded growth from deletes/clears
+      live = 0
+      for i in 0..s.entCount {
+        if s.entState[i] == ENTRY_LIVE { live += 1 }
+      }
+      newCap = s.hashCap
+      if (live + 1) * 5 >= s.hashCap * 3 {
+        newCap = s.hashCap * 2
+      }
+      newBuckets = u32[newCap]
+      newMask = newCap - 1
+      newUsed = 0
+      for i in 0..s.entCount {
+        if s.entState[i] == ENTRY_LIVE {
+          sl = hashKey(s.entOwner[i], s.entKeyHi[i], s.entKeyLo[i]).and(newMask)
+          while newBuckets[sl] != 0 {
+            sl = (sl + 1).and(newMask)
+          }
+          newBuckets[sl] = i + 1
+          newUsed += 1
+        }
+      }
+      s.hashBuckets = newBuckets
+      s.hashCap = newCap
+      s.hashUsed = newUsed
+    }
+    mask = s.hashCap - 1
+    slot = hashKey(owner, kHi, kLo).and(mask)
+    while s.hashBuckets[slot] != 0 {
+      slot = (slot + 1).and(mask)
+    }
+    s.hashBuckets[slot] = eid + 1
+    s.hashUsed += 1
+  }
+
   fn CollectionSlab.new {
     return CollectionSlab {
-      mapHead: u32[](cap: 16),
-      mapTail: u32[](cap: 16),
-      mapSize: u32[](cap: 16),
+      mapHead: u32[](cap: 0),
+      mapTail: u32[](cap: 0),
+      mapSize: u32[](cap: 0),
       mapCount: 0,
-      entKeyHi: u32[](cap: 64),
-      entKeyLo: u32[](cap: 64),
-      entValHi: u32[](cap: 64),
-      entValLo: u32[](cap: 64),
-      entNext: u32[](cap: 64),
-      entState: u8[](cap: 64),
+      entOwner: u32[](cap: 0),
+      entKeyHi: u32[](cap: 0),
+      entKeyLo: u32[](cap: 0),
+      entValHi: u32[](cap: 0),
+      entValLo: u32[](cap: 0),
+      entNext: u32[](cap: 0),
+      entState: u8[](cap: 0),
       entCount: 0,
-      setHead: u32[](cap: 16),
-      setTail: u32[](cap: 16),
-      setSize: u32[](cap: 16),
+      hashBuckets: u32[](cap: 0),
+      hashCap: 0,
+      hashUsed: 0,
+      setHead: u32[](cap: 0),
+      setTail: u32[](cap: 0),
+      setSize: u32[](cap: 0),
       setCount: 0,
     }
   }
@@ -104,41 +198,30 @@ impl {
   }
 
   fn CollectionSlab.mapHas {
-    cur = self.mapHead[handle]
-    while cur != NO_IDX {
-      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
-        return true
-      }
-      cur = self.entNext[cur]
-    }
-    return false
+    return findEntry(self, handle * 2, kHi, kLo) >= 0
   }
 
   fn CollectionSlab.mapGet {
-    cur = self.mapHead[handle]
-    while cur != NO_IDX {
-      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
-        return val.mkTagged(self.entValHi[cur], self.entValLo[cur])
-      }
-      cur = self.entNext[cur]
+    eid = findEntry(self, handle * 2, kHi, kLo)
+    if eid >= 0 {
+      return val.mkTagged(self.entValHi[eid], self.entValLo[eid])
     }
     return val.mkUndefined()
   }
 
   fn CollectionSlab.mapSet {
-    cur = self.mapHead[handle]
-    while cur != NO_IDX {
-      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
-        self.entValHi[cur] = vHi
-        self.entValLo[cur] = vLo
-        return
-      }
-      cur = self.entNext[cur]
+    owner = handle * 2
+    existing = findEntry(self, owner, kHi, kLo)
+    if existing >= 0 {
+      self.entValHi[existing] = vHi
+      self.entValLo[existing] = vLo
+      return
     }
     // Canonicalize -0 key to +0 per ECMA-262
     rkHi = kHi; rkLo = kLo
     if val.isNegZero(kHi, kLo) { rkHi = val.HI_SMI; rkLo = 0 }
     eid = self.entCount
+    self.entOwner.push(owner)
     self.entKeyHi.push(rkHi)
     self.entKeyLo.push(rkLo)
     self.entValHi.push(vHi)
@@ -154,22 +237,25 @@ impl {
       self.mapTail[handle] = eid
     }
     self.mapSize[handle] = self.mapSize[handle] + 1
+    hashInsert(self, eid, owner, rkHi, rkLo)
   }
 
   fn CollectionSlab.mapDelete {
-    cur = self.mapHead[handle]
-    while cur != NO_IDX {
-      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
-        self.entState[cur] = ENTRY_DELETED
-        self.mapSize[handle] = self.mapSize[handle] - 1
-        return true
-      }
-      cur = self.entNext[cur]
+    eid = findEntry(self, handle * 2, kHi, kLo)
+    if eid >= 0 {
+      self.entState[eid] = ENTRY_DELETED
+      self.mapSize[handle] = self.mapSize[handle] - 1
+      return true
     }
     return false
   }
 
   fn CollectionSlab.mapClear {
+    cur = self.mapHead[handle]
+    while cur != NO_IDX {
+      self.entState[cur] = ENTRY_DELETED
+      cur = self.entNext[cur]
+    }
     self.mapHead[handle] = NO_IDX
     self.mapTail[handle] = NO_IDX
     self.mapSize[handle] = 0
@@ -189,27 +275,16 @@ impl {
   }
 
   fn CollectionSlab.setHas {
-    cur = self.setHead[handle]
-    while cur != NO_IDX {
-      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
-        return true
-      }
-      cur = self.entNext[cur]
-    }
-    return false
+    return findEntry(self, handle * 2 + 1, kHi, kLo) >= 0
   }
 
   fn CollectionSlab.setAdd {
-    cur = self.setHead[handle]
-    while cur != NO_IDX {
-      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
-        return
-      }
-      cur = self.entNext[cur]
-    }
+    owner = handle * 2 + 1
+    if findEntry(self, owner, kHi, kLo) >= 0 { return }
     rkHi = kHi; rkLo = kLo
     if val.isNegZero(kHi, kLo) { rkHi = val.HI_SMI; rkLo = 0 }
     eid = self.entCount
+    self.entOwner.push(owner)
     self.entKeyHi.push(rkHi)
     self.entKeyLo.push(rkLo)
     self.entValHi.push(val.HI_PRIM)
@@ -225,22 +300,25 @@ impl {
       self.setTail[handle] = eid
     }
     self.setSize[handle] = self.setSize[handle] + 1
+    hashInsert(self, eid, owner, rkHi, rkLo)
   }
 
   fn CollectionSlab.setDelete {
-    cur = self.setHead[handle]
-    while cur != NO_IDX {
-      if self.entState[cur] == ENTRY_LIVE && sameValueZero(self.entKeyHi[cur], self.entKeyLo[cur], kHi, kLo) {
-        self.entState[cur] = ENTRY_DELETED
-        self.setSize[handle] = self.setSize[handle] - 1
-        return true
-      }
-      cur = self.entNext[cur]
+    eid = findEntry(self, handle * 2 + 1, kHi, kLo)
+    if eid >= 0 {
+      self.entState[eid] = ENTRY_DELETED
+      self.setSize[handle] = self.setSize[handle] - 1
+      return true
     }
     return false
   }
 
   fn CollectionSlab.setClear {
+    cur = self.setHead[handle]
+    while cur != NO_IDX {
+      self.entState[cur] = ENTRY_DELETED
+      cur = self.entNext[cur]
+    }
     self.setHead[handle] = NO_IDX
     self.setTail[handle] = NO_IDX
     self.setSize[handle] = 0

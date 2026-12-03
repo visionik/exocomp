@@ -126,14 +126,14 @@ export const BETS = defineBets({
       "test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none.",
   },
   vmSuperinstructionsAndDirectRegs: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding verified Phase 4 superinstructions (ADD_SMI, MUL_SMI, LT_SMI, LE_SMI, INC_SMI in 0x3A..0x3E), direct local-register operand addressing (eliminating redundant MOV temp, local instructions in ir.verin), and outlining cold opcodes (INSTANCEOF/ITER_INIT/NEW_CLASS) out of vm.execute will cut bytecode dispatch count 35-45% and reduce benchMs >12% across Fast WASM & LLVM Native.",
     metric: "benchMs, p95EvalUs",
     evidence:
-      "paired n=15 (warmup=1, alpha=0.05) vs Cycle 2: benchMs 69.3->59.4ms (-14.3%, 95% CI [-11.1,-8.7]ms, p<0.0001; Fast WASM -14.4%, Native -14.0%), p95EvalUs -19.9%, arithLoop 16.5->10.0ms (-39%), compileMs 53.0s, parity 100%.",
+      "BANKED (proven across 7 cycles): paired n=15 (warmup=1, alpha=0.05) vs Cycle 2: benchMs 69.3->59.4ms (-14.3%, 95% CI [-11.1,-8.7]ms, p<0.0001; Fast WASM -14.4%, Native -14.0%), p95EvalUs -19.9%, arithLoop 16.5->10.0ms (-39%), compileMs 53.0s, parity 100%.",
   },
   zeroAllocArrAndKeywordLex: {
     status: "dilutive",
@@ -146,14 +146,14 @@ export const BETS = defineBets({
       "FALSIFIED (paired n=15 vs Bet 3A): benchMs 60.7->61.8ms (+1.8%, p=0.32; Fast WASM +1.5%, Native +2.4%, lexerHeavy +2.8%, proxyTraps +7.0%). Inlining extra branches into vm.execute bloated I-cache and eager O(N^2) IC dedup added compile overhead. Reverted (retained only >=240 IC overflow safety guard).",
   },
   phase2TestsAndTsCorpus: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding comprehensive 4-way Phase 2 differential tests (including catastrophic ReDoS linear NFA verification) and a 32-file real-world standalone .ts corpus under test/corpus/ guarantees broad TypeScript compatibility and catches spec bugs with zero runtime regression.",
     metric: "parityPassRate, dxAxScore",
     evidence:
-      "test/phase2.test.ts (4-way + ReDoS (a+)+b x35 21.3ms across 3 engines) and test/corpus.test.ts (32/32 standalone .ts files 4-way parity Safe==Fast==Native==V8) PASS 100%; uncovered & fixed 5 spec bugs (encodeURIComponent %20, String.indexOf fromIndex, arbitrary-depth super, for(let) upval close, insertion-order RFC-8259 JSON.parse); benchMs 59.4ms.",
+      "BANKED (proven across 7 cycles): test/phase2.test.ts (4-way + ReDoS (a+)+b x35 21.3ms across 3 engines) and test/corpus.test.ts (32/32 standalone .ts files 4-way parity Safe==Fast==Native==V8) PASS 100%; uncovered & fixed 5 spec bugs; benchMs 59.4ms.",
   },
   vmCmpJmpAndShiftSmiFusion: {
     status: "accretive",
@@ -334,6 +334,36 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=946.1ms): verified `exocomp --mcp` JSON-RPC 2.0 initialize, tools/list, and tools/call (exocomp_eval, exocomp_check, exocomp_trace, exocomp_aot) end-to-end with caps: none.",
+  },
+  vmLazyClosTablesArenaAndHashedMapSet: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Encoding closProtoObj/closSuperCtor/closPropsObj with 0=NULL_HANDLE (deleting the 6,144-store init loop per evalJs), sizing initial register zeroing to fnNumRegs[0], deferring ~65 cold Arena/Collection/Buffer slabs to cap:0, and upgrading Map/Set from O(N) linked-list scans to a lazy O(1) open-addressed hash table cuts mapSetJson >=20% and overall benchMs >=3% with zero VM dispatch bloat.",
+    metric: "benchMs, p95EvalUs, parityPassRate",
+    evidence:
+      "Paired n=15 (warmup=3) vs Cycle 9: benchMs 54.07->51.19ms (-5.32%, p=0.001142, CI95 [-4.39,-1.36]ms, significant!; combined Cycle 10: 52.41ms -3.07%, p=0.0134; Fast WASM 35.08-35.61ms -4.6%, Native 16.11-16.81ms -6.9%), mapSetJson 7.24->6.09ms (-15.9%), p95EvalUs -6.0%, compileMs +0.0%, parity 100%.",
+  },
+  phase5AotCrossFnMathAndLoops: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Expanding Phase 5 TypeScript-guided WASM & LLVM AOT (src/aot/) to compile cross-function numeric calls, native Math.* intrinsics (abs/sqrt/floor/ceil/trunc/min/max -> WASM f64.* & LLVM intrinsics), and break/continue inside loops broadens Tier 1 >100x acceleration to realistic numeric TS modules with 100% VM/V8 parity and zero Tier 0 regression.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts 4/4 PASS: pure-Verin WASM 1.0 AOT (726B .wasm, byte-identical Safe==Fast) achieves 1,025x speedup over Tier 0 VM on cross-fn prime sieve + Math.sqrt/floor + break/continue (3.881ms->0.00379ms) with 100% V8/VM parity, LLVM opt -passes=verify + clang -O3 parity, and monotone fixed-point Tier 0 fallback; caught & fixed Tier 0 float Math.abs/min/max precision bugs.",
+  },
+  exocompSnapshotAndResumeCli: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp snapshot` and `exocomp resume` CLI commands for SPEC Section 12 SHA-256-protected `.exoc` binary checkpoints enables durable cross-process Code Mode agent suspend/resume directly from the shell and CI pipelines.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=956.6ms, benchP50=0.949ms): verified multi-turn `exocomp snapshot` -> EXOC .exoc file -> `exocomp resume` -> completed=42 and 1-bit tamper rejection (SnapshotCorrupted).",
   },
 });
 

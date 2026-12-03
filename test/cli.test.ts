@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -255,6 +255,65 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(aotCall.result.isError, false);
     assert.equal(JSON.parse(aotCall.result.content[0].text).exported[0].name, "inc");
     mcpProc.stdin.end();
+
+    // 14. `exocomp snapshot` + `exocomp resume` SPEC 12 EXOC binary checkpoint + tamper rejection
+    const snapPath = join(dir, "agent.exoc");
+    const snapCode = `
+      const a = await tools.math.fetch(10);
+      const b = await tools.math.fetch(20);
+      return a + b;
+    `;
+    const snap1Env = JSON.parse(
+      execFileSync(process.execPath, [CLI, "snapshot", "-e", snapCode, "--out", snapPath, "--json"], { encoding: "utf8" }),
+    );
+    assert.equal(snap1Env.status, "suspended");
+    assert.equal(snap1Env.calls.length, 1);
+    assert.equal(snap1Env.calls[0].name, "math.fetch");
+    assert.ok(snap1Env.snapshotBytes > 32);
+    const rawSnap = readFileSync(snapPath);
+    assert.equal(rawSnap.subarray(0, 4).toString("ascii"), "EXOC");
+
+    // Resume turn 1 -> suspends on second tool call & writes updated checkpoint
+    const snapPath2 = join(dir, "agent2.exoc");
+    const res1Env = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [CLI, "resume", snapPath, "--results", JSON.stringify([{ id: 0, ok: true, value: 15 }]), "--out", snapPath2, "--json"],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(res1Env.status, "suspended");
+    assert.equal(res1Env.calls[0].name, "math.fetch");
+    assert.equal(res1Env.calls[0].id, 1);
+
+    // Resume turn 2 -> completes with 15 + 27 = 42!
+    const res2Env = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [CLI, "resume", snapPath2, "--results", JSON.stringify([{ id: 1, ok: true, value: 27 }]), "--json"],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(res2Env.status, "completed");
+    assert.equal(res2Env.value, 42);
+
+    // 1-bit tamper on .exoc snapshot MUST fail SHA-256 integrity check!
+    const tamperedPath = join(dir, "tampered.exoc");
+    const badBuf = Buffer.from(rawSnap);
+    badBuf[badBuf.length - 1] ^= 1;
+    writeFileSync(tamperedPath, badBuf);
+    let badOut = "";
+    let badCode = 0;
+    try {
+      execFileSync(process.execPath, [CLI, "resume", tamperedPath, "--results", "[]", "--json"], { encoding: "utf8" });
+    } catch (err: any) {
+      badCode = err.status;
+      badOut = String(err.stdout ?? "");
+    }
+    assert.equal(badCode, 1);
+    const badEnv = JSON.parse(badOut);
+    assert.equal(badEnv.status, "rejected");
+    assert.equal(badEnv.kind, "SnapshotCorrupted");
 
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);

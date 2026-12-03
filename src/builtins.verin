@@ -313,6 +313,8 @@ interface {
   pure fn jsParseInt(s: str, radixIn: int): float
   /// Parse JS parseFloat(str).
   pure fn jsParseFloat(s: str): float
+  /// Compute JS Math.min (isMax=false) or Math.max (isMax=true) over register range returning a JSVal.
+  pure fn jsMathMinMax(a: arena.Arena, regsHi: u32[], regsLo: u32[], argStart: int, argc: int, isMax: bool): val.JSVal
   /// Resolve property lookup on built-in namespace objects (Math, Object, Array, JSON, Number).
   pure fn lookupNamespaceProp(a: arena.Arena, nsHandle: int, keyHandle: int): val.JSVal
   /// Resolve method lookup on Array instance.
@@ -740,7 +742,11 @@ impl {
 
   fn jsMathUnary {
     f: float = valToFloat(a, h, l)
-    if nfId == NF_MATH_ABS { return val.mkNum(math.abs(f)) }
+    if nfId == NF_MATH_ABS {
+      if f != f { return val.mkNan() }
+      if f == 0.0 { return val.mkSmi(0) }
+      return val.mkNum(f < 0.0 ? -f : f)
+    }
     if nfId == NF_MATH_FLOOR { return val.mkNum(math.floor(f)) }
     if nfId == NF_MATH_CEIL { return val.mkNum(math.ceil(f)) }
     if nfId == NF_MATH_ROUND { return val.mkNum(math.floor(f + 0.5)) }
@@ -769,6 +775,24 @@ impl {
       return val.mkSmi(0)
     }
     return val.mkNan()
+  }
+
+  fn jsMathMinMax {
+    if argc == 0 {
+      return isMax ? val.mkTagged(val.NEG_INF_HI, 0) : val.mkTagged(val.POS_INF_HI, 0)
+    }
+    best: float = valToFloat(a, regsHi[argStart], regsLo[argStart])
+    for i in 1..argc {
+      v: float = valToFloat(a, regsHi[argStart + i], regsLo[argStart + i])
+      if v != v || best != best {
+        best = f64.fromHalves(0, val.CANON_NAN_HI)
+      } else if isMax {
+        if v > best { best = v }
+      } else {
+        if v < best { best = v }
+      }
+    }
+    return val.mkNum(best)
   }
 
   fn jsIsIntegerVal {

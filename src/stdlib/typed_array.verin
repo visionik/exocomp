@@ -113,15 +113,15 @@ impl {
 
   fn BufferSlab.new {
     return BufferSlab {
-      rawBytes: u8[](cap: 256),
-      bufOff: u32[](cap: 16),
-      bufLen: u32[](cap: 16),
+      rawBytes: u8[](cap: 0),
+      bufOff: u32[](cap: 0),
+      bufLen: u32[](cap: 0),
       bufCount: 0,
-      viewKind: u8[](cap: 16),
-      viewBufId: u32[](cap: 16),
-      viewByteOff: u32[](cap: 16),
-      viewByteLen: u32[](cap: 16),
-      viewElemLen: u32[](cap: 16),
+      viewKind: u8[](cap: 0),
+      viewBufId: u32[](cap: 0),
+      viewByteOff: u32[](cap: 0),
+      viewByteLen: u32[](cap: 0),
+      viewElemLen: u32[](cap: 0),
       viewCount: 0,
     }
   }

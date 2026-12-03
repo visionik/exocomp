@@ -336,28 +336,10 @@ impl {
         }
       }
       6 => { // min
-        if argc == 0 { resV = val.mkTagged(val.POS_INF_HI, 0) }
-        else {
-          best = builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])
-          for i in 1..argc {
-            v = builtins.valToFloat(a, regsHi[argStart + i], regsLo[argStart + i])
-            if v != v || best != best { best = f64.fromHalves(0, val.CANON_NAN_HI) }
-            else if v < best { best = v }
-          }
-          resV = val.mkNum(best)
-        }
+        resV = builtins.jsMathMinMax(a, regsHi, regsLo, argStart, argc, false)
       }
       7 => { // max
-        if argc == 0 { resV = val.mkTagged(val.NEG_INF_HI, 0) }
-        else {
-          best = builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])
-          for i in 1..argc {
-            v = builtins.valToFloat(a, regsHi[argStart + i], regsLo[argStart + i])
-            if v != v || best != best { best = f64.fromHalves(0, val.CANON_NAN_HI) }
-            else if v > best { best = v }
-          }
-          resV = val.mkNum(best)
-        }
+        resV = builtins.jsMathMinMax(a, regsHi, regsLo, argStart, argc, true)
       }
       9 => { // pow
         if argc >= 2 {
@@ -773,8 +755,9 @@ impl {
 
   fn execInstanceof(a: arena.Arena, closProtoObj: u32[], oh: int, ol: int, ch: int, cl: int): bool {
     if ch == val.HI_CLOSURE && oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
-      targetProto = cl < 2048 ? closProtoObj[cl] : arena.NULL_HANDLE
-      if targetProto != arena.NULL_HANDLE {
+      tpEnc = cl < 2048 ? closProtoObj[cl] : 0
+      if tpEnc != 0 {
+        targetProto = tpEnc - 1
         cur = a.objProto[ol]
         steps = 0
         while cur != arena.NULL_HANDLE && steps < 64 {
@@ -888,7 +871,7 @@ impl {
     } else if bx == ir.HELPER_SET_FN_PROTO {
       if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_OBJ {
         cl = regsLo[base + ra]
-        if cl < 2048 { closProtoObj[cl] = regsLo[base + ra + 1] }
+        if cl < 2048 { closProtoObj[cl] = regsLo[base + ra + 1] + 1 }
       }
     } else if bx == ir.HELPER_OBJ_INHERIT {
       if regsHi[base + ra] == val.HI_OBJ && regsHi[base + ra + 1] == val.HI_OBJ {
@@ -905,7 +888,7 @@ impl {
         supUvOff = a.closUpvalOff[supClos]
         newC = a.allocClosure(supFn, supUvCnt)
         if newC != arena.NULL_HANDLE {
-          if newC < 2048 { closProtoObj[newC] = arena.NULL_HANDLE }
+          if newC < 2048 { closProtoObj[newC] = 0 }
           dstOff = a.closUpvalOff[newC]
           for i in 0..supUvCnt {
             a.closUpvalIds[dstOff + i] = a.closUpvalIds[supUvOff + i]
@@ -922,10 +905,10 @@ impl {
       targetObj = arena.NULL_HANDLE
       if tH == val.HI_OBJ { targetObj = tL }
       else if tH == val.HI_CLOSURE && tL < 2048 {
-        if closPropsObj[tL] == arena.NULL_HANDLE {
-          closPropsObj[tL] = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+        if closPropsObj[tL] == 0 {
+          closPropsObj[tL] = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT) + 1
         }
-        targetObj = closPropsObj[tL]
+        targetObj = closPropsObj[tL] - 1
       }
       if targetObj != arena.NULL_HANDLE {
         if bx == ir.HELPER_DEFINE_GETTER {
@@ -937,12 +920,12 @@ impl {
     } else if bx == ir.HELPER_SET_SUPER_CTOR {
       if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_CLOSURE {
         cl = regsLo[base + ra]
-        if cl < 2048 { closSuperCtor[cl] = regsLo[base + ra + 1] }
+        if cl < 2048 { closSuperCtor[cl] = regsLo[base + ra + 1] + 1 }
       }
     } else if bx == ir.HELPER_GET_SUPER_CTOR {
-      sc = curClos < 2048 ? closSuperCtor[curClos] : arena.NULL_HANDLE
-      if sc != arena.NULL_HANDLE {
-        regsHi[base + ra] = val.HI_CLOSURE; regsLo[base + ra] = sc
+      scEnc = curClos < 2048 ? closSuperCtor[curClos] : 0
+      if scEnc != 0 {
+        regsHi[base + ra] = val.HI_CLOSURE; regsLo[base + ra] = scEnc - 1
       } else {
         regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
       }
@@ -1620,7 +1603,8 @@ impl {
     // 3. Allocate explicit VM operand stack, call-frame stack, iterators, and fn prototype table
     regsHi = u32[REG_STACK_CAP]
     regsLo = u32[REG_STACK_CAP]
-    for i in 0..256 {
+    initRegs = mod.fnNumRegs[0]
+    for i in 0..initRegs {
       regsHi[i] = val.HI_PRIM
       regsLo[i] = val.PRIM_UNDEFINED
     }
@@ -1684,14 +1668,10 @@ impl {
     iterCount = 0
 
     // Per-closure `.prototype`, superclass constructor, and static properties tables
+    // Encoded as (handle + 1), with 0 = NULL_HANDLE so zero-initialized slabs need no init loop!
     closProtoObj = u32[2048]
     closSuperCtor = u32[2048]
     closPropsObj = u32[2048]
-    for ci in 0..2048 {
-      closProtoObj[ci] = arena.NULL_HANDLE
-      closSuperCtor[ci] = arena.NULL_HANDLE
-      closPropsObj[ci] = arena.NULL_HANDLE
-    }
 
     // Initialize top-level script frame (fnId 0)
     rootClos = a.allocClosure(0, 0)
@@ -2463,9 +2443,9 @@ impl {
           ch = a.allocClosure(targetFn, uvCnt)
           if ch != arena.NULL_HANDLE {
             if ch < 2048 {
-              closProtoObj[ch] = arena.NULL_HANDLE
-              closSuperCtor[ch] = arena.NULL_HANDLE
-              closPropsObj[ch] = arena.NULL_HANDLE
+              closProtoObj[ch] = 0
+              closSuperCtor[ch] = 0
+              closPropsObj[ch] = 0
             }
             curClos = frClos[fp]
             curUvOff = a.closUpvalOff[curClos]
@@ -2604,15 +2584,19 @@ impl {
             }
           } else if oh == val.HI_CLOSURE {
             if val.isRomHandle(kh) && val.handleIndex(kh) == arena.ROM_STR_PROTOTYPE {
-              pr = ol < 2048 ? closProtoObj[ol] : arena.NULL_HANDLE
-              if pr == arena.NULL_HANDLE {
+              prEnc = ol < 2048 ? closProtoObj[ol] : 0
+              pr = arena.NULL_HANDLE
+              if prEnc == 0 {
                 pr = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
-                if ol < 2048 { closProtoObj[ol] = pr }
+                if ol < 2048 { closProtoObj[ol] = pr + 1 }
+              } else {
+                pr = prEnc - 1
               }
               regsHi[base + ra] = val.HI_OBJ; regsLo[base + ra] = pr
             } else {
-              cpObj = ol < 2048 ? closPropsObj[ol] : arena.NULL_HANDLE
-              if cpObj != arena.NULL_HANDLE {
+              cpEnc = ol < 2048 ? closPropsObj[ol] : 0
+              if cpEnc != 0 {
+                cpObj = cpEnc - 1
                 ai = a.findAccessor(cpObj, kh)
                 if ai >= 0 && a.accGetHi[ai] == val.HI_CLOSURE {
                   fp += 1
@@ -2685,10 +2669,13 @@ impl {
           } else if oh == val.HI_REGEX && a.strToVerin(kh) == "lastIndex" {
             a.reLastIndex[ol] = int(builtins.valToFloat(a, vh, vl))
           } else if oh == val.HI_CLOSURE && ol < 2048 {
-            cpObj = closPropsObj[ol]
-            if cpObj == arena.NULL_HANDLE {
+            cpEnc = closPropsObj[ol]
+            cpObj = arena.NULL_HANDLE
+            if cpEnc == 0 {
               cpObj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
-              closPropsObj[ol] = cpObj
+              closPropsObj[ol] = cpObj + 1
+            } else {
+              cpObj = cpEnc - 1
             }
             ai = a.findAccessor(cpObj, kh)
             if ai >= 0 && a.accSetHi[ai] == val.HI_CLOSURE {
@@ -2832,9 +2819,9 @@ impl {
             }
           } else if oh == val.HI_CLOSURE && ol < 2048 {
             ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
-            cpObj = closPropsObj[ol]
-            if cpObj != arena.NULL_HANDLE && a.hasOwnProp(cpObj, ks) {
-              pv = a.getObjPropByKey(cpObj, ks)
+            cpEnc = closPropsObj[ol]
+            if cpEnc != 0 && a.hasOwnProp(cpEnc - 1, ks) {
+              pv = a.getObjPropByKey(cpEnc - 1, ks)
               regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
             } else {
               sv = stdlib_dispatch.lookupValueProp(a, oh, ol, ks)
@@ -3135,8 +3122,8 @@ impl {
             }
             ctorObj = arena.NULL_HANDLE
             if isCtor {
-              pr = fnLo < 2048 ? closProtoObj[fnLo] : arena.NULL_HANDLE
-              if pr == arena.NULL_HANDLE { pr = val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO) }
+              prEnc = fnLo < 2048 ? closProtoObj[fnLo] : 0
+              pr = prEnc != 0 ? (prEnc - 1) : val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO)
               ctorObj = a.allocObj(pr, shape.SHAPE_ROOT)
               thisHi = val.HI_OBJ
               thisLo = ctorObj
