@@ -505,6 +505,16 @@ return u.name.toUpperCase() + ":" + u.score;`,
       });
       assert.equal(resHttp.status, 200);
       assert.equal(((await resHttp.json()) as any).value, 42);
+
+      const promRes = await fetch(`${baseUrl}/metrics`);
+      assert.equal(promRes.status, 200);
+      const promText = await promRes.text();
+      assert.match(promText, /exocomp_tier1_evals_total [1-9]/);
+      assert.match(promText, /exocomp_evals_total [1-9]/);
+      assert.match(promText, /exocomp_aot_cache_hits_total \d+/);
+      const jsonMetrics = (await (await fetch(`${baseUrl}/metrics?format=json`)).json()) as any;
+      assert.ok(jsonMetrics.tier1Evals >= 1);
+      assert.ok(jsonMetrics.requestsTotal >= 5);
     } finally {
       srvProc.kill("SIGTERM");
     }
@@ -611,6 +621,35 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(stdioLines[3].results[0].tier, 1);
     assert.equal(stdioLines[3].results[0].value, 55);
     assert.equal(stdioLines[3].results[1].value, "batch-42");
+
+    // 21. `exocomp explain` Tier 1 AOT/SIMD vs Tier 0 fallback advisor with actionable hints
+    const explainOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          CLI,
+          "explain",
+          "-e",
+          `
+            function dot(a: Float64Array, b: Float64Array, n: number): number {
+              let s: number = 0;
+              for (let i: number = 0; i < n; i++) s += a[i] * b[i];
+              return s;
+            }
+            function greet(name: string): string { return "hi " + name; }
+          `,
+          "--json",
+        ],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(explainOut.status, "completed");
+    assert.equal(explainOut.tier1Functions.length, 1);
+    assert.equal(explainOut.tier1Functions[0].name, "dot");
+    assert.equal(explainOut.tier1Functions[0].simd, true);
+    assert.equal(explainOut.tier0Fallbacks.length, 1);
+    assert.equal(explainOut.tier0Fallbacks[0].name, "greet");
+    assert.ok(explainOut.tier0Fallbacks[0].hint.length > 10);
 
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
