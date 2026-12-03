@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -180,6 +180,29 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(diffEnv.parity, true);
     assert.equal(diffEnv.exocomp.value, 10);
     assert.equal(diffEnv.v8.value, 10);
+
+    // 10. `exocomp repl` multi-turn strict-TS session & `exocomp test <dir> --diff`
+    const replOut = execFileSync(process.execPath, [CLI, "repl", "--json"], {
+      input: "const base: number = 20;\nfunction dbl(x: number): number { return x * 2; }\ndbl(base) + 2\n:reset\n1 + 1\n:quit\n",
+      encoding: "utf8",
+    });
+    const replLines = replOut.trim().split("\n");
+    assert.equal(replLines[0], "undefined");
+    assert.equal(replLines[1], "undefined");
+    assert.equal(JSON.parse(replLines[2]!).value, 42);
+    assert.equal(replLines[3], "[repl reset]");
+    assert.equal(JSON.parse(replLines[4]!).value, 2);
+
+    const tDir = join(dir, "suite");
+    mkdirSync(tDir, { recursive: true });
+    writeFileSync(join(tDir, "01-math.ts"), "const f = (n: number): number => n * n; return f(7);", "utf8");
+    writeFileSync(join(tDir, "02-str.ts"), "return ['a', 'b', 'c'].join('-').toUpperCase();", "utf8");
+    const testRunOut = execFileSync(process.execPath, [CLI, "test", tDir, "--diff", "--json"], { encoding: "utf8" });
+    const testRunEnv = JSON.parse(testRunOut);
+    assert.equal(testRunEnv.ok, true);
+    assert.equal(testRunEnv.passed, 2);
+    assert.equal(testRunEnv.total, 2);
+    assert.equal(testRunEnv.diff, true);
 
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);

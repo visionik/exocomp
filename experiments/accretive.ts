@@ -66,24 +66,24 @@ export const ECONOMICS = defineEconomics({
  */
 export const BETS = defineBets({
   vmHotpathOutlineAndSelfClos: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Eliminating per-call self-binding closure allocations on methods/named-fns, gating OP_RETURN upvalue scan on fnHasCaptured, pre-interning Proxy trap keys in ROM, and outlining sync builtins out of vm.execute will cut benchMs >40% and compileMs >15% while preserving 100% 4-way parity.",
     metric: "benchMs, p95EvalUs, compileMs",
     evidence:
-      "paired n=15 (warmup=1, alpha=0.05): benchMs 183.2->94.6ms (-48.3%, 95% CI [-95.7,-81.4]ms, p<0.0001; Fast WASM -49.8%, Native -44.8%), p95EvalUs -70.2%, proxyTraps 104.5->12.4ms (8.4x), compileMs 65.4->54.8s (-16.2%), parity 100%.",
+      "BANKED (proven across 7 cycles): paired n=15 (warmup=1, alpha=0.05): benchMs 183.2->94.6ms (-48.3%, 95% CI [-95.7,-81.4]ms, p<0.0001; Fast WASM -49.8%, Native -44.8%), p95EvalUs -70.2%, proxyTraps 104.5->12.4ms (8.4x), compileMs 65.4->54.8s (-16.2%), parity 100%.",
   },
   exocompCliAndStdio: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Shipping a zero-build exocomp CLI (eval, run, check with SPEC 5.2 static tool manifest + AX error hints, and CORE-style --stdio NDJSON protocol) raises dxAxScore from 0 to >=90 with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts 7/7 checks PASS: dxAxScore 0->100/100 (eval, run, check+static tool manifest, AX hints, content-addressed cache, --stdio NDJSON), parity 100%.",
+      "BANKED (proven across 7 cycles): test/cli.test.ts PASS: dxAxScore 0->100/100 (eval, run, check+static tool manifest, AX hints, content-addressed cache, --stdio NDJSON), parity 100%.",
   },
   vmSmiFastOpsAndLazyLine: {
     status: "accretive",
@@ -254,6 +254,36 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/dist.test.ts PASS: npm run build:dist emits self-contained dist/exocomp.wasm (1003KB), dist/libexocomp.a (3538KB), dist/exocomp.h + verin_rt.h, and manifest.json; C11 FFI host binary links & runs TS natively with 0 ambient OS syscalls. Added content-addressed runner cache in test/diff-harness.ts (bypassed via noCache:true in bench.ts).",
+  },
+  vmDeepColdOutlinePhase2: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Outlining the remaining huge cold blocks out of vm.executeWithTools (the 190-line OP_RETURN callback trampoline driver handleCallbackReturn + 100-line GET_ELEM slow path + 120-line CALL unwrap/Reflect slow paths) shrinks vm.executeWithTools by ~400+ lines, cutting compileMs by >=10% and further speeding up LLVM Native & Fast WASM.",
+    metric: "benchMs, compileMs, p95EvalUs, parityPassRate",
+    evidence:
+      "Outlined handleCallbackReturn (-179 lines from OP_RETURN) and execNativeTrampoline (-370 lines from OP_CALL); -549 lines from vm.executeWithTools & -247KB LLVM IR. Paired n=15 vs Cycle 6: benchMs 58.45->55.75ms (-4.6%, p=0.0361, CI95 [-5.18,-0.20]ms; Fast WASM 40.37->38.23ms -5.3%, Native 18.07->17.53ms -3.0%, p95Us -7.8%), compileMs 55662->52906ms (-5.0%), parity 100%.",
+  },
+  simdBulkTypedArrayAndStringKernels: {
+    status: "dilutive",
+    default: false,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding dedicated Verin u8x16 SIMD bulk kernels gated on length >= 64 (simdFillU8, simdCopyU8 in src/stdlib/typed_array.verin; simdBytesEq in src/arena.verin) accelerates bulk TypedArray fill/copy and long-string equality across Safe WASM, Fast WASM, and LLVM Native AVX2 with zero regression on short JS tokens.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "REVERTED: while 4-way functional parity passed 100%, introducing u8x16 SIMD triggered Verin SIMD multiversioning clones + runtime CPUID dispatch and added a branch to arena.matchHandleSlice, regressing paired n=15 benchMs 55.75->58.56ms (+5.0%, p=0.0175; Fast +4.7%, Native +5.8%) and compileMs 52906->57210ms (+8.1%). Lesson: avoid Verin SIMD multiversioning in core VM/arena modules unless bulk workloads dominate.",
+  },
+  exocompReplAndTestCli: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp repl` (interactive strict-TS REPL with :inspect/:check/:aot/:fuel commands) and `exocomp test <dir|file> [--diff]` (zero-capability TS test runner with optional V8 parity check) elevates DX/AX ergonomics with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100, warmStartupMs=928.5ms): added interactive multi-turn strict-TS `exocomp repl` (:check/:inspect/:aot/:fuel/:reset/:quit) and `exocomp test <dir|file> [--diff] [--json]`.",
   },
 });
 
