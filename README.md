@@ -45,13 +45,14 @@ node --experimental-strip-types bin/exocomp.ts dts agent.ts --out tools.d.ts
 node --experimental-strip-types bin/exocomp.ts inspect script.ts
 node --experimental-strip-types bin/exocomp.ts trace script.ts
 
-# Phase 5 TypeScript-guided AOT compile to standalone .wasm or verified LLVM .ll
-node --experimental-strip-types bin/exocomp.ts aot kernel.ts --target wasm --out kernel.wasm
+# Phase 5 TypeScript-guided AOT compile to standalone .wasm or verified LLVM .ll (add --bench for Tier0/Tier1/V8 report)
+node --experimental-strip-types bin/exocomp.ts aot kernel.ts --target wasm --out kernel.wasm --bench
 node --experimental-strip-types bin/exocomp.ts aot kernel.ts --target llvm --out kernel.ll
 
-# Differential parity vs V8, microbenchmark, interactive REPL, test runner, and health check
+# Differential parity vs V8, microbenchmark, live watch runner, interactive REPL, test runner, and health check
 node --experimental-strip-types bin/exocomp.ts diff script.ts
 node --experimental-strip-types bin/exocomp.ts bench script.ts --iters 50
+node --experimental-strip-types bin/exocomp.ts watch script.ts --aot
 node --experimental-strip-types bin/exocomp.ts repl
 node --experimental-strip-types bin/exocomp.ts test test/corpus --diff
 node --experimental-strip-types bin/exocomp.ts doctor
@@ -86,8 +87,8 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
 - Cross-function prime sieve (`isPrime` + `Math.sqrt` + `break`/`continue`): `3.88 ms -> 0.00388 ms` (**`999x–1,785x`**, 726B `.wasm`)
 - **WASM 128-bit SIMD (`v128 f64x2`) `Float64Array`/`Float32Array`/`Int32Array` vector kernels:**
   - `dotF64(256)`: `10.8–15.1 ms -> 0.00053–0.00071 ms` (**`15,298x–23,943x` over Tier 0 VM**, 667–876B `.wasm`)
-  - Reductions (`n=4096`): `dotF64` **`1.92 µs` (`5.4x–8.3x` vs V8)**, `sumF64` **`1.64 µs` (`4.0x` vs V8)**, `dotF32` **`1.93 µs` (`4.6x` vs V8)**, `sumI32` **`1.63 µs` (`3.3x` vs V8)**
-  - Elementwise transforms (`n=4096`): `saxpyF64` **`2.02 µs` (`3.8x` vs V8)**, `saxpyF32` **`2.60 µs` (`4.3x` vs V8)**, `vecAddF64` **`2.05 µs` (`3.5x` vs V8)**, `vecScaleF32` **`1.68 µs` (`4.4x` vs V8)**
+  - Reductions (`n=4096`): `dotF64` **`1.92 µs` (`5.4x–8.3x` vs V8)**, `sumF64` **`1.64 µs` (`4.0x` vs V8)**, `dotF32` **`1.93 µs` (`4.6x` vs V8)**, `sumI32` **`1.63 µs` (`3.3x` vs V8)**, `maxBranchF64` **`1.89 µs` (`3.2x` vs V8)**, `maxI32` **`1.65 µs` (`3.0x` vs V8)**
+  - Elementwise transforms (`n=4096`): `saxpyF64` **`2.02 µs` (`3.8x` vs V8)**, `saxpyF32` **`2.60 µs` (`4.3x` vs V8)**, `vecAddF64` **`2.05 µs` (`3.5x` vs V8)**, `vecScaleF32` **`1.68 µs` (`4.4x` vs V8)**, `fillF64` **`1.16 µs` (`3.4x` vs V8)**
 - `Float32Array` ReLU+dot & `Uint8Array` XOR checksum (`reluDotF32(256)`): `6.86 ms -> 0.00353 ms` (**`1,942x`**, 435B `.wasm`)
 
 ## TypeScript Embedding SDK

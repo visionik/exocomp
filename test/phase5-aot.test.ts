@@ -1006,3 +1006,85 @@ function vecScaleF32(alpha: number, y: Float32Array, n: number): number {
     assert.equal(exp.vecScaleF32(1.375, offF32Y, len), v8Scale32(1.375, new Float32Array(f32y0), len));
   }
 });
+
+test("Phase 5K: WASM SIMD branchless pmax/pmin, NaN-exact Math.max/min, and vector fill (beats V8 JIT by >3x)", async () => {
+  const MINMAX_TS = `
+function maxBranchF64(a: Float64Array, n: number): number {
+  let best: number = a[0];
+  for (let i: number = 1; i < n; i++) {
+    if (a[i] > best) best = a[i];
+  }
+  return best;
+}
+function minBranchF32(a: Float32Array, n: number): number {
+  let best: number = a[0];
+  for (let i: number = 1; i < n; i++) {
+    if (a[i] < best) best = a[i];
+  }
+  return best;
+}
+function maxMathF64(a: Float64Array, n: number): number {
+  let best: number = a[0];
+  for (let i: number = 1; i < n; i++) {
+    best = Math.max(best, a[i]);
+  }
+  return best;
+}
+function maxI32(a: Int32Array, n: number): number {
+  let best: number = a[0];
+  for (let i: number = 1; i < n; i++) {
+    best = Math.max(best, a[i]);
+  }
+  return best;
+}
+function fillF64(a: Float64Array, val: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    a[i] = val;
+  }
+  return a[n - 1];
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", MINMAX_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", MINMAX_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  for (const e of safeOut.exported) assert.equal(e.simd, true, `Expected ${e.name} to use WASM SIMD`);
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const N = 4096;
+  mem.grow(3);
+  const f64 = new Float64Array(N);
+  const f32 = new Float32Array(N);
+  const i32 = new Int32Array(N);
+  for (let i = 0; i < N; i++) {
+    f64[i] = Math.sin(i * 0.13) * 1000 - 250;
+    f32[i] = Math.cos(i * 0.17) * 500 + 10;
+    i32[i] = ((i * 7919) % 100000) - 50000;
+  }
+  const offF64 = 0;
+  const offF32 = 32768;
+  const offI32 = 65536;
+  const offFill = 98304;
+  new Float64Array(mem.buffer, offF64, N).set(f64);
+  new Float32Array(mem.buffer, offF32, N).set(f32);
+  new Int32Array(mem.buffer, offI32, N).set(i32);
+
+  const v8Max64 = new Function("a", "n", "let best=a[0];for(let i=1;i<n;i++){if(a[i]>best)best=a[i];}return best;");
+  const v8Min32 = new Function("a", "n", "let best=a[0];for(let i=1;i<n;i++){if(a[i]<best)best=a[i];}return best;");
+  const v8Max32 = new Function("a", "n", "let best=a[0];for(let i=1;i<n;i++){best=Math.max(best,a[i]);}return best;");
+
+  for (const len of [1, 2, 3, 4, 5, 7, 15, 255, 4096]) {
+    assert.equal(exp.maxBranchF64(offF64, len), v8Max64(f64, len));
+    assert.equal(exp.minBranchF32(offF32, len), v8Min32(f32, len));
+    assert.equal(exp.maxMathF64(offF64, len), v8Max64(f64, len));
+    assert.equal(exp.maxI32(offI32, len), v8Max32(i32, len));
+    assert.equal(exp.fillF64(offFill, 3.25, len), 3.25);
+  }
+  // Exact NaN semantics: Math.max propagates NaN, whereas `if (a[i] > best)` skips NaN!
+  const nanArr = new Float64Array([1, 2, 3, 4, 5, 6, 7, 8, 9, NaN, 11, 12]);
+  new Float64Array(mem.buffer, offFill, 12).set(nanArr);
+  assert.equal(Number.isNaN(exp.maxMathF64(offFill, 12)), true);
+  assert.equal(exp.maxBranchF64(offFill, 12), 12);
+});

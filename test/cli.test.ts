@@ -493,6 +493,29 @@ return u.name.toUpperCase() + ":" + u.score;`,
       watchProc.kill("SIGTERM");
     }
 
+    // 19. `exocomp aot -e '...' --bench --json` Tier 0 vs Tier 1 WASM AOT vs V8 speedup report
+    const aotBench = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          CLI,
+          "aot",
+          "-e",
+          "function fib(n: number): number { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } return fib(16);",
+          "--bench",
+          "--iters",
+          "5",
+          "--json",
+        ],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(aotBench.status, "completed");
+    assert.equal(aotBench.hasMain, true);
+    assert.equal(aotBench.bench.value, 987);
+    assert.equal(aotBench.bench.parity, true);
+    assert.ok(aotBench.bench.speedupVsTier0 > 20, `Expected >20x Tier 1 speedup, got ${aotBench.bench.speedupVsTier0}x`);
+
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);
   } finally {
