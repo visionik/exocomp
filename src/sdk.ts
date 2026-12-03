@@ -8,7 +8,7 @@
  *   const agent = await sb.runAgent(code, { "kv.get": async (k) => 21 });
  *   sb.close();
  */
-import { loadExocompEngine, type ExocompEnvelope } from "../bin/exocomp.ts";
+import { loadExocompEngine, renderToolsDts, type ExocompEnvelope } from "../bin/exocomp.ts";
 
 export type { ExocompEnvelope };
 
@@ -87,6 +87,8 @@ export interface ExocompSandbox {
   evalBatch(scripts: string[], opts?: EvalOptions & { hybrid?: boolean }): Promise<Array<ExocompEnvelope | HybridEvalResult>>;
   stats(): SandboxStats;
   check(code: string): ExocompEnvelope;
+  /** Generate ambient `declare const tools` TypeScript declarations from SPEC 5.2 static tool discovery. */
+  dts(code: string): { status: string; tools: string[]; dts: string; kind?: string; message?: string };
   inspect(code: string): any;
   aot(code: string, target?: "wasm" | "llvm"): any;
   instantiateWasmAot(code: string): Promise<WasmAotInstance>;
@@ -113,6 +115,7 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
   let tier1Evals = 0;
   let aotCacheHits = 0;
   let cumulativeFuel = 0;
+  let closed = false;
 
   function cacheHybridPut(key: string, entry: CachedHybridEntry) {
     if (hybridCache.size >= HYBRID_CACHE_MAX) {
@@ -229,6 +232,15 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
 
     check(code: string): ExocompEnvelope {
       return eng.checkJs(code);
+    },
+
+    dts(code: string): { status: string; tools: string[]; dts: string; kind?: string; message?: string } {
+      const chk = eng.checkJs(code);
+      if (chk.status !== "completed") {
+        return { status: chk.status, tools: [], dts: "", kind: chk.kind, message: chk.message };
+      }
+      const tools = Array.isArray(chk.tools) ? chk.tools : [];
+      return { status: "completed", tools, dts: renderToolsDts(tools) };
     },
 
     inspect(code: string): any {
@@ -410,7 +422,10 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
     },
 
     close(): void {
-      eng.close();
+      if (!closed) {
+        closed = true;
+        eng.close();
+      }
     },
   };
   return sandbox;

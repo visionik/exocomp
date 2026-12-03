@@ -220,6 +220,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const docEnv = JSON.parse(docOut);
     assert.equal(docEnv.ok, true);
     assert.equal(docEnv.caps, "none");
+    assert.ok(docEnv.checks.some((c: any) => c.name === "phase5WasmSimd" && c.ok));
     assert.ok(docEnv.checks.every((c: any) => c.ok));
 
     // 12. `exocomp --mcp` JSON-RPC 2.0 MCP stdio server

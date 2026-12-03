@@ -468,7 +468,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
   eng.close();
 }
 
-function renderToolsDts(tools: string[]): string {
+export function renderToolsDts(tools: string[]): string {
   const root: Record<string, any> = {};
   for (const path of tools) {
     const segs = path.split(".").filter(Boolean);
@@ -1342,6 +1342,24 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       name: "phase5WasmAot",
       ok: aotOk,
       detail: aotOk ? `sq(7)=49 (${pAot.wasmBytes}B .wasm)` : "failed",
+    });
+
+    const pSimd = eng.aotCompileJs(
+      "function dot(a: Float64Array, b: Float64Array, n: number): number { let s: number = 0; for (let i: number = 0; i < n; i++) s += a[i] * b[i]; return s; }",
+      "wasm",
+    );
+    let simdOk = false;
+    if (pSimd.status === "completed" && pSimd.exported?.[0]?.simd === true && typeof pSimd.wasmHex === "string") {
+      const { instance } = await WebAssembly.instantiate(Buffer.from(pSimd.wasmHex, "hex"));
+      const mem = instance.exports.memory as WebAssembly.Memory;
+      new Float64Array(mem.buffer, 0, 8).set([1, 2, 3, 4, 5, 6, 7, 8]);
+      new Float64Array(mem.buffer, 64, 8).set([2, 2, 2, 2, 2, 2, 2, 2]);
+      simdOk = (instance.exports.dot as (a: number, b: number, n: number) => number)(0, 64, 8) === 72;
+    }
+    checks.push({
+      name: "phase5WasmSimd",
+      ok: simdOk,
+      detail: simdOk ? `v128 f64x2 dot(8)=72 (${pSimd.wasmBytes}B .wasm)` : "failed",
     });
 
     let clangVer = "not found";

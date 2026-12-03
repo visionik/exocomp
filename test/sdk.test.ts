@@ -155,6 +155,13 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     assert.equal(ex2.simd, true);
     assert.equal(ex2.nearest, "docB");
     assert.equal(ex2.distB, 24);
+
+    // 9. SDK `sandbox.dts()` ambient tool declaration generator + idempotent close
+    const dtsRes = sb.dts("const a = await tools.search.vector('q'); return a;");
+    assert.equal(dtsRes.status, "completed");
+    assert.deepEqual(dtsRes.tools, ["search.vector"]);
+    assert.match(dtsRes.dts, /readonly vector:/);
+    sb.close();
   } finally {
     sb.close();
   }
