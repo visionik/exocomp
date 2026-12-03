@@ -1664,3 +1664,112 @@ return acc;
   assert.equal(Number(llSumStr), expectedSum);
   assert.equal(Number(llShStr), 10);
 });
+
+test("Phase 5S: Short-Circuit &&/||, do..while (break/continue), and WASM SIMD Clamp & Scalar Bias across WASM + LLVM -O3", async () => {
+  const LOGIC_SIMD_TS = `
+function inRangeCount(a: Float64Array, lo: number, hi: number, n: number): number {
+  let c: number = 0;
+  let i: number = 0;
+  if (n <= 0) return 0;
+  do {
+    const v: number = a[i];
+    if (v >= lo && v <= hi) c++;
+    i++;
+    if (i === 5000) break;
+  } while (i < n);
+  return c;
+}
+function shortCircuitVal(a: number, b: number, c: number): number {
+  const x: number = a && b;
+  const y: number = b || c;
+  const z: number = (a > 0 && b > 0) || c > 10 ? 100 : -1;
+  return x + y + z;
+}
+function clampF64(y: Float64Array, lo: number, hi: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] = Math.min(hi, Math.max(lo, y[i]));
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+function addBiasF32(y: Float32Array, bias: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] += bias;
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+function addBiasI32(y: Int32Array, delta: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] += delta;
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", LOGIC_SIMD_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", LOGIC_SIMD_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 5);
+  assert.equal(safeOut.exported[2].simd, true); // clampF64
+  assert.equal(safeOut.exported[3].simd, true); // addBiasF32
+  assert.equal(safeOut.exported[4].simd, true); // addBiasI32
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  mem.grow(2);
+
+  // Short-circuit &&/|| parity (including 0, -0, NaN falsiness!)
+  const v8Short = new Function("a", "b", "c", "const x=a&&b; const y=b||c; const z=(a>0&&b>0)||c>10?100:-1; return x+y+z;");
+  for (const [a, b, c] of [[0, 5, 9], [3, 0, 12], [2, 4, 1], [-0, 7, 3], [NaN, 5, 2]]) {
+    const got = exp.shortCircuitVal(a, b, c);
+    const want = v8Short(a, b, c);
+    if (Number.isNaN(want)) assert.ok(Number.isNaN(got));
+    else assert.equal(got, want, `shortCircuitVal(${a},${b},${c}) mismatch`);
+  }
+
+  // do..while + && range count + SIMD clamp + bias parity
+  const N = 4096;
+  const off64 = 0, off32 = 32768, offI32 = 65536;
+  const f64 = new Float64Array(mem.buffer, off64, N);
+  const f32 = new Float32Array(mem.buffer, off32, N);
+  const i32 = new Int32Array(mem.buffer, offI32, N);
+  for (let i = 0; i < N; i++) {
+    f64[i] = (i % 21) - 10;
+    f32[i] = (i % 13) * 0.25 - 1.5;
+    i32[i] = i === 0 ? 2147483640 : ((i * 17) | 0);
+  }
+  let wantCnt = 0;
+  for (let i = 0; i < N; i++) if (f64[i] >= -3 && f64[i] <= 4) wantCnt++;
+  assert.equal(exp.inRangeCount(off64, -3, 4, N), wantCnt);
+
+  f64[5] = NaN;
+  exp.clampF64(off64, -2.5, 3.5, N);
+  assert.equal(f64[0], -2.5);
+  assert.ok(Number.isNaN(f64[5])); // Math.min/max propagates NaN!
+  assert.equal(f64[20], 3.5);
+
+  exp.addBiasF32(off32, 0.75, N);
+  assert.equal(f32[0], Math.fround(-1.5 + 0.75));
+  assert.equal(f32[N - 1], Math.fround(((N - 1) % 13) * 0.25 - 1.5 + 0.75));
+
+  exp.addBiasI32(offI32, 10, N);
+  assert.equal(i32[0], (2147483640 + 10) | 0); // exact 32-bit wraparound!
+  assert.equal(i32[N - 1], (((N - 1) * 17 + 10) | 0));
+
+  // LLVM IR verification + clang -O3 native execution parity for do..while + &&/||
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", LOGIC_SIMD_TS, "llvm")));
+  const llPath = join(tmpDir, "c26_logic.ll");
+  const drvPath = join(tmpDir, "c26_logic.c");
+  const binPath = join(tmpDir, "c26_logic.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(
+    drvPath,
+    `#include <stdio.h>\nextern double exo_aot_shortCircuitVal(double,double,double);\nint main(void){printf("%.0f %.0f\\n",exo_aot_shortCircuitVal(0.0,5.0,9.0),exo_aot_shortCircuitVal(3.0,0.0,12.0));return 0;}\n`,
+    "utf8",
+  );
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  const [r1, r2] = execFileSync(binPath, { encoding: "utf8" }).trim().split(" ").map(Number);
+  assert.equal(r1, v8Short(0, 5, 9));
+  assert.equal(r2, v8Short(3, 0, 12));
+});

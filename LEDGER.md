@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 15 | `true` |
-| **Banked** (folded into core) | 40 | core |
+| **Banked** (folded into core) | 42 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 11 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5WasmSimdAiEmbeddingL2DistReluAndVecSub` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5L, 12/12 PASS): WASM v128 SIMD (1,111B .wasm, Safe==Fast byte-identical, exact NaN preservation on ReLU verified) runs 1536-d AI embedding l2DistF32(1536)=0.939us (8.26x FASTER than V8 JIT 7.756us — >1M ops/sec!), reluF32(4096)=1.637us (3.32x FASTER than V8 5.441us), vecSubF64(4096)=2.026us (3.50x FASTER than V8 7.088us); zero edits to Tier 0 VM/arena/IR. |
-| `exocompStdioHybridDtsAndSdkWasmMemAlloc` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `--stdio` NDJSON `eval_hybrid` (Tier 1 + aotCacheHit=true) & `dts` ops and 16-byte-aligned auto-growing `allocFloat32`/`allocFloat64`/`resetAlloc` on `WasmAotInstance`. |
 | `phase5WasmSimdUint8Byte32Kernels` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5M, 13/13 PASS): 32B/iter WASM v128 SIMD (896B .wasm, Safe==Fast byte-identical, all 11 edge lengths 0..16384 verified) runs 16KB xorMaskU8=0.698us (54.82x FASTER than V8 JIT 38.27us, 23.5 GB/s!), fillU8=0.479us (43.47x FASTER than V8 20.82us, 34.2 GB/s!), sumU8=1.175us (16.85x FASTER than V8 19.80us, 13.9 GB/s!); zero edits to Tier 0 VM/arena/IR. |
 | `exocompRunnableExamplesAndStdioBatch` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified both runnable examples under examples/ end-to-end (parallel Promise.all Code Mode agent + 1536-d WASM SIMD vector search) and `--stdio` `batch` op with hybrid Tier 1 AOT. |
 | `phase5WasmSimdU8CountEqCopyAndXorBuf` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5N, 14/14 PASS): 32B/iter WASM v128 SIMD (966B .wasm, Safe==Fast byte-identical, all 11 edge lengths 0..16384 & out-of-range targets -1/256/10.5/NaN verified exact) runs 16KB countByte=1.140us (31.49x FASTER than V8 JIT 35.90us, 14.4 GB/s!), copyU8=0.759us (28.33x FASTER than V8 21.50us, 21.6 GB/s!), xorBufU8=0.767us (36.08x FASTER than V8 27.67us, 21.4 GB/s!); zero edits to Tier 0 VM/arena/IR. |
@@ -43,8 +41,10 @@
 | `exocompExplainCliAndServerMetrics` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp explain` reporting Tier 1 SIMD vs Tier 0 fallback with actionable hints and `exocomp serve` `GET /metrics` in both Prometheus text and `?format=json` formats. |
 | `phase5AotModuleNumericConstsAndMathConstants` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5R, 18/18 PASS): top-level `const` globals (TDZ-sound, local-shadow safe) & all 8 IEEE-754 `Math.*` constants inline to zero-overhead immediates across WASM AOT, 128-bit SIMD (`countLines` with `const NEWLINE = 10`, `fillPi` with `Math.PI`), `__exo_main()`, and LLVM `-O3` (`opt -passes=verify` + clang native 0-ULP bit-exact match vs V8); `area(1..4000)` with `const SCALE = 0.25` + `Math.PI` speeds up 27.044ms -> 0.01734ms (**1,559x** over Tier 0 VM). |
 | `expandedTsCorpus50RealWorldPrograms` | parityPassRate, dxAxScore | test/corpus.test.ts PASS: 50/50 standalone .ts programs 100% 4-way parity (Safe WASM == Fast WASM == LLVM Native == Node.js V8). New corpus files #44/#45/#46/#49 caught & led to fixing TypeScript chained non-null assertions (`arr[i]!.push(v)`, `map.get(k)!.format()`) in `parseCallAndMemberTail` in src/parser.verin (3-line fix), and corpus #41 exposed a >1,000ms `String.prototype.split(RegExp)` bottleneck queued for Cycle 26. |
+| `phase5AotDoWhileLogicalOpsAndWasmSimdClampBias` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5S, 19/19 PASS): short-circuit `&&`/`\|\|` (exact ECMA-262 ToBoolean handling -0.0 & NaN) & `do..while` (break/continue) verified across WASM AOT (Safe==Fast byte-identical) & LLVM `-O3` (`opt -passes=verify` + clang native). WASM v128 SIMD (1,191B .wasm, n=15 medians vs V8 JIT at n=4096): addBiasI32=0.649us (**16.67x** vs V8 10.826us, 25.2 GB/s), addBiasF64=2.071us (4.65x vs V8 9.626us, 15.8 GB/s), addBiasF32=4.944us (2.43x vs V8 11.991us), clampF64=6.691us (2.27x vs V8 15.194us, exact NaN propagation); zero edits to Tier 0 VM/arena/IR. |
+| `exocompC11EmbedExampleAndPackageExports` | dxAxScore, parityPassRate | test/dist.test.ts PASS: `examples/embed.c` compiles, links cleanly against `dist/libexocomp.a` + `dist/exocomp.h` with 0 ambient OS syscalls, and verifies TS eval (`value=55`), compile-time `eval()` rejection, and Phase 5 WASM AOT from C11; `package.json` exports `.` and `./cli` plus `exocomp:doctor`/`exocomp:examples`. |
 
-## Banked (Permanent Core) (40)
+## Banked (Permanent Core) (42)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -88,6 +88,8 @@
 | `exocompSdkBatchStatsAndCliWatch` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): sandbox.evalBatch(), sandbox.stats(), and live `exocomp watch` runner verified across test/sdk.test.ts and test/cli.test.ts. |
 | `phase5WasmSimdMaxMinAndFillKernels` | benchMs, parityPassRate | BANKED (proven across 7 cycles): WASM SIMD maxBranchF64 3.22x / maxI32 3.02x / fillF64 3.37x vs V8 with NaN-exact parity. |
 | `exocompAotBenchCliAndHelpRefresh` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `exocomp aot --bench` Tier 0 vs Tier 1 vs V8 report & refreshed CLI help verified in test/cli.test.ts. |
+| `phase5WasmSimdAiEmbeddingL2DistReluAndVecSub` | benchMs, parityPassRate | BANKED (proven across 7 cycles): WASM SIMD l2DistF32(1536) 8.26x vs V8 (>1M ops/sec), reluF32 3.32x, vecSubF64 3.50x. |
+| `exocompStdioHybridDtsAndSdkWasmMemAlloc` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `--stdio` eval_hybrid/dts & auto-growing TypedArray allocators verified in test/sdk.test.ts and test/cli.test.ts. |
 
 ## Open Bets (Opt-in) (0)
 

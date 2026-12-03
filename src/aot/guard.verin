@@ -330,6 +330,10 @@ impl {
       if !isSupportedBinOp(a) { return false }
       return checkExpr(ast, tbl, b, vars, vTypes, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
     }
+    if (k == parser.NK_LOGICAL) {
+      if (a != lexer.TK_AND && a != lexer.TK_OR) { return false }
+      return checkExpr(ast, tbl, b, vars, vTypes, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
+    }
     if k == parser.NK_COND {
       return checkExpr(ast, tbl, a, vars, vTypes, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, depth + 1)
     }
@@ -416,6 +420,9 @@ impl {
     }
     if k == parser.NK_WHILE {
       return checkExpr(ast, tbl, a, vars, vTypes, depth + 1) && checkStmt(ast, tbl, b, vars, vTypes, loopDepth + 1, depth + 1)
+    }
+    if (k == parser.NK_DO_WHILE) {
+      return checkStmt(ast, tbl, a, vars, vTypes, loopDepth + 1, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, depth + 1)
     }
     if k == parser.NK_FOR {
       if a != parser.NO_NODE {
@@ -655,6 +662,9 @@ impl {
     if k == parser.NK_COND {
       return isNumericValueExpr(ast, ast.b[nodeId]) && isNumericValueExpr(ast, ast.c[nodeId])
     }
+    if (k == parser.NK_LOGICAL) {
+      return isNumericValueExpr(ast, ast.b[nodeId]) && isNumericValueExpr(ast, ast.c[nodeId])
+    }
     return true
   }
 
@@ -676,6 +686,9 @@ impl {
     }
     if k == parser.NK_WHILE {
       return checkMainReturnsNumeric(ast, ast.b[nodeId], depth + 1)
+    }
+    if (k == parser.NK_DO_WHILE) {
+      return checkMainReturnsNumeric(ast, ast.a[nodeId], depth + 1)
     }
     if k == parser.NK_FOR {
       return checkMainReturnsNumeric(ast, ast.d[nodeId], depth + 1)

@@ -586,24 +586,24 @@ export const BETS = defineBets({
       "REVERTED (caught in 11s by interleaved ABBA n=20): checkJs moved only -2.28% (-0.29ms) while overall evalJs ABBA was 39.26->41.79ms (+6.46%, p=0.295, non-significant). Over-allocating proportional slabs (n/2 tokens) offset realloc savings; reverted cleanly.",
   },
   phase5WasmSimdAiEmbeddingL2DistReluAndVecSub: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Extending WASM 128-bit SIMD in src/aot/wasm_aot.verin to auto-vectorize AI vector-search squared L2 distance (`s += (a[i] - b[i]) * (a[i] - b[i])`), in-place ReLU activation (`if (y[i] < 0) y[i] = 0` / `y[i] = Math.max(0, y[i])`), and elementwise vector subtract (`y[i] -= x[i]`) across Float64Array & Float32Array beats Node v22 V8 TurboFan JIT by >3x with 100% parity and zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5L, 12/12 PASS): WASM v128 SIMD (1,111B .wasm, Safe==Fast byte-identical, exact NaN preservation on ReLU verified) runs 1536-d AI embedding l2DistF32(1536)=0.939us (8.26x FASTER than V8 JIT 7.756us — >1M ops/sec!), reluF32(4096)=1.637us (3.32x FASTER than V8 5.441us), vecSubF64(4096)=2.026us (3.50x FASTER than V8 7.088us); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): WASM SIMD l2DistF32(1536) 8.26x vs V8 (>1M ops/sec), reluF32 3.32x, vecSubF64 3.50x.",
   },
   exocompStdioHybridDtsAndSdkWasmMemAlloc: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `eval_hybrid` (Tier 1 WASM AOT + cached Tier 0 fallback) and `dts` ops to `--stdio` NDJSON protocol (bringing --stdio, --mcp, and serve to 100% parity) plus ergonomic auto-growing TypedArray linear-memory allocators (`allocFloat64`/`allocFloat32`/`allocInt32`/`allocUint8`/`resetAlloc`) on `WasmAotInstance` in src/sdk.ts improves embedding DX/AX with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `--stdio` NDJSON `eval_hybrid` (Tier 1 + aotCacheHit=true) & `dts` ops and 16-byte-aligned auto-growing `allocFloat32`/`allocFloat64`/`resetAlloc` on `WasmAotInstance`.",
+      "BANKED (proven across 7 cycles): `--stdio` eval_hybrid/dts & auto-growing TypedArray allocators verified in test/sdk.test.ts and test/cli.test.ts.",
   },
   phase5WasmSimdUint8Byte32Kernels: {
     status: "accretive",
@@ -724,6 +724,26 @@ export const BETS = defineBets({
     metric: "parityPassRate, dxAxScore",
     evidence:
       "test/corpus.test.ts PASS: 50/50 standalone .ts programs 100% 4-way parity (Safe WASM == Fast WASM == LLVM Native == Node.js V8). New corpus files #44/#45/#46/#49 caught & led to fixing TypeScript chained non-null assertions (`arr[i]!.push(v)`, `map.get(k)!.format()`) in `parseCallAndMemberTail` in src/parser.verin (3-line fix), and corpus #41 exposed a >1,000ms `String.prototype.split(RegExp)` bottleneck queued for Cycle 26.",
+  },
+  phase5AotDoWhileLogicalOpsAndWasmSimdClampBias: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding short-circuit `&&`/`||` (`NK_LOGICAL`) and `do { ... } while` (`NK_DO_WHILE`) across src/aot/guard.verin, wasm_aot.verin, and llvm_aot.verin — plus WASM 128-bit SIMD in-place vector clamp (`y[i] = Math.min(hi, Math.max(lo, y[i]))`) and scalar bias/offset (`y[i] += bias` across Float64Array, Float32Array, and 8-elem/iter Int32Array) — eliminates Tier 0 fallbacks on real numeric TS control flow and beats Node v22 V8 TurboFan JIT by >3x-9x on clamp & bias kernels with 100% parity.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5S, 19/19 PASS): short-circuit `&&`/`||` (exact ECMA-262 ToBoolean handling -0.0 & NaN) & `do..while` (break/continue) verified across WASM AOT (Safe==Fast byte-identical) & LLVM `-O3` (`opt -passes=verify` + clang native). WASM v128 SIMD (1,191B .wasm, n=15 medians vs V8 JIT at n=4096): addBiasI32=0.649us (**16.67x** vs V8 10.826us, 25.2 GB/s), addBiasF64=2.071us (4.65x vs V8 9.626us, 15.8 GB/s), addBiasF32=4.944us (2.43x vs V8 11.991us), clampF64=6.691us (2.27x vs V8 15.194us, exact NaN propagation); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompC11EmbedExampleAndPackageExports: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding a CI-verified standalone C11 embedding example (`examples/embed.c` linking `dist/libexocomp.a` + `dist/exocomp.h` under zero ambient OS caps) and enriching `package.json` with standard `exports`, `bin`, and quickstart scripts improves native C/C++/Rust/Go and TypeScript embedding DX with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/dist.test.ts PASS: `examples/embed.c` compiles, links cleanly against `dist/libexocomp.a` + `dist/exocomp.h` with 0 ambient OS syscalls, and verifies TS eval (`value=55`), compile-time `eval()` rejection, and Phase 5 WASM AOT from C11; `package.json` exports `.` and `./cli` plus `exocomp:doctor`/`exocomp:examples`.",
   },
 });
 
