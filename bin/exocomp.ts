@@ -192,7 +192,7 @@ function printHelp() {
 Usage:
   exocomp eval '<code>' [options]          Evaluate TypeScript or JavaScript directly
   exocomp run <file.ts> [options]          Execute a .ts or .js file directly
-  exocomp check <file.ts> [--json]         Static syntax, security, verifier & tool manifest check
+  exocomp check <file.ts|dir> [--json]     Static syntax, security, verifier & tool manifest check (file or dir)
   exocomp inspect <file.ts|-e 'code'>      Inspect verified bytecode, Type Sidecar & tool manifest
   exocomp bench <file.ts|-e 'code'>        Run warmup + N-iter microbenchmark (--compare-v8 for V8/AOT)
   exocomp aot <file.ts|-e 'code'>          Phase 5 TS-guided AOT compile to .wasm/.ll (--bench for speedup)
@@ -261,8 +261,18 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
   const eng = await loadExocompEngine(mode);
   const evalHybrid = createHybridEvaluator(eng);
   let evals = 0;
+  let tier0Evals = 0;
+  let tier1Evals = 0;
+  let aotCacheHits = 0;
   let totalFuel = 0;
   let nextSessionId = 1;
+  const recordStdioEval = (env: any) => {
+    evals += 1;
+    if (env?.tier === 1) tier1Evals += 1;
+    else tier0Evals += 1;
+    if (env?.aotCacheHit) aotCacheHits += 1;
+    totalFuel += env?.fuelUsed ?? 0;
+  };
   const sessions = new Map<string, { snapshot: string; fuel: number; maxMem: number }>();
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -300,8 +310,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
       const t0 = performance.now();
       const env = eng.evalJs(code, fuel, maxMem);
       const dt = performance.now() - t0;
-      evals += 1;
-      totalFuel += env.fuelUsed ?? 0;
+      recordStdioEval(env);
       process.stdout.write(
         JSON.stringify({ id, ok: env.status === "completed", envelope: env, elapsedMs: Number(dt.toFixed(3)) }) + "\n",
       );
@@ -312,8 +321,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
       const t0 = performance.now();
       const env = await evalHybrid(code, fuel, maxMem);
       const dt = performance.now() - t0;
-      evals += 1;
-      totalFuel += env.fuelUsed ?? 0;
+      recordStdioEval(env);
       process.stdout.write(
         JSON.stringify({ id, ok: env.status === "completed", envelope: env, elapsedMs: Number(dt.toFixed(3)) }) + "\n",
       );
@@ -327,8 +335,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
       let allOk = true;
       for (const s of scripts) {
         const env = hybrid ? await evalHybrid(s, fuel, maxMem) : eng.evalJs(s, fuel, maxMem);
-        evals += 1;
-        totalFuel += env.fuelUsed ?? 0;
+        recordStdioEval(env);
         if (env.status !== "completed") allOk = false;
         results.push(env);
       }
@@ -457,6 +464,9 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
           id,
           ok: true,
           evals,
+          tier0Evals,
+          tier1Evals,
+          aotCacheHits,
           totalFuel,
           activeSessions: sessions.size,
           wasmBytes: eng.wasmBytes,
@@ -950,11 +960,60 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
   } else if (cmd === "check") {
     const file = args[1];
     if (!file) {
-      console.error("Error: missing file path. Usage: exocomp check <file.ts>");
+      console.error("Error: missing file or directory path. Usage: exocomp check <file.ts|dir> [--json]");
       process.exit(2);
     }
-    const code = readFileSync(resolve(file), "utf8");
+    const absTarget = resolve(file);
+    const st = statSync(absTarget);
     const eng = await loadExocompEngine(mode);
+    if (st.isDirectory()) {
+      const files = readdirSync(absTarget)
+        .filter((f) => f.endsWith(".ts") || f.endsWith(".js"))
+        .sort()
+        .map((f) => join(absTarget, f));
+      const allTools = new Set<string>();
+      const results: Array<{ file: string; ok: boolean; status: string; tools: string[]; kind?: string; message?: string; hint?: string }> = [];
+      let passed = 0;
+      for (const f of files) {
+        const env = eng.checkJs(readFileSync(f, "utf8"));
+        const ok = env.status === "completed";
+        if (ok) passed += 1;
+        const tools = Array.isArray(env.tools) ? env.tools : [];
+        for (const t of tools) allTools.add(t);
+        results.push({
+          file: f,
+          ok,
+          status: env.status,
+          tools,
+          ...(ok ? {} : { kind: env.kind, message: env.message, hint: env.hint }),
+        });
+      }
+      eng.close();
+      const mergedTools = Array.from(allTools).sort();
+      const report = {
+        status: passed === files.length ? "completed" : "rejected",
+        ok: passed === files.length,
+        passed,
+        failed: files.length - passed,
+        total: files.length,
+        tools: mergedTools,
+        results,
+      };
+      if (jsonOut) {
+        console.log(JSON.stringify(report));
+      } else {
+        for (const r of results) {
+          console.log(
+            r.ok
+              ? `OK ${r.file} (tools: [${r.tools.join(", ") || "none"}])`
+              : `FAIL ${r.file} [${r.kind ?? r.status}]: ${r.message ?? ""}`,
+          );
+        }
+        console.log(`\nEXOCOMP CHECK: ${passed}/${files.length} verified · manifest=[${mergedTools.join(", ") || "none"}]`);
+      }
+      process.exit(report.ok ? 0 : 1);
+    }
+    const code = readFileSync(absTarget, "utf8");
     const env = eng.checkJs(code);
     eng.close();
     if (jsonOut) {

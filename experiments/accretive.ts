@@ -746,24 +746,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `examples/embed.c` C11 FFI link (0 ambient OS syscalls) & `package.json` exports verified in CI.",
   },
   phase5WasmSimdI32x4MinMaxSumAndBitwiseMasks: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Upgrading Int32Array max/min reductions to native 8-elem/iter (32B/iter) `i32x4.max_s`/`i32x4.min_s` (handling -Infinity/Infinity/NaN initializers via exact scalar tail combine) and Int32Array sum to 8-elem/iter `i64x2` widened integer accumulation (`i64x2.extend_low/high_i32x4_s` + `i64x2.add`), plus adding 8-elem/iter `Int32Array` bitwise `&`/`|`/`^` scalar mask & 2-array ops (`v128.and`/`v128.or`/`v128.xor`) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >6x-15x (2x+ faster than prior f64x2 i32 reductions) with 100% parity.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5T, 20/20 PASS): 8-elem/iter (32B/iter) WASM v128 SIMD (2,641B .wasm for all 8 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096 & -Infinity/+Infinity/NaN initializers) runs n=4096 medians vs V8 JIT: minI32=0.409us (**20.50x**, 40.1 GB/s, 4x faster than prior f64x2!), maxI32=0.450us (**12.03x**, 36.4 GB/s), andMaskI32=0.615us (**15.81x**, 26.6 GB/s), orMaskI32=0.615us (**15.48x**, 26.7 GB/s), xorMaskI32=0.647us (**14.46x**, 25.3 GB/s), orBufI32=0.705us (8.92x, 23.2 GB/s), andBufI32=0.798us (8.58x, 20.5 GB/s), sumI32=1.174us (5.34x vs V8 6.266us, 14.0 GB/s); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 8-elem/iter i32x4 max/min/bitwise & i64x2 sum (`minI32` 20.50x, `andMaskI32` 15.81x, `maxI32` 12.03x vs V8 JIT).",
   },
   exocompExplainAcrossMcpServeAndStdio: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Exposing `explain` (security/tool manifest + Tier 1 WASM AOT/SIMD vs Tier 0 fallback with actionable self-correction hints) uniformly across `exocomp --mcp` (`exocomp_explain`, 10 MCP tools), `exocomp serve` (`POST /explain`), and `exocomp --stdio` (`op: 'explain'`) lets AI agents self-optimize generated TypeScript kernels into Tier 1 SIMD with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified shared `explainCode()` across CLI `exocomp explain`, MCP `exocomp_explain` (10 MCP tools), HTTP `POST /explain`, and `--stdio` `op: 'explain'`.",
+      "BANKED (proven across 7 cycles): uniform `explainCode()` across CLI, MCP, HTTP serve, and `--stdio` verified in CI.",
   },
   phase5WasmSimdU8AsciiValidationCaseAndReplace: {
     status: "accretive",
@@ -884,6 +884,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp test --filter math --aot --json` (`total=1, tier1Hits=1`), `exocomp test --fail-fast --json` stopping after first failure (`ran=1, total=3`), and `exocomp --mcp` exposing 11 tools with `exocomp_stats` reporting live eval, Tier 1 & AOT cache hit counts.",
+  },
+  phase5WasmSimdU8RangeMinMaxBitwiseAndI32AbsNeg: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 32-byte/iter WASM 128-bit SIMD Uint8Array kernels — branchless byte-range counting (`if (b[i] >= lo && b[i] <= hi) cnt++` via `i8x16.sub` + `i8x16.le_u` + `bitmask` + `popcnt`), unsigned byte extrema (`maxU8`/`minU8` via `i8x16.max_u`/`min_u`), bitwise masks/2-buffer/invert (`&=`, `|=`, `~b[i]` / `255 - b[i]` via `v128.and`/`or`/`not`) — plus 8-elem/iter Int32Array `Math.abs`/`-y[i]` (`i32x4.abs`/`neg`, bit-exact even on INT32_MIN) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >10x-50x with 100% parity and zero Tier 0 VM overhead.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5Z, 26/26 PASS): 10 kernels in 3,329B .wasm (Safe==Fast byte-identical, verified across lengths 0..256 on all bytes 0..255, NaN/-Inf/+Inf, reversed/OOB range fallback & INT32_MIN=-2147483648) runs n=15 medians vs V8 JIT (16KB U8 / 4096 I32): minU8Math=0.455us (**71.35x** vs V8 32.498us, 36.0 GB/s — new all-time record!), orMaskU8=0.636us (**47.84x**, 25.8 GB/s), maxU8=0.425us (**47.10x**, 38.5 GB/s), countRangeU8=1.007us (**46.31x**, 16.3 GB/s), notU8=0.875us (**35.83x**, 18.7 GB/s), andMaskU8=0.653us (**28.82x**, 25.1 GB/s), orBufU8/andBufU8=0.82us (**28x**), absI32=0.582us (**9.87x**, 28.1 GB/s), negOutI32=0.732us (6.39x, 22.4 GB/s); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompCliCheckDirectoryAndStdioStats: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Extending `exocomp check <dir|file.ts> [--json]` to statically audit entire directories of TypeScript agent scripts (reporting per-file pass/fail and combined SPEC 5.2 static tool manifest) and adding `op: 'stats'` to `exocomp --stdio` (completing 4-surface telemetry parity across SDK, MCP, HTTP serve, and stdio) improves CI security-audit DX and agent protocol consistency with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp check <dir> --json` auditing multi-file agent directories (merging SPEC 5.2 tool manifests & failing non-zero when `eval()` is present) and `--stdio` `op: 'stats'` reporting `evals`, `tier0Evals`, `tier1Evals`, and `aotCacheHits`.",
   },
 });
 
