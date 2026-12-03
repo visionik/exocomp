@@ -3389,3 +3389,94 @@ return dotArr(a, b, a.length);
     assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
   }
 });
+
+test("Phase 5AH: Zero-Annotation Call-Site TypedArray Parameter Inference (Direct + Nested Helpers -> 128-bit SIMD & LLVM -O3 + Polymorphic Guard)", async () => {
+  const MODULAR_PLAIN_JS = `
+function saxpy(y, x, alpha, n) {
+  for (let i = 0; i < n; i++) y[i] += alpha * x[i];
+  return n;
+}
+function dotInner(a, b, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += a[i] * b[i];
+  return s;
+}
+function dotOuter(a, b, n) {
+  return dotInner(a, b, n);
+}
+function xorU8(buf, mask, n) {
+  for (let i = 0; i < n; i++) buf[i] = buf[i] ^ mask;
+  let s = 0;
+  for (let i = 0; i < n; i++) s += buf[i];
+  return s;
+}
+const N = 4096;
+const x = new Float32Array(N);
+const y = new Float32Array(N);
+const b = new Uint8Array(1024);
+for (let i = 0; i < x.length; i++) x[i] = 1.5;
+for (let i = 0; i < y.length; i++) y[i] = 2.0;
+for (let i = 0; i < b.length; i++) b[i] = 171;
+saxpy(y, x, 3.0, x.length);
+return dotOuter(x, y, x.length) + xorU8(b, 90, b.length);
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", MODULAR_PLAIN_JS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", MODULAR_PLAIN_JS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.equal(safeOut.mainSimd, true);
+  assert.equal(safeOut.usesMemory, true);
+  assert.deepEqual(
+    safeOut.exported.map((e: any) => [e.name, e.usesMemory, e.simd]),
+    [
+      ["saxpy", true, true],
+      ["dotInner", true, true],
+      ["dotOuter", true, false],
+      ["xorU8", true, true],
+    ],
+  );
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const wMain = (instance.exports as Record<string, () => number>).__exo_main;
+  const v8Res = new Function(`"use strict";\n${MODULAR_PLAIN_JS}`)();
+  assert.equal(wMain(), v8Res);
+  assert.equal(wMain(), v8Res, "repeat call must stay zero-initialized");
+
+  // LLVM IR parity (opt -passes=verify + clang -O3 native)
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", MODULAR_PLAIN_JS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  assert.equal(llOut.hasMain, true);
+  assert.equal(llOut.exported.length, 4);
+  const llPath = join(tmpDir, "c42_inf_ta.ll");
+  const drvPath = join(tmpDir, "c42_inf_ta.c");
+  const binPath = join(tmpDir, "c42_inf_ta.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void){ printf("%.6f\\n", exo_aot___exo_main()); return 0; }\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  const gotLl = Number(execFileSync(binPath, { encoding: "utf8" }).trim());
+  assert.ok(Math.abs(gotLl - v8Res) < 1e-6, `c42_inf_ta LLVM mismatch: ${gotLl} vs ${v8Res}`);
+
+  // Soundness negative guards: polymorphic TypedArray call sites MUST fall back to Tier 0!
+  const polyCases: Array<[string, string]> = [
+    [
+      "polyF32AndF64",
+      `function sum(a, n) { let s = 0; for (let i = 0; i < n; i++) s += a[i]; return s; }
+       const f32 = new Float32Array(16); const f64 = new Float64Array(16);
+       return sum(f32, 16) + sum(f64, 16);`,
+    ],
+    [
+      "polyArrAndScalar",
+      `function id(x) { return x; }
+       const a = new Int32Array(8);
+       return id(a) ? id(5) : 0;`,
+    ],
+  ];
+  for (const [label, src] of polyCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed");
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
+    assert.equal(out.exported.length, 0, `${label} MUST NOT export polymorphic helper`);
+  }
+});

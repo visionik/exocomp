@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
-import { createExocompSandbox } from "../src/sdk.ts";
+import { createExocompPool, createExocompSandbox } from "../src/sdk.ts";
 
 test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel runAgent with SPEC 5.2 capability gate", async () => {
   const sb = await createExocompSandbox({ engine: "fast" });
@@ -310,5 +310,80 @@ test("Exocomp Embedding SDK: eval, instantiateWasmAot, and multi-turn parallel r
     sb.close();
   } finally {
     sb.close();
+  }
+});
+
+test("Exocomp Isolate Pool: createExocompPool bounded concurrency, evalAll hybrid, concurrent runAgent, stats, and close", async () => {
+  const pool = await createExocompPool({ size: 2 });
+  try {
+    assert.equal(pool.size, 2);
+    assert.equal(pool.mode, "fast");
+
+    // Bounded-concurrency evalAll with hybrid Tier 1 WASM AOT (preserves exact input order)
+    const scripts = [
+      "return 10 + 1;",
+      "function sq(x) { return x * x; } return sq(9);",
+      "const xs = [1, 2, 3, 4]; return xs.reduce((a, b) => a + b, 0);",
+      "const a = new Float32Array(128); for (let i = 0; i < a.length; i++) a[i] = 2.0; let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s;",
+    ];
+    const batch = await pool.evalAll(scripts, { hybrid: true });
+    assert.deepEqual(
+      batch.map((r) => [r.status, r.value]),
+      [
+        ["completed", 11],
+        ["completed", 81],
+        ["completed", 10],
+        ["completed", 256],
+      ],
+    );
+    assert.equal((batch[1] as any).tier, 1);
+    assert.equal((batch[3] as any).tier, 1);
+
+    // 5 concurrent async runAgent tasks on a 2-worker pool -> peakConcurrency stays <= 2 & all 5 complete!
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const agentRuns = await Promise.all(
+      [1, 2, 3, 4, 5].map((id) =>
+        pool.runAgent(
+          `const v = await tools.svc.fetch(${id}); return v * 10;`,
+          {
+            "svc.fetch": async (k: number) => {
+              inFlight += 1;
+              if (inFlight > maxInFlight) maxInFlight = inFlight;
+              await new Promise((r) => setTimeout(r, 15));
+              inFlight -= 1;
+              return k + 1;
+            },
+          },
+        ),
+      ),
+    );
+    assert.deepEqual(
+      agentRuns.map((r) => [r.status, r.value]),
+      [
+        ["completed", 20],
+        ["completed", 30],
+        ["completed", 40],
+        ["completed", 50],
+        ["completed", 60],
+      ],
+    );
+    assert.equal(maxInFlight, 2, "pool must cap concurrent active workers at size=2");
+
+    const st = pool.stats();
+    assert.equal(st.size, 2);
+    assert.equal(st.busy, 0);
+    assert.equal(st.idle, 2);
+    assert.equal(st.queued, 0);
+    assert.equal(st.totalTasks, 9);
+    assert.equal(st.peakConcurrency, 2);
+    assert.ok(st.tier1Evals >= 2);
+    assert.equal(st.closed, false);
+
+    pool.close();
+    assert.equal(pool.stats().closed, true);
+    await assert.rejects(() => pool.eval("return 1;"), /closed/i);
+  } finally {
+    pool.close();
   }
 });

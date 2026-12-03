@@ -906,24 +906,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): `exocomp check <dir>` & `--stdio op: 'stats'` verified in CI.",
   },
   phase5WasmSimdI32x4ShiftsSearchCountAndEq: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 8-elem/iter (32B/iter) WASM 128-bit SIMD Int32Array kernels in src/aot/wasm_aot.verin — bitwise shifts (`<<`, `>>`, `>>>` via `i32x4.shl`/`shr_s`/`shr_u`), branchless `countEqI32` (`i32x4.eq` + `i32x4.bitmask` + `i32.popcnt`), early-exit `indexOfI32` (`i32x4.eq` + `i32x4.bitmask` + `i32.ctz`), 1-branch early-exit `arraysEqualI32` (`i32x4.eq` + `v128.and` + `i32x4.all_true`), and branchless `replaceI32` (`i32x4.eq` + `v128.bitselect`, guarded by exact i32 target check) — beats Node v22 V8 TurboFan JIT by >5x-10x with 100% parity and zero Tier 0 VM overhead.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5AA, 27/27 PASS): 7 kernels in 2,298B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on INT32_MIN/-1/shifts 0..33/non-i32 targets 1.5,NaN,2147483648,-0 & lanes 0..7) runs n=15 medians vs V8 JIT (4096 I32 / 16KB): replaceI32=0.916us (**10.46x**, 17.9 GB/s), arraysEqualI32=1.005us (**9.28x**, 16.3 GB/s), countEqI32=1.086us (**7.52x**, 15.1 GB/s), indexOfI32=0.876us (**5.53x**, 18.7 GB/s), shlI32=0.930us (**5.12x**, 17.6 GB/s), ushrI32=0.925us (**5.03x**, 17.7 GB/s), shrI32=0.982us (4.79x, 16.7 GB/s); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 7 Int32Array SIMD kernels (`replaceI32` 10.46x, `arraysEqualI32` 9.28x, `countEqI32` 7.52x vs V8) verified in Phase 5AA.",
   },
   exocompCliCompletionAndJsonVersionInfo: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `exocomp completion bash|zsh|fish` (tab-completion script generator for all CLI subcommands and flags) and `exocomp --version --json` (machine-readable build/engine/capabilities metadata) to bin/exocomp.ts improves shell ergonomics and CI/agent feature probing with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp --version --json` emitting structured runtime/caps/features/aotTargets JSON and `exocomp completion bash`, `zsh`, and `fish` generating complete shell completion scripts covering all 19 subcommands and flags.",
+      "BANKED (proven across 7 cycles): `exocomp completion bash|zsh|fish` & `--version --json` verified in CI.",
   },
   phase5WasmSimdFloatThresholdCountAndI32RangeClamp: {
     status: "accretive",
@@ -1054,6 +1054,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts (dxAxScore=100/100) & test/sdk.test.ts PASS: verified `explainCode()` exposing `hasMain`, `hasMainTier1`, `mainSimd`, `usesMemory`, `llvmHasMain` across JSON and human CLI output (`Tier 1 WASM AOT + 128-bit SIMD (__exo_main) [linear-mem]`), `evalHybrid()` repeated zero-init tier=1 parity, and refreshed README.md with verified 50+ suite / 70-program corpus / AOT+SIMD numbers.",
+  },
+  phase5AotUnannotatedTypedArrayParamInference: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding sound call-site TypedArray parameter type inference for unannotated JS helper functions in closed top-level scripts in src/aot/guard.verin (propagating monomorphic `Float64Array`/`Float32Array`/`Int32Array`/`Uint8Array` types from local `new TypedArray(N)` allocations through direct & nested helper calls while rejecting polymorphic/conflicting call sites back to Tier 0) unlocks full 128-bit WASM SIMD & LLVM `-O3` compilation for modular zero-annotation JS TypedArray scripts, beating Node v22 V8 TurboFan JIT by >5x-30x with 100% soundness.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AH, 34/34 PASS): modular zero-annotation plain JS (`saxpy`, `dotInner`, `dotOuter`, `xorU8`) compiles cleanly to byte-identical Safe==Fast 128-bit WASM SIMD (`hasMain=true`, `mainSimd=true`) & `opt -passes=verify`/`clang -O3` LLVM native matching V8 bit-for-bit, while rejecting polymorphic call sites (`polyF32AndF64`, `polyArrAndScalar`) back to Tier 0. Benchmark (n=15, warmup=3, zero annotations): `modularF32_saxpyDot4096` (1,305B .wasm) = 5.37us (**12.33x faster than Node V8 JIT** 66.18us & **116,676x vs Tier 0 VM** 626.20ms); `modularU8_xorSum16K` (882B .wasm) = 2.22us (**65.82x faster than Node V8 JIT** 146.00us & **80,199x vs Tier 0 VM** 177.88ms).",
+  },
+  exocompSdkIsolatePoolConcurrentExec: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `createExocompPool({ size, mode, defaultFuel, defaultMemBytes })` to src/sdk.ts with FIFO bounded-concurrency worker scheduling, `eval`/`evalHybrid`/`runAgent`/`evalAll`/`check`/`explain`, aggregated pool `stats()` (`size`, `busy`, `idle`, `queued`, `totalTasks`, Tier 0/1 & AOT cache metrics), and clean `close()` improves production multi-agent SDK DX/AX with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts (2/2 PASS): verified `createExocompPool({ size: 2 })` bounded concurrency (`maxInFlight === 2` across 5 concurrent async `runAgent` calls), input-order-preserving `evalAll({ hybrid: true })` (Tier 1 WASM AOT & local TypedArray SIMD), aggregated `stats()` (`totalTasks=9`, `peakConcurrency=2`, `tier1Evals>=2`), and clean `close()` rejection.",
   },
 });
 

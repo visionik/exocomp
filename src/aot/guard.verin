@@ -696,6 +696,107 @@ impl {
     return true
   }
 
+  fn collectCallArgTypes(ast: parser.AstPool, tbl: AotModTable, nodeId: int, envNames: u32[], envTypes: u8[], infState: u8[], depth: int) {
+    if (nodeId == parser.NO_NODE || depth > 32) { return }
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]
+    b = ast.b[nodeId]
+    c = ast.c[nodeId]
+    d = ast.d[nodeId]
+    if k == parser.NK_BLOCK {
+      for i in 0..b { collectCallArgTypes(ast, tbl, ast.children[a + i], envNames, envTypes, infState, depth + 1) }
+      return
+    }
+    if k == parser.NK_VAR_DECL {
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
+      return
+    }
+    if k == parser.NK_EXPR_STMT || k == parser.NK_RETURN {
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
+      return
+    }
+    if k == parser.NK_IF {
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
+      return
+    }
+    if (k == parser.NK_SWITCH) {
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
+      for i in 0..c {
+        cs = ast.children[b + i]
+        collectCallArgTypes(ast, tbl, ast.a[cs], envNames, envTypes, infState, depth + 1)
+        sOff = ast.b[cs]; sLen = ast.c[cs]
+        for j in 0..sLen { collectCallArgTypes(ast, tbl, ast.children[sOff + j], envNames, envTypes, infState, depth + 1) }
+      }
+      return
+    }
+    if k == parser.NK_WHILE || k == parser.NK_DO_WHILE {
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
+      return
+    }
+    if k == parser.NK_FOR {
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, d, envNames, envTypes, infState, depth + 1)
+      return
+    }
+    if k == parser.NK_UNARY {
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
+      return
+    }
+    if k == parser.NK_BINARY || k == parser.NK_LOGICAL || k == parser.NK_ASSIGN {
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
+      return
+    }
+    if k == parser.NK_COND {
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
+      return
+    }
+    if k == parser.NK_MEMBER {
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
+      if c == 1 { collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1) }
+      return
+    }
+    if k == parser.NK_CALL {
+      for i in 0..c {
+        collectCallArgTypes(ast, tbl, ast.children[b + i], envNames, envTypes, infState, depth + 1)
+      }
+      if a != parser.NO_NODE && ast.kind[a] == parser.NK_IDENT {
+        cid = ast.a[a]
+        if resolveSlotList(ast, envNames, cid) < 0 {
+          for r in 0..tbl.count {
+            if tbl.fnEligible[r] == 1 && tbl.fnInferred[r] == 1 && tbl.fnParams[r] == c && astNamesEq(ast, tbl.fnNameIds[r], cid) {
+              pOff = tbl.fnParamOff[r]
+              for j in 0..c {
+                argN = ast.children[b + j]
+                argTy = VT_F64
+                if argN != parser.NO_NODE && ast.kind[argN] == parser.NK_IDENT {
+                  ei = resolveSlotList(ast, envNames, ast.a[argN])
+                  if ei >= 0 { argTy = envTypes[ei] }
+                }
+                wantSt = argTy + 1
+                stIdx = pOff + j
+                curSt = infState[stIdx]
+                if curSt == 0 {
+                  infState[stIdx] = wantSt
+                } else if curSt != wantSt {
+                  infState[stIdx] = 255
+                }
+              }
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+
   fn buildModTable {
     return buildModTableForTarget(ast, false)
   }
@@ -820,6 +921,83 @@ impl {
       fnInferred: fnInferred,
     }
 
+    // Call-site TypedArray parameter inference for unannotated JS helpers in closed scripts
+    if hasTopReturn && anyInferred {
+      topArrNames = u32[](cap: 8)
+      topArrTypes = u8[](cap: 8)
+      for i in 0..rootLen {
+        stA = ast.children[rootOff + i]
+        if (ast.kind[stA] == parser.NK_VAR_DECL && ast.d[stA] == parser.NO_NODE && ast.c[stA] != parser.NO_NODE) {
+          aTy = matchNewTypedArr(ast, tbl, ast.c[stA], emptyVars)
+          if aTy >= 0 && resolveSlotList(ast, topArrNames, ast.b[stA]) < 0 {
+            topArrNames.push(ast.b[stA])
+            topArrTypes.push(aTy)
+          }
+        }
+      }
+      if topArrNames.len > 0 {
+        infState = u8[](cap: tbl.fnParamTypes.len)
+        for z in 0..tbl.fnParamTypes.len { infState.push(0) }
+        for i in 0..rootLen {
+          stA = ast.children[rootOff + i]
+          skA = ast.kind[stA]
+          if (skA == parser.NK_FUNC_DECL || skA == parser.NK_EMPTY) { continue }
+          collectCallArgTypes(ast, tbl, stA, topArrNames, topArrTypes, infState, 0)
+        }
+        // Up to 4 rounds of monotone propagation across helper-to-helper calls
+        for propRound in 0..4 {
+          propChanged = false
+          for r in 0..cnt {
+            if tbl.fnEligible[r] == 0 || tbl.fnInferred[r] == 0 { continue }
+            fnN = tbl.fnNodeIds[r]
+            pOff = ast.b[fnN]
+            pLen = ast.c[fnN]
+            tpOff = tbl.fnParamOff[r]
+            conflict = false
+            for p in 0..pLen {
+              pNode = ast.children[pOff + p]
+              if hasTypeAnnotation(ast, pNode) { continue }
+              stV = infState[tpOff + p]
+              if stV == 255 {
+                conflict = true
+              } else if stV >= 2 && stV <= 5 {
+                newTy = stV - 1
+                if tbl.fnParamTypes[tpOff + p] != newTy {
+                  tbl.fnParamTypes[tpOff + p] = newTy
+                  propChanged = true
+                }
+              }
+            }
+            if conflict {
+              tbl.fnEligible[r] = 0
+              tbl.fnInferred[r] = 0
+              propChanged = true
+            }
+          }
+          if propRound == 3 || (!propChanged && propRound > 0) { break }
+          for r in 0..cnt {
+            if tbl.fnEligible[r] == 0 { continue }
+            fnN = tbl.fnNodeIds[r]
+            pOff = ast.b[fnN]
+            pLen = ast.c[fnN]
+            tpOff = tbl.fnParamOff[r]
+            hasArrP = false
+            for p in 0..pLen {
+              if tbl.fnParamTypes[tpOff + p] != VT_F64 { hasArrP = true }
+            }
+            if !hasArrP { continue }
+            hNames = u32[](cap: pLen)
+            hTypes = u8[](cap: pLen)
+            for p in 0..pLen {
+              hNames.push(ast.a[ast.children[pOff + p]])
+              hTypes.push(tbl.fnParamTypes[tpOff + p])
+            }
+            collectCallArgTypes(ast, tbl, ast.d[fnN], hNames, hTypes, infState, 0)
+          }
+        }
+      }
+    }
+
     // Monotone fixed-point pruning
     changed = true
     rounds = 0
@@ -923,15 +1101,15 @@ impl {
       return AotFnPlan { eligible: false, reason: "anonymous function", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
     }
     fnName = ast.getName(nameId)
-    isInfRow = false
+    infRowIdx = -1
     for i in 0..tbl.count {
       if tbl.fnNodeIds[i] == fnNodeId && tbl.fnEligible[i] == 1 && tbl.fnInferred[i] == 1 {
-        isInfRow = true
+        infRowIdx = i
         break
       }
     }
     retTy = lookupNodeType(ast, fnNodeId)
-    if retTy != parser.TY_NUMBER && !(isInfRow && !hasTypeAnnotation(ast, fnNodeId)) {
+    if retTy != parser.TY_NUMBER && !(infRowIdx >= 0 && !hasTypeAnnotation(ast, fnNodeId)) {
       return AotFnPlan { eligible: false, reason: "return type is not annotated 'number'", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
     }
 
@@ -948,7 +1126,7 @@ impl {
         return AotFnPlan { eligible: false, reason: "default/rest parameters require Tier 0", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
       }
       pt = lookupParamAotType(ast, pNode)
-      if pt < 0 && isInfRow && !hasTypeAnnotation(ast, pNode) { pt = VT_F64 }
+      if pt < 0 && infRowIdx >= 0 && !hasTypeAnnotation(ast, pNode) { pt = tbl.fnParamTypes[tbl.fnParamOff[infRowIdx] + i] }
       if pt < 0 {
         return AotFnPlan { eligible: false, reason: "parameter missing 'number'|'Float64Array'|'Int32Array' Type Sidecar annotation", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
       }
