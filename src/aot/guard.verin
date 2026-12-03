@@ -27,7 +27,18 @@ interface {
   const MATH_CLZ32: int = 9
   const MATH_SIGN: int = 10
 
-  /// Module-wide table of top-level functions with fixed-point AOT eligibility.
+  // Supported exact IEEE-754 Math.* numeric constants
+  const MC_NONE: int = 0
+  const MC_PI: int = 1
+  const MC_E: int = 2
+  const MC_SQRT2: int = 3
+  const MC_SQRT1_2: int = 4
+  const MC_LN2: int = 5
+  const MC_LN10: int = 6
+  const MC_LOG2E: int = 7
+  const MC_LOG10E: int = 8
+
+  /// Module-wide table of top-level functions (fixed-point AOT eligibility) and compile-time numeric constants.
   struct AotModTable {
     fnNodeIds: u32[]
     fnNameIds: u32[]
@@ -37,6 +48,10 @@ interface {
     fnEligible: u8[]
     fnExportIdx: i32[]
     count: int
+    constNameIds: u32[]
+    constLo: i32[]
+    constHi: i32[]
+    constCount: int
   }
 
   /// AOT compilation plan for a single top-level TypeScript function.
@@ -64,6 +79,18 @@ interface {
 
   /// Match a supported `Math.<op>(...)` call (returns MATH_* or MATH_NONE).
   pure fn matchMathIntrinsic(ast: parser.AstPool, calleeNode: int, argCount: int, vars: u32[]): int
+
+  /// Match a supported `Math.<CONST>` member expression (returns MC_* or MC_NONE).
+  pure fn matchMathConst(ast: parser.AstPool, nodeId: int, vars: u32[]): int
+
+  /// Exact low 32 bits of an IEEE-754 Math.* constant.
+  pure fn mathConstLo(mc: int): int
+
+  /// Exact high 32 bits of an IEEE-754 Math.* constant.
+  pure fn mathConstHi(mc: int): int
+
+  /// Resolve a module-level `const` numeric/boolean binding by nameId, or -1 if not found.
+  pure fn resolveModConst(ast: parser.AstPool, tbl: AotModTable, nameId: int): int
 
   /// Build module-wide fixed-point AOT eligibility table for cross-function calls.
   pure fn buildModTable(ast: parser.AstPool): AotModTable
@@ -180,6 +207,57 @@ impl {
     return MATH_NONE
   }
 
+  fn matchMathConst {
+    if ast.kind[nodeId] != parser.NK_MEMBER { return MC_NONE }
+    if ast.c[nodeId] != 0 || ast.d[nodeId] != 0 { return MC_NONE }
+    objN = ast.a[nodeId]
+    if ast.kind[objN] != parser.NK_IDENT { return MC_NONE }
+    objNameId = ast.a[objN]
+    if !astNameEqStr(ast, objNameId, "Math") { return MC_NONE }
+    if resolveSlotList(ast, vars, objNameId) >= 0 { return MC_NONE }
+    propId = ast.b[nodeId]
+    if astNameEqStr(ast, propId, "PI") { return MC_PI }
+    if astNameEqStr(ast, propId, "E") { return MC_E }
+    if astNameEqStr(ast, propId, "SQRT2") { return MC_SQRT2 }
+    if astNameEqStr(ast, propId, "SQRT1_2") { return MC_SQRT1_2 }
+    if astNameEqStr(ast, propId, "LN2") { return MC_LN2 }
+    if astNameEqStr(ast, propId, "LN10") { return MC_LN10 }
+    if astNameEqStr(ast, propId, "LOG2E") { return MC_LOG2E }
+    if astNameEqStr(ast, propId, "LOG10E") { return MC_LOG10E }
+    return MC_NONE
+  }
+
+  fn mathConstLo {
+    if mc == MC_PI { return 1413754136 }
+    if mc == MC_E { return -1961601175 }
+    if mc == MC_SQRT2 { return 1719614413 }
+    if mc == MC_SQRT1_2 { return 1719614413 }
+    if mc == MC_LN2 { return -17155601 }
+    if mc == MC_LN10 { return -1145744106 }
+    if mc == MC_LOG2E { return 1697350398 }
+    if mc == MC_LOG10E { return 354870542 }
+    return 0
+  }
+
+  fn mathConstHi {
+    if mc == MC_PI { return 1074340347 }
+    if mc == MC_E { return 1074118410 }
+    if mc == MC_SQRT2 { return 1073127582 }
+    if mc == MC_SQRT1_2 { return 1072079006 }
+    if mc == MC_LN2 { return 1072049730 }
+    if mc == MC_LN10 { return 1073900465 }
+    if mc == MC_LOG2E { return 1073157447 }
+    if mc == MC_LOG10E { return 1071369083 }
+    return 0
+  }
+
+  fn resolveModConst {
+    for i in 0..tbl.constCount {
+      if astNamesEq(ast, tbl.constNameIds[i], nameId) { return i }
+    }
+    return -1
+  }
+
   pure fn isSupportedBinOp(op: int): bool {
     return op == lexer.TK_PLUS || op == lexer.TK_MINUS || op == lexer.TK_STAR || op == lexer.TK_SLASH || op == lexer.TK_PERCENT || op == lexer.TK_AMP || op == lexer.TK_PIPE || op == lexer.TK_CARET || op == lexer.TK_SHL || op == lexer.TK_SHR || op == lexer.TK_USHR || op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE || op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ
   }
@@ -232,9 +310,11 @@ impl {
     if k == parser.NK_BOOL_LIT { return true }
     if k == parser.NK_IDENT {
       sl = resolveSlotList(ast, vars, a)
-      return sl >= 0 && vTypes[sl] == VT_F64
+      if sl >= 0 { return vTypes[sl] == VT_F64 }
+      return resolveModConst(ast, tbl, a) >= 0
     }
     if k == parser.NK_MEMBER {
+      if matchMathConst(ast, nodeId, vars) != MC_NONE { return true }
       return checkTypedArrElem(ast, tbl, nodeId, vars, vTypes, depth)
     }
     if k == parser.NK_UNARY {
@@ -378,11 +458,65 @@ impl {
     fnParamTypes = u8[](cap: 32)
     fnEligible = u8[](cap: 16)
     fnExportIdx = i32[](cap: 16)
+    constNameIds = u32[](cap: 16)
+    constLo = i32[](cap: 16)
+    constHi = i32[](cap: 16)
     cnt = 0
+    constCnt = 0
+    seenExecStmt = false
+    emptyVars = u32[](cap: 0)
 
     for i in 0..rootLen {
       stmt = ast.children[rootOff + i]
-      if (ast.kind[stmt] != parser.NK_FUNC_DECL) { continue }
+      sk = ast.kind[stmt]
+      if (sk == parser.NK_EMPTY) { continue }
+      if (sk == parser.NK_VAR_DECL) {
+        // Collect top-level `const NAME = <numLit | -numLit | +numLit | Math.CONST | boolLit>` before any executable stmt (TDZ-sound)
+        if (!seenExecStmt && ast.a[stmt] == 2 && ast.d[stmt] == parser.NO_NODE && ast.c[stmt] != parser.NO_NODE) {
+          initN = ast.c[stmt]
+          ik = ast.kind[initN]
+          okC = false
+          loC = 0
+          hiC = 0
+          if (ik == parser.NK_NUM_LIT) {
+            loC = ast.numLo[ast.a[initN]]
+            hiC = ast.numHi[ast.a[initN]]
+            okC = true
+          } else if (ik == parser.NK_BOOL_LIT) {
+            loC = 0
+            hiC = ast.a[initN] == 1 ? 1072693248 : 0
+            okC = true
+          } else if (ik == parser.NK_UNARY && (ast.a[initN] == lexer.TK_MINUS || ast.a[initN] == lexer.TK_PLUS) && ast.kind[ast.b[initN]] == parser.NK_NUM_LIT) {
+            numI = ast.a[ast.b[initN]]
+            loC = ast.numLo[numI]
+            hiC = ast.numHi[numI]
+            if (ast.a[initN] == lexer.TK_MINUS) { hiC = hiC.xor(-2147483648) }
+            okC = true
+          } else if (ik == parser.NK_MEMBER) {
+            mc = matchMathConst(ast, initN, emptyVars)
+            if mc != MC_NONE {
+              loC = mathConstLo(mc)
+              hiC = mathConstHi(mc)
+              okC = true
+            }
+          }
+          if okC {
+            constNameIds.push(ast.b[stmt])
+            constLo.push(loC)
+            constHi.push(hiC)
+            constCnt += 1
+          } else {
+            seenExecStmt = true
+          }
+        } else {
+          seenExecStmt = true
+        }
+        continue
+      }
+      if (sk != parser.NK_FUNC_DECL) {
+        seenExecStmt = true
+        continue
+      }
       nid = ast.a[stmt]
       if (nid == parser.NO_NODE) { continue }
       pOff = ast.b[stmt]
@@ -409,6 +543,10 @@ impl {
       fnEligible: fnEligible,
       fnExportIdx: fnExportIdx,
       count: cnt,
+      constNameIds: constNameIds,
+      constLo: constLo,
+      constHi: constHi,
+      constCount: constCnt,
     }
 
     // Monotone fixed-point pruning
