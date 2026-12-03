@@ -52,12 +52,21 @@ interface {
     fuelExhausted: bool
   }
 
+  /// Lightweight result for zero-slot boolean `.test()` execution.
+  struct TestResult {
+    matched: bool
+    stepsUsed: int
+    fuelExhausted: bool
+  }
+
   /// Parse flag string ("gimsu...") into a bitmask (-1 on invalid flag).
   pure fn parseFlags(flags: str): int
   /// Compile a JS regular expression pattern + flags bitmask into a Thompson NFA.
   pure fn compile(pattern: str, flags: int): RegexProg
   /// Execute `prog` against `text` starting at byte index `startPos` with a step budget `maxSteps`.
   pure fn exec(prog: RegexProg, text: str, startPos: int, maxSteps: int): MatchResult
+  /// Fast zero-slot boolean match with deterministic step metering (for non-global RegExp.prototype.test).
+  pure fn testWithSteps(prog: RegexProg, text: str, startPos: int, maxSteps: int): TestResult
   /// Test whether `prog` matches anywhere in `text` starting at `startPos`.
   pure fn testMatch(prog: RegexProg, text: str, startPos: int, maxSteps: int): bool
 }
@@ -568,6 +577,29 @@ impl {
     return neg == 1 ? !hit : hit
   }
 
+  /// Find deterministic first consuming instruction (OP_CHAR or OP_CLASS) reachable from pc=0
+  /// without branching (only crossing OP_SAVE, OP_JMP, and non-multiline OP_BOL). Returns pc or -1.
+  pure fn findPrefilterPc(prog: RegexProg, multiline: bool): int {
+    pc = 0
+    hops = 0
+    while pc < prog.instCount && hops < 16 {
+      op = prog.op[pc]
+      if op == OP_SAVE {
+        pc += 1
+      } else if op == OP_JMP {
+        pc = prog.a[pc]
+      } else if op == OP_BOL && !multiline {
+        pc += 1
+      } else if op == OP_CHAR || op == OP_CLASS {
+        return pc
+      } else {
+        return -1
+      }
+      hops += 1
+    }
+    return -1
+  }
+
   fn exec {
     nSlots = (prog.numGroups + 1) * 2
     bestSlots = i32[nSlots]
@@ -597,7 +629,6 @@ impl {
     // Explicit epsilon closure stack (zero recursion!)
     epsState = u32[nInst * 2 + 8]
     epsSlots = i32[(nInst * 2 + 8) * nSlots]
-    tmpSlots = i32[nSlots]
 
     gen = 1
     steps = 0
@@ -605,26 +636,36 @@ impl {
     found = false
 
     // Try leftmost start positions in order (exact JS leftmost-first semantics)
-    // Note: if pattern starts with ^ (after OP_SAVE 0) and !multiline, only startPos==0 can match!
     anchoredStart = !multiline && nInst >= 2 && prog.op[1] == OP_BOL
     maxTry = anchoredStart ? (startPos == 0 ? 0 : -1) : tLen
 
+    // Deterministic first-byte prefilter (skips impossible start positions in O(1)!)
+    prefPc = findPrefilterPc(prog, multiline)
+    prefOp = prefPc >= 0 ? prog.op[prefPc] : 0
+    prefA = prefPc >= 0 ? prog.a[prefPc] : 0
+    prefB = prefPc >= 0 ? prog.b[prefPc] : 0
+    prefLower = (prefOp == OP_CHAR && ignoreCase) ? toLowerByte(prefA) : prefA
+
     tryStart = startPos
     while tryStart <= maxTry {
+      if prefOp != 0 {
+        if tryStart >= tLen { break }
+        b0 = tb[tryStart]
+        if prefOp == OP_CHAR {
+          ok0 = ignoreCase ? (toLowerByte(b0) == prefLower) : (b0 == prefA)
+          if !ok0 { tryStart += 1; continue }
+        } else {
+          if !matchClass(prog, prefA, prefB, b0, ignoreCase) { tryStart += 1; continue }
+        }
+      }
+
       curCnt = 0
       gen += 1
-      // Seed epsilon closure at state 0 with empty slots
-      for si in 0..nSlots { tmpSlots[si] = -1 }
-
-      // Push initial state 0 onto epsilon stack
-      epsTop = 0
       epsState[0] = 0
       for si in 0..nSlots { epsSlots[si] = -1 }
       epsTop = 1
 
-      // Helper inline epsilon expansion at byte index `pos = tryStart`
       pos = tryStart
-      matchedAtPos = false
       while epsTop > 0 {
         epsTop -= 1
         st = epsState[epsTop]
@@ -636,48 +677,57 @@ impl {
         }
         eOff = epsTop * nSlots
         op = prog.op[st]
-        if op == OP_JMP {
-          epsState[epsTop] = prog.a[st]
-          epsTop += 1
-        } else if op == OP_SPLIT {
-          // Push second branch first so first branch pops with higher priority!
-          s2 = prog.b[st]
-          s1 = prog.a[st]
-          if epsTop + 2 < nInst * 2 + 8 {
-            dOff = (epsTop + 1) * nSlots
-            for si in 0..nSlots { epsSlots[dOff + si] = epsSlots[eOff + si] }
-            epsState[epsTop] = s2
-            epsState[epsTop + 1] = s1
-            epsTop += 2
+        match op {
+          5 => { // OP_JMP
+            epsState[epsTop] = prog.a[st]
+            epsTop += 1
           }
-        } else if op == OP_SAVE {
-          slotIdx = prog.a[st]
-          if slotIdx < nSlots { epsSlots[eOff + slotIdx] = pos }
-          epsState[epsTop] = st + 1
-          epsTop += 1
-        } else if op == OP_BOL {
-          ok = pos == 0 || (multiline && pos > 0 && tb[pos - 1] == 10)
-          if ok { epsState[epsTop] = st + 1; epsTop += 1 }
-        } else if op == OP_EOL {
-          ok = pos == tLen || (multiline && pos < tLen && tb[pos] == 10)
-          if ok { epsState[epsTop] = st + 1; epsTop += 1 }
-        } else if op == OP_WBOUND {
-          prevW = pos > 0 && isWordByte(tb[pos - 1])
-          curW = pos < tLen && isWordByte(tb[pos])
-          isB = prevW != curW
-          ok = prog.a[st] == 0 ? isB : !isB
-          if ok { epsState[epsTop] = st + 1; epsTop += 1 }
-        } else if op == OP_MATCH {
-          found = true
-          matchedAtPos = true
-          for si in 0..nSlots { bestSlots[si] = epsSlots[eOff + si] }
-          break // Highest-priority match at this position!
-        } else {
-          // Consuming state (OP_CHAR, OP_ANY, OP_CLASS)
-          curStates[curCnt] = st
-          cOff = curCnt * nSlots
-          for si in 0..nSlots { curSlots[cOff + si] = epsSlots[eOff + si] }
-          curCnt += 1
+          4 => { // OP_SPLIT
+            s2 = prog.b[st]
+            s1 = prog.a[st]
+            if epsTop + 2 < nInst * 2 + 8 {
+              dOff = (epsTop + 1) * nSlots
+              for si in 0..nSlots { epsSlots[dOff + si] = epsSlots[eOff + si] }
+              epsState[epsTop] = s2
+              epsState[epsTop + 1] = s1
+              epsTop += 2
+            }
+          }
+          9 => { // OP_SAVE
+            slotIdx = prog.a[st]
+            if slotIdx < nSlots { epsSlots[eOff + slotIdx] = pos }
+            epsState[epsTop] = st + 1
+            epsTop += 1
+          }
+          6 => { // OP_BOL
+            if pos == 0 || (multiline && pos > 0 && tb[pos - 1] == 10) {
+              epsState[epsTop] = st + 1; epsTop += 1
+            }
+          }
+          7 => { // OP_EOL
+            if pos == tLen || (multiline && pos < tLen && tb[pos] == 10) {
+              epsState[epsTop] = st + 1; epsTop += 1
+            }
+          }
+          8 => { // OP_WBOUND
+            prevW = pos > 0 && isWordByte(tb[pos - 1])
+            curW = pos < tLen && isWordByte(tb[pos])
+            isB = prevW != curW
+            if (prog.a[st] == 0 ? isB : !isB) {
+              epsState[epsTop] = st + 1; epsTop += 1
+            }
+          }
+          10 => { // OP_MATCH
+            found = true
+            for si in 0..nSlots { bestSlots[si] = epsSlots[eOff + si] }
+            break
+          }
+          _ => {
+            curStates[curCnt] = st
+            cOff = curCnt * nSlots
+            for si in 0..nSlots { curSlots[cOff + si] = epsSlots[eOff + si] }
+            curCnt += 1
+          }
         }
       }
 
@@ -703,7 +753,6 @@ impl {
           }
           if !hit { continue }
 
-          // Expand epsilon closure from `st + 1` at `nextPos`
           epsState[0] = st + 1
           for si in 0..nSlots { epsSlots[si] = curSlots[tOff + si] }
           epsTop = 1
@@ -718,54 +767,64 @@ impl {
             }
             eOff = epsTop * nSlots
             eop = prog.op[es]
-            if eop == OP_JMP {
-              epsState[epsTop] = prog.a[es]
-              epsTop += 1
-            } else if eop == OP_SPLIT {
-              s2 = prog.b[es]
-              s1 = prog.a[es]
-              if epsTop + 2 < nInst * 2 + 8 {
-                dOff = (epsTop + 1) * nSlots
-                for si in 0..nSlots { epsSlots[dOff + si] = epsSlots[eOff + si] }
-                epsState[epsTop] = s2
-                epsState[epsTop + 1] = s1
-                epsTop += 2
+            match eop {
+              5 => { // OP_JMP
+                epsState[epsTop] = prog.a[es]
+                epsTop += 1
               }
-            } else if eop == OP_SAVE {
-              slotIdx = prog.a[es]
-              if slotIdx < nSlots { epsSlots[eOff + slotIdx] = nextPos }
-              epsState[epsTop] = es + 1
-              epsTop += 1
-            } else if eop == OP_BOL {
-              ok = nextPos == 0 || (multiline && nextPos > 0 && tb[nextPos - 1] == 10)
-              if ok { epsState[epsTop] = es + 1; epsTop += 1 }
-            } else if eop == OP_EOL {
-              ok = nextPos == tLen || (multiline && nextPos < tLen && tb[nextPos] == 10)
-              if ok { epsState[epsTop] = es + 1; epsTop += 1 }
-            } else if eop == OP_WBOUND {
-              prevW = nextPos > 0 && isWordByte(tb[nextPos - 1])
-              curW = nextPos < tLen && isWordByte(tb[nextPos])
-              isB = prevW != curW
-              ok = prog.a[es] == 0 ? isB : !isB
-              if ok { epsState[epsTop] = es + 1; epsTop += 1 }
-            } else if eop == OP_MATCH {
-              found = true
-              matchedStep = true
-              for si in 0..nSlots { bestSlots[si] = epsSlots[eOff + si] }
-              // Break inner epsilon expansion for this thread (remaining higher-priority threads already ran!)
-              epsTop = 0
-              break
-            } else {
-              nextStates[nextCnt] = es
-              nOff = nextCnt * nSlots
-              for si in 0..nSlots { nextSlots[nOff + si] = epsSlots[eOff + si] }
-              nextCnt += 1
+              4 => { // OP_SPLIT
+                s2 = prog.b[es]
+                s1 = prog.a[es]
+                if epsTop + 2 < nInst * 2 + 8 {
+                  dOff = (epsTop + 1) * nSlots
+                  for si in 0..nSlots { epsSlots[dOff + si] = epsSlots[eOff + si] }
+                  epsState[epsTop] = s2
+                  epsState[epsTop + 1] = s1
+                  epsTop += 2
+                }
+              }
+              9 => { // OP_SAVE
+                slotIdx = prog.a[es]
+                if slotIdx < nSlots { epsSlots[eOff + slotIdx] = nextPos }
+                epsState[epsTop] = es + 1
+                epsTop += 1
+              }
+              6 => { // OP_BOL
+                if nextPos == 0 || (multiline && nextPos > 0 && tb[nextPos - 1] == 10) {
+                  epsState[epsTop] = es + 1; epsTop += 1
+                }
+              }
+              7 => { // OP_EOL
+                if nextPos == tLen || (multiline && nextPos < tLen && tb[nextPos] == 10) {
+                  epsState[epsTop] = es + 1; epsTop += 1
+                }
+              }
+              8 => { // OP_WBOUND
+                prevW = nextPos > 0 && isWordByte(tb[nextPos - 1])
+                curW = nextPos < tLen && isWordByte(tb[nextPos])
+                isB = prevW != curW
+                if (prog.a[es] == 0 ? isB : !isB) {
+                  epsState[epsTop] = es + 1; epsTop += 1
+                }
+              }
+              10 => { // OP_MATCH
+                found = true
+                matchedStep = true
+                for si in 0..nSlots { bestSlots[si] = epsSlots[eOff + si] }
+                epsTop = 0
+                break
+              }
+              _ => {
+                nextStates[nextCnt] = es
+                nOff = nextCnt * nSlots
+                for si in 0..nSlots { nextSlots[nOff + si] = epsSlots[eOff + si] }
+                nextCnt += 1
+              }
             }
           }
           if matchedStep { break }
         }
 
-        // Swap cur <- next
         for ni in 0..nextCnt { curStates[ni] = nextStates[ni] }
         tot = nextCnt * nSlots
         for si in 0..tot { curSlots[si] = nextSlots[si] }
@@ -789,8 +848,167 @@ impl {
     return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: steps, fuelExhausted: false }
   }
 
+  fn testWithSteps {
+    if prog.errMsg != "" || prog.instCount == 0 {
+      return TestResult { matched: false, stepsUsed: 0, fuelExhausted: false }
+    }
+    tb = bytes(text)
+    tLen = tb.len
+    if startPos > tLen {
+      return TestResult { matched: false, stepsUsed: 0, fuelExhausted: false }
+    }
+    nInst = prog.instCount
+    ignoreCase = prog.flags.and(FLAG_I) != 0
+    multiline = prog.flags.and(FLAG_M) != 0
+    dotAll = prog.flags.and(FLAG_S) != 0
+
+    // Zero-slot Thompson NFA (no capture slot copies at all!)
+    curStates = u32[nInst + 2]
+    nextStates = u32[nInst + 2]
+    seenGen = u32[nInst + 2]
+    epsState = u32[nInst * 2 + 8]
+
+    gen = 1
+    steps = 0
+    budget = maxSteps > 0 ? maxSteps : 1000000
+    anchoredStart = !multiline && nInst >= 2 && prog.op[1] == OP_BOL
+    maxTry = anchoredStart ? (startPos == 0 ? 0 : -1) : tLen
+
+    prefPc = findPrefilterPc(prog, multiline)
+    prefOp = prefPc >= 0 ? prog.op[prefPc] : 0
+    prefA = prefPc >= 0 ? prog.a[prefPc] : 0
+    prefB = prefPc >= 0 ? prog.b[prefPc] : 0
+    prefLower = (prefOp == OP_CHAR && ignoreCase) ? toLowerByte(prefA) : prefA
+
+    tryStart = startPos
+    while tryStart <= maxTry {
+      if prefOp != 0 {
+        if tryStart >= tLen { break }
+        b0 = tb[tryStart]
+        if prefOp == OP_CHAR {
+          ok0 = ignoreCase ? (toLowerByte(b0) == prefLower) : (b0 == prefA)
+          if !ok0 { tryStart += 1; continue }
+        } else {
+          if !matchClass(prog, prefA, prefB, b0, ignoreCase) { tryStart += 1; continue }
+        }
+      }
+
+      curCnt = 0
+      gen += 1
+      epsState[0] = 0
+      epsTop = 1
+      pos = tryStart
+      while epsTop > 0 {
+        epsTop -= 1
+        st = epsState[epsTop]
+        if seenGen[st] == gen { continue }
+        seenGen[st] = gen
+        steps += 1
+        if steps > budget {
+          return TestResult { matched: false, stepsUsed: steps, fuelExhausted: true }
+        }
+        match prog.op[st] {
+          5 => { epsState[epsTop] = prog.a[st]; epsTop += 1 }
+          4 => {
+            if epsTop + 2 < nInst * 2 + 8 {
+              epsState[epsTop] = prog.b[st]
+              epsState[epsTop + 1] = prog.a[st]
+              epsTop += 2
+            }
+          }
+          9 => { epsState[epsTop] = st + 1; epsTop += 1 }
+          6 => {
+            if pos == 0 || (multiline && pos > 0 && tb[pos - 1] == 10) {
+              epsState[epsTop] = st + 1; epsTop += 1
+            }
+          }
+          7 => {
+            if pos == tLen || (multiline && pos < tLen && tb[pos] == 10) {
+              epsState[epsTop] = st + 1; epsTop += 1
+            }
+          }
+          8 => {
+            prevW = pos > 0 && isWordByte(tb[pos - 1])
+            curW = pos < tLen && isWordByte(tb[pos])
+            isB = prevW != curW
+            if (prog.a[st] == 0 ? isB : !isB) { epsState[epsTop] = st + 1; epsTop += 1 }
+          }
+          10 => { return TestResult { matched: true, stepsUsed: steps, fuelExhausted: false } }
+          _ => { curStates[curCnt] = st; curCnt += 1 }
+        }
+      }
+
+      while pos < tLen && curCnt > 0 {
+        ch = tb[pos]
+        nextPos = pos + 1
+        nextCnt = 0
+        gen += 1
+        for ti in 0..curCnt {
+          st = curStates[ti]
+          op = prog.op[st]
+          hit = false
+          if op == OP_CHAR {
+            want = prog.a[st]
+            hit = ignoreCase ? (toLowerByte(ch) == toLowerByte(want)) : (ch == want)
+          } else if op == OP_ANY {
+            hit = dotAll ? true : (ch != 10 && ch != 13)
+          } else if op == OP_CLASS {
+            hit = matchClass(prog, prog.a[st], prog.b[st], ch, ignoreCase)
+          }
+          if !hit { continue }
+          epsState[0] = st + 1
+          epsTop = 1
+          while epsTop > 0 {
+            epsTop -= 1
+            es = epsState[epsTop]
+            if seenGen[es] == gen { continue }
+            seenGen[es] = gen
+            steps += 1
+            if steps > budget {
+              return TestResult { matched: false, stepsUsed: steps, fuelExhausted: true }
+            }
+            match prog.op[es] {
+              5 => { epsState[epsTop] = prog.a[es]; epsTop += 1 }
+              4 => {
+                if epsTop + 2 < nInst * 2 + 8 {
+                  epsState[epsTop] = prog.b[es]
+                  epsState[epsTop + 1] = prog.a[es]
+                  epsTop += 2
+                }
+              }
+              9 => { epsState[epsTop] = es + 1; epsTop += 1 }
+              6 => {
+                if nextPos == 0 || (multiline && nextPos > 0 && tb[nextPos - 1] == 10) {
+                  epsState[epsTop] = es + 1; epsTop += 1
+                }
+              }
+              7 => {
+                if nextPos == tLen || (multiline && nextPos < tLen && tb[nextPos] == 10) {
+                  epsState[epsTop] = es + 1; epsTop += 1
+                }
+              }
+              8 => {
+                prevW = nextPos > 0 && isWordByte(tb[nextPos - 1])
+                curW = nextPos < tLen && isWordByte(tb[nextPos])
+                isB = prevW != curW
+                if (prog.a[es] == 0 ? isB : !isB) { epsState[epsTop] = es + 1; epsTop += 1 }
+              }
+              10 => { return TestResult { matched: true, stepsUsed: steps, fuelExhausted: false } }
+              _ => { nextStates[nextCnt] = es; nextCnt += 1 }
+            }
+          }
+        }
+        for ni in 0..nextCnt { curStates[ni] = nextStates[ni] }
+        curCnt = nextCnt
+        pos = nextPos
+      }
+      tryStart += 1
+    }
+    return TestResult { matched: false, stepsUsed: steps, fuelExhausted: false }
+  }
+
   fn testMatch {
-    r = exec(prog, text, startPos, maxSteps)
+    r = testWithSteps(prog, text, startPos, maxSteps)
     return r.matched
   }
 }

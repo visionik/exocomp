@@ -59,9 +59,10 @@ node --experimental-strip-types bin/exocomp.ts doctor
 node --experimental-strip-types bin/exocomp.ts snapshot agent.ts --out turn1.exoc --json
 node --experimental-strip-types bin/exocomp.ts resume turn1.exoc --results '[{"id":0,"ok":true,"value":42}]' --json
 
-# Persistent AI Agent Code Mode servers (CORE-style NDJSON or Model Context Protocol)
+# Persistent AI Agent Code Mode servers (CORE-style NDJSON, MCP JSON-RPC 2.0, or local HTTP JSON)
 node --experimental-strip-types bin/exocomp.ts --stdio
 node --experimental-strip-types bin/exocomp.ts --mcp
+node --experimental-strip-types bin/exocomp.ts serve --port 8787
 ```
 
 ## Measured Performance (`@deft/accretive` Paired Telemetry, `n=15`)

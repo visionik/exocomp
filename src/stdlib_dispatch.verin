@@ -1012,6 +1012,11 @@ impl {
       startPos = isGlobal ? a.reLastIndex[thisLo] : 0
       if startPos < 0 { startPos = 0 }
       prog = regex.compile(pat, fb)
+      if nfId == builtins.NF_REGEXP_TEST && !isGlobal {
+        tr = regex.testWithSteps(prog, text, 0, fuelRem)
+        if tr.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in RegExp", tr.stepsUsed) }
+        return okRes(val.mkBool(tr.matched), tr.stepsUsed + 1)
+      }
       r = regex.exec(prog, text, startPos, fuelRem)
       if r.fuelExhausted { return errRes(ERR_FUEL, "Fuel exhausted in RegExp", r.stepsUsed) }
       if isGlobal {
