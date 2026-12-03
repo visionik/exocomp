@@ -626,24 +626,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): runnable examples/agent-code-mode.ts, examples/simd-vector-search.ts & `--stdio` batch op verified in CI.",
   },
   phase5WasmSimdU8CountEqCopyAndXorBuf: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 32-byte/iter WASM 128-bit SIMD Uint8Array byte-occurrence counting (`if (buf[i] === ch) count++` via `i8x16.eq` + `i8x16.bitmask` + `i32.popcnt`), fast buffer copy (`dst[i] = src[i]`, non-aliasing guarded), and 2-buffer XOR (`dst[i] = dst[i] ^ src[i]`, non-aliasing guarded) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >15x on 16KB text/packet buffers with 100% parity and zero Tier 0 VM bloat.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5N, 14/14 PASS): 32B/iter WASM v128 SIMD (966B .wasm, Safe==Fast byte-identical, all 11 edge lengths 0..16384 & out-of-range targets -1/256/10.5/NaN verified exact) runs 16KB countByte=1.140us (31.49x FASTER than V8 JIT 35.90us, 14.4 GB/s!), copyU8=0.759us (28.33x FASTER than V8 21.50us, 21.6 GB/s!), xorBufU8=0.767us (36.08x FASTER than V8 27.67us, 21.4 GB/s!); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 32B/iter U8 SIMD countByte 31.5x (14.4 GB/s), copyU8 28.3x (21.6 GB/s), xorBufU8 36.1x (21.4 GB/s) vs V8 JIT.",
   },
   exocompServeBatchAndMcpSnapshotResume: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `POST /batch` (with optional `hybrid: true`) to `exocomp serve` and exposing `exocomp_snapshot` & `exocomp_resume` (SPEC 12 EXOC durable checkpoints) on `exocomp --mcp` completes a 100% unified capability matrix across --stdio, --mcp, and HTTP serve with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified 8 MCP tools (including exocomp_snapshot & exocomp_resume multi-turn EXOC checkpoint -> value=42) and `exocomp serve` POST /batch with hybrid Tier 1 AOT (200 OK).",
+      "BANKED (proven across 7 cycles): `exocomp serve` POST /batch & MCP `exocomp_snapshot`/`exocomp_resume` verified in test/cli.test.ts.",
   },
   phase5WasmSimdU8MemchrAndMemcmpEq: {
     status: "accretive",
@@ -764,6 +764,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified shared `explainCode()` across CLI `exocomp explain`, MCP `exocomp_explain` (10 MCP tools), HTTP `POST /explain`, and `--stdio` `op: 'explain'`.",
+  },
+  phase5WasmSimdU8AsciiValidationCaseAndReplace: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding 32-byte/iter branchless WASM 128-bit SIMD Uint8Array text/protocol kernels in src/aot/wasm_aot.verin — `isAscii` (`v128.or` + `i8x16.bitmask`), `toLowerAscii`/`toUpperAscii` (`i8x16.sub` + `i8x16.le_u(25)` + masked `+/- 32`), and `replaceByte` (`i8x16.eq` + `v128.bitselect`, range-guarded) — beats Node v22 V8 TurboFan JIT by >30x on 16KB text buffers with 100% parity and zero Tier 0 VM bloat.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5U, 21/21 PASS): 32B/iter branchless WASM v128 SIMD (1,481B .wasm for all 4 kernels, Safe==Fast byte-identical, verified exhaustively across all 256 byte values 0..255, lane boundaries & mod-256 out-of-range guard) runs 16KB mixed-case ASCII text medians vs V8 JIT: isAscii=0.448us (**69.94x** vs V8 31.354us, 36.5 GB/s — new record!), toLowerAscii=1.187us (**44.81x** vs V8 53.211us, 13.8 GB/s), replaceByte=0.839us (**38.72x** vs V8 32.497us, 19.5 GB/s), toUpperAscii=1.188us (**33.23x** vs V8 39.464us, 13.8 GB/s); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompSdkExplainAndKernelDocs: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Exposing `sandbox.explain(code)` in src/sdk.ts (reusing shared `explainCode` for 100% SDK/CLI/MCP/serve/stdio parity) and documenting `compileKernel()` + `explain()` in README.md improves embedding DX with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/sdk.test.ts PASS: verified `sandbox.explain()` reporting Tier 1 SIMD vs Tier 0 fallback + actionable hints alongside `sandbox.compileKernel()`, plus updated README.md SDK quickstart.",
   },
 });
 

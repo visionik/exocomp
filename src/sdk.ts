@@ -8,7 +8,7 @@
  *   const agent = await sb.runAgent(code, { "kv.get": async (k) => 21 });
  *   sb.close();
  */
-import { loadExocompEngine, renderToolsDts, type ExocompEnvelope } from "../bin/exocomp.ts";
+import { explainCode, loadExocompEngine, renderToolsDts, type ExocompEnvelope } from "../bin/exocomp.ts";
 
 export type { ExocompEnvelope };
 
@@ -98,6 +98,8 @@ export interface ExocompSandbox {
   check(code: string): ExocompEnvelope;
   /** Generate ambient `declare const tools` TypeScript declarations from SPEC 5.2 static tool discovery. */
   dts(code: string): { status: string; tools: string[]; dts: string; kind?: string; message?: string };
+  /** Explain Tier 1 WASM AOT/SIMD eligibility vs Tier 0 VM fallback with actionable hints. */
+  explain(code: string): any;
   inspect(code: string): any;
   aot(code: string, target?: "wasm" | "llvm"): any;
   instantiateWasmAot(code: string): Promise<WasmAotInstance>;
@@ -252,6 +254,10 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
       }
       const tools = Array.isArray(chk.tools) ? chk.tools : [];
       return { status: "completed", tools, dts: renderToolsDts(tools) };
+    },
+
+    explain(code: string): any {
+      return explainCode(eng, code);
     },
 
     inspect(code: string): any {
