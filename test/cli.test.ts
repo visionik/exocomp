@@ -525,6 +525,16 @@ return u.name.toUpperCase() + ":" + u.score;`,
         "\n" +
         JSON.stringify({ id: "d1", op: "dts", code: "return await tools.ai.embed('hi');" }) +
         "\n" +
+        JSON.stringify({
+          id: "b1",
+          op: "batch",
+          hybrid: true,
+          scripts: [
+            "let s: number = 0; for (let i: number = 1; i <= 10; i++) s += i; return s;",
+            "return 'batch-' + (6 * 7);",
+          ],
+        }) +
+        "\n" +
         JSON.stringify({ id: "q", op: "quit" }) +
         "\n",
       encoding: "utf8",
@@ -538,6 +548,11 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(stdioLines[1].envelope.aotCacheHit, true);
     assert.deepEqual(stdioLines[2].tools, ["ai.embed"]);
     assert.match(stdioLines[2].dts, /readonly embed:/);
+    assert.equal(stdioLines[3].ok, true);
+    assert.equal(stdioLines[3].count, 2);
+    assert.equal(stdioLines[3].results[0].tier, 1);
+    assert.equal(stdioLines[3].results[0].value, 55);
+    assert.equal(stdioLines[3].results[1].value, "batch-42");
 
     assert.equal(dxAxScore, 100);
     console.log(`[CLI DX/AX] dxAxScore=${dxAxScore}/100, warmStartupMs=${warmMs.toFixed(1)}ms, benchP50=${benchEnv.p50Ms}ms`);

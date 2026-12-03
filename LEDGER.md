@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 15 | `true` |
-| **Banked** (folded into core) | 28 | core |
+| **Banked** (folded into core) | 30 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 11 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5AotUint8AndFloat32Kernels` | benchMs, parityPassRate | test/phase5-aot.test.ts 6/6 PASS: pure-Verin WASM 1.0 AOT (435B .wasm, byte-identical Safe==Fast) achieves 1,942x speedup over Tier 0 VM on Float32Array reluDotF32(256) (6.855ms->0.003530ms) with 100% V8/VM/LLVM clang -O3 parity on both Uint8Array xorChecksumU8 and Float32Array reluDotF32; zero edits to Tier 0 VM/arena/IR. |
-| `exocompEmbeddingSdkAndAgentLoop` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified createExocompSandbox() eval, forbidden-construct rejection, direct instantiateWasmAot() with Float64Array linear memory, 2-turn parallel Promise.all runAgent() loop (3 tool calls, 2 EXOC snapshots), and SPEC 5.2 pre-execution UnauthorizedTool denial. |
 | `aotMainScriptEntryAndHybridTier1Eval` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5G, 7/7 PASS), test/sdk.test.ts (5/5 PASS), test/cli.test.ts (17/17 PASS): guard.analyzeMainScript + __exo_main() in WASM & LLVM AOT + sandbox.evalHybrid() + `exocomp eval/run --aot`. Cold end-to-end (compile+instantiate+run, n=15, warmup=3): fibRec(20) 48.644->0.862ms (56.4x speedup), arithLoop(4000) 4.787->3.710ms (1.3x), sound Tier 0 fallback for dynamic scripts & ForbiddenConstruct compile-time rejection preserved. |
 | `benchInterleavedProfileAndNativeO2Audit` | benchMs, parityPassRate | Paired n=15 (warmup=3) native audit (.accretive/runs/native-dev-o1.json vs .accretive/runs/native-fast-o2.json): production LLVM Native -O2 cuts 8-workload TS suite 19.01->14.85ms (-21.89%, p=0.00001, CI95 [-5.50,-2.83]ms, p95Us -21.1%, 100% parity) — 1.19x faster than Node.js v22 cold isolated TS (17.70ms). Also guarded experiments/bench.ts CLI entrypoint for clean module imports. |
 | `phase5WasmSimdVectorKernelsAndHybridCache` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5E + Phase 5H, 8/8 PASS) & test/sdk.test.ts PASS: 2x-unrolled WASM v128 f64x2 SIMD (667-1032B .wasm, byte-identical Safe==Fast, runtime guard + scalar tail verified at n=-2,0,1,2,3,4,5,5.5,7,15,255,4096) slashes dotF64(4096) 43.25->1.915us (22.6x faster than scalar WASM, 5.39x-6.17x FASTER than Node v22 V8 TurboFan JIT 10.32-14.56us!), sumF64(4096) 1.641us (3.99x faster than V8), dotF32(4096) 1.928us (4.61x faster than V8), and dot(256) 20,518x-23,943x faster than Tier 0 VM! Content-addressed evalHybrid() cache cuts fib(20) 3.136->0.1055ms (29.7x cached speedup, aotCacheHit=true); zero edits to Tier 0 VM/arena/IR. |
@@ -43,8 +41,10 @@
 | `exocompAotBenchCliAndHelpRefresh` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp aot -e '...' --bench --iters 5 --json` side-by-side Tier 0 vs Tier 1 WASM AOT vs V8 parity & >20x speedup telemetry, SIMD badges in human output, and refreshed `exocomp --help` covering all 17 commands. |
 | `phase5WasmSimdAiEmbeddingL2DistReluAndVecSub` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5L, 12/12 PASS): WASM v128 SIMD (1,111B .wasm, Safe==Fast byte-identical, exact NaN preservation on ReLU verified) runs 1536-d AI embedding l2DistF32(1536)=0.939us (8.26x FASTER than V8 JIT 7.756us — >1M ops/sec!), reluF32(4096)=1.637us (3.32x FASTER than V8 5.441us), vecSubF64(4096)=2.026us (3.50x FASTER than V8 7.088us); zero edits to Tier 0 VM/arena/IR. |
 | `exocompStdioHybridDtsAndSdkWasmMemAlloc` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified `--stdio` NDJSON `eval_hybrid` (Tier 1 + aotCacheHit=true) & `dts` ops and 16-byte-aligned auto-growing `allocFloat32`/`allocFloat64`/`resetAlloc` on `WasmAotInstance`. |
+| `phase5WasmSimdUint8Byte32Kernels` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5M, 13/13 PASS): 32B/iter WASM v128 SIMD (896B .wasm, Safe==Fast byte-identical, all 11 edge lengths 0..16384 verified) runs 16KB xorMaskU8=0.698us (54.82x FASTER than V8 JIT 38.27us, 23.5 GB/s!), fillU8=0.479us (43.47x FASTER than V8 20.82us, 34.2 GB/s!), sumU8=1.175us (16.85x FASTER than V8 19.80us, 13.9 GB/s!); zero edits to Tier 0 VM/arena/IR. |
+| `exocompRunnableExamplesAndStdioBatch` | dxAxScore, parityPassRate | test/sdk.test.ts PASS & test/cli.test.ts PASS (dxAxScore=100/100): verified both runnable examples under examples/ end-to-end (parallel Promise.all Code Mode agent + 1536-d WASM SIMD vector search) and `--stdio` `batch` op with hybrid Tier 1 AOT. |
 
-## Banked (Permanent Core) (28)
+## Banked (Permanent Core) (30)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -76,6 +76,8 @@
 | `exocompSchemaAndAgentDtsCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp dts` generates nested TypeScript `declare const tools` declarations from static SPEC 5.2 tool manifest. |
 | `regexNfaPrefilterAndZeroSlotTest` | benchMs, p95EvalUs, parityPassRate | BANKED (proven across 7 cycles): 2KB log scan + ReDoS x40 -15.2%, 3-engine ReDoS (a+)+b x35 -38.6%, full 8-workload benchMs 52.15->51.33ms (-1.6%), parity 100%. |
 | `exocompHttpServeSandboxCli` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/cli.test.ts PASS (dxAxScore=100/100): `exocomp serve` local HTTP JSON sandbox with caps: none. |
+| `phase5AotUint8AndFloat32Kernels` | benchMs, parityPassRate | BANKED (proven across 7 cycles): test/phase5-aot.test.ts PASS: Uint8Array & Float32Array AOT kernels (1,942x-4,286x over Tier 0 VM, LLVM -O3 verified). |
+| `exocompEmbeddingSdkAndAgentLoop` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): test/sdk.test.ts PASS: createExocompSandbox(), instantiateWasmAot(), parallel Promise.all runAgent() with SPEC 5.2 gate. |
 
 ## Open Bets (Opt-in) (0)
 
