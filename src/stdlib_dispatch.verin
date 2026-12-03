@@ -1671,6 +1671,60 @@ impl {
       return okRes(val.mkUndefined(), 1)
     }
 
+    // -------------------------------------------------------------------------
+    // Promise static & prototype methods (Phase 3)
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_PROMISE_RESOLVE {
+      if nArgs >= 1 && argHi[argOff] == val.HI_PROMISE {
+        return okRes(val.mkTagged(val.HI_PROMISE, argLo[argOff]), 1)
+      }
+      pid = a.allocPromise()
+      vH = nArgs >= 1 ? argHi[argOff] : val.HI_PRIM
+      vL = nArgs >= 1 ? argLo[argOff] : val.PRIM_UNDEFINED
+      a.settlePromise(pid, arena.PROM_FULFILLED, vH, vL)
+      return okRes(val.mkTagged(val.HI_PROMISE, pid), 1)
+    }
+    if nfId == builtins.NF_PROMISE_REJECT {
+      pid = a.allocPromise()
+      vH = nArgs >= 1 ? argHi[argOff] : val.HI_PRIM
+      vL = nArgs >= 1 ? argLo[argOff] : val.PRIM_UNDEFINED
+      a.settlePromise(pid, arena.PROM_REJECTED, vH, vL)
+      return okRes(val.mkTagged(val.HI_PROMISE, pid), 1)
+    }
+    if nfId == builtins.NF_PROMISE_ALL || nfId == builtins.NF_PROMISE_RACE || nfId == builtins.NF_PROMISE_ALL_SETTLED {
+      srcA = nArgs >= 1 ? iterableToArray(a, argHi[argOff], argLo[argOff]) : a.allocArr(0)
+      pid = a.allocPromise()
+      ck = nfId == builtins.NF_PROMISE_ALL ? arena.COMB_ALL : (nfId == builtins.NF_PROMISE_RACE ? arena.COMB_RACE : arena.COMB_ALL_SETTLED)
+      a.allocCombinator(ck, pid, srcA)
+      a.drainCombinators()
+      return okRes(val.mkTagged(val.HI_PROMISE, pid), 1)
+    }
+    if nfId == builtins.NF_PROMISE_THEN || nfId == builtins.NF_PROMISE_CATCH || nfId == builtins.NF_PROMISE_FINALLY {
+      if thisHi != val.HI_PROMISE { return errRes(ERR_TYPE, "Promise method called on non-Promise", 1) }
+      childP = a.allocPromise()
+      fH = val.HI_PRIM; fL = val.PRIM_UNDEFINED
+      rH = val.HI_PRIM; rL = val.PRIM_UNDEFINED
+      if nfId == builtins.NF_PROMISE_THEN {
+        if nArgs >= 1 && val.isFn(argHi[argOff]) { fH = argHi[argOff]; fL = argLo[argOff] }
+        if nArgs >= 2 && val.isFn(argHi[argOff + 1]) { rH = argHi[argOff + 1]; rL = argLo[argOff + 1] }
+      } else if nfId == builtins.NF_PROMISE_CATCH {
+        if nArgs >= 1 && val.isFn(argHi[argOff]) { rH = argHi[argOff]; rL = argLo[argOff] }
+      } else {
+        if nArgs >= 1 && val.isFn(argHi[argOff]) { fH = argHi[argOff]; fL = argLo[argOff]; rH = fH; rL = fL }
+      }
+      a.addReaction(thisLo, fH, fL, rH, rL, childP, -1)
+      return okRes(val.mkTagged(val.HI_PROMISE, childP), 1)
+    }
+    if nfId == builtins.NF_PROMISE_DO_RESOLVE || nfId == builtins.NF_PROMISE_DO_REJECT {
+      if thisHi == val.HI_PROMISE {
+        vH = nArgs >= 1 ? argHi[argOff] : val.HI_PRIM
+        vL = nArgs >= 1 ? argLo[argOff] : val.PRIM_UNDEFINED
+        st = nfId == builtins.NF_PROMISE_DO_RESOLVE ? arena.PROM_FULFILLED : arena.PROM_REJECTED
+        a.settlePromise(thisLo, st, vH, vL)
+      }
+      return okRes(val.mkUndefined(), 1)
+    }
+
     return okRes(val.mkUndefined(), 1)
   }
 }

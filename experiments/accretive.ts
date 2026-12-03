@@ -155,6 +155,36 @@ export const BETS = defineBets({
     evidence:
       "test/phase2.test.ts (4-way + ReDoS (a+)+b x35 21.3ms across 3 engines) and test/corpus.test.ts (32/32 standalone .ts files 4-way parity Safe==Fast==Native==V8) PASS 100%; uncovered & fixed 5 spec bugs (encodeURIComponent %20, String.indexOf fromIndex, arbitrary-depth super, for(let) upval close, insertion-order RFC-8259 JSON.parse); benchMs 59.4ms.",
   },
+  vmCmpJmpAndShiftSmiFusion: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding verified SHR_SMI/BOR_SMI/BAND_SMI/LE_SMI_JMP_FALSE superinstructions (0x3F..0x42) and recursive side-effect-free local forwarding in ir.verin will shrink arithLoop body from 13->10 insts and fibRec from 15->14 insts, cutting benchMs across Fast WASM & LLVM Native.",
+    metric: "benchMs, p95EvalUs",
+    evidence:
+      "paired n=15 (warmup=1, alpha=0.05) vs Cycle 3: benchMs 59.4->57.7ms (-2.9%, 95% CI [-3.02,-0.46]ms, paired p=0.0113; Fast WASM -3.8%, Native -1.0%), arithLoop 10.0->8.4ms (-16.1%), fibRec 12.0->10.7ms (-10.5%), compileMs -1.4%, parity 100%.",
+  },
+  phase3AsyncGenAndToolBatch: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Implementing Phase 3 flat heap state-machine async/await, function* generators, Promise microtask queue, and SPEC 5.3.2 parallel Promise.all host tool batching delivers full AI Agent Code Mode across all 3 engines with zero regression on sync benchmarks.",
+    metric: "parityPassRate, dxAxScore",
+    evidence:
+      "test/phase3.test.ts 3/3 PASS across Safe WASM, Fast WASM, LLVM Native: async/await, Promises (then/catch/finally/new Promise/all/race/allSettled), bidirectional generators, parallel Promise.all tool batching. Sync bench non-inferior (59.4->59.9ms, Fast +0.1%, p=0.65), parity 100%.",
+  },
+  phase3BinarySnapshotAndStdioSession: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Implementing SPEC Section 12 Binary Snapshots (EXOC magic, ROM SHA-256, trailing SHA-256 integrity check) plus --stdio multi-turn Code Mode session ops (spawn/resume/snapshot/restore) enables durable agent suspend/resume with tamper rejection.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/phase3.test.ts PASS: bit-identical EXOC v1 binary snapshots across Safe & Fast WASM, 1-bit tamper rejected with SnapshotCorrupted (SHA-256), cross-process --stdio spawn->snapshot->restore->resume completes cleanly, caps: none.",
+  },
 });
 
 export function getExocompFactors(extra: Record<string, string | number | boolean> = {}) {

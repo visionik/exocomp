@@ -459,10 +459,24 @@ impl {
     return -1
   }
 
-  pure fn isSideEffectFree(ctx: CompCtx, nodeId: int): bool {
+  pure fn isSideEffectFreeDepth(ctx: CompCtx, nodeId: int, depth: int): bool {
     if nodeId == parser.NO_NODE { return true }
+    if depth > 8 { return false }
     k = ctx.ast.kind[nodeId]
-    return k == parser.NK_IDENT || k == parser.NK_NUM_LIT || k == parser.NK_STR_LIT || k == parser.NK_BOOL_LIT || k == parser.NK_NULL_LIT || k == parser.NK_THIS
+    if k == parser.NK_IDENT || k == parser.NK_NUM_LIT || k == parser.NK_STR_LIT || k == parser.NK_BOOL_LIT || k == parser.NK_NULL_LIT || k == parser.NK_THIS {
+      return true
+    }
+    if k == parser.NK_BINARY {
+      return isSideEffectFreeDepth(ctx, ctx.ast.b[nodeId], depth + 1) && isSideEffectFreeDepth(ctx, ctx.ast.c[nodeId], depth + 1)
+    }
+    if k == parser.NK_UNARY && ctx.ast.a[nodeId] != lexer.TK_DELETE {
+      return isSideEffectFreeDepth(ctx, ctx.ast.b[nodeId], depth + 1)
+    }
+    return false
+  }
+
+  pure fn isSideEffectFree(ctx: CompCtx, nodeId: int): bool {
+    return isSideEffectFreeDepth(ctx, nodeId, 0)
   }
 
   pure fn smallSmi8(ctx: CompCtx, nodeId: int): int {
@@ -490,7 +504,7 @@ impl {
     // Fast path 1: statement-position `i++` / `i--` on mutable local -> 1 single OP_INC_SMI!
     if k == parser.NK_UPDATE {
       slot = localReg(ctx, b)
-      if slot >= 0 && ctx.sc.resIsConst[b] == 0 {
+      if slot >= 0 && ctx.sc.resFlags[b].and(scope.FLAG_CONST) == 0 {
         delta = a == lexer.TK_PLUSPLUS ? 1 : 255
         emitABC(ctx, bytecode.OP_INC_SMI, slot, slot, delta, ln)
         ctx.st[ST_REG_TOP] = savedTop
@@ -501,7 +515,7 @@ impl {
     // Fast path 2: statement-position `x = expr` or `x += expr` on mutable local -> write directly into x's slot!
     if k == parser.NK_ASSIGN {
       slot = localReg(ctx, b)
-      if slot >= 0 && ctx.sc.resIsConst[b] == 0 {
+      if slot >= 0 && ctx.sc.resFlags[b].and(scope.FLAG_CONST) == 0 {
         if a == lexer.TK_ASSIGN {
           emitExpr(ctx, c, slot)
           ctx.st[ST_REG_TOP] = savedTop
@@ -701,7 +715,7 @@ impl {
         isInc = a == lexer.TK_PLUSPLUS
         isPre = c == 1
         locSlot = localReg(ctx, b)
-        if locSlot >= 0 && ctx.sc.resIsConst[b] == 0 {
+        if locSlot >= 0 && ctx.sc.resFlags[b].and(scope.FLAG_CONST) == 0 {
           delta = isInc ? 1 : 255
           if isPre {
             emitABC(ctx, bytecode.OP_INC_SMI, locSlot, locSlot, delta, ln)
@@ -764,7 +778,7 @@ impl {
       }
       42 => { // NK_BINARY (with Phase 4 direct-local operands & Smi immediate superinstructions)
         s8 = smallSmi8(ctx, c)
-        if s8 != 999 && (a == lexer.TK_PLUS || (a == lexer.TK_MINUS && s8 >= -127) || a == lexer.TK_STAR || a == lexer.TK_LT || a == lexer.TK_LE) {
+        if s8 != 999 && (a == lexer.TK_PLUS || (a == lexer.TK_MINUS && s8 >= -127) || a == lexer.TK_STAR || a == lexer.TK_LT || a == lexer.TK_LE || (a == lexer.TK_SHR && s8 >= 0 && s8 <= 31) || a == lexer.TK_PIPE || (a == lexer.TK_AMP && s8 >= 0)) {
           rL = localReg(ctx, b)
           if rL < 0 {
             rL = allocReg(ctx)
@@ -778,8 +792,14 @@ impl {
             emitABC(ctx, bytecode.OP_MUL_SMI, dst, rL, s8.and(255), ln)
           } else if a == lexer.TK_LT {
             emitABC(ctx, bytecode.OP_LT_SMI, dst, rL, s8.and(255), ln)
-          } else {
+          } else if a == lexer.TK_LE {
             emitABC(ctx, bytecode.OP_LE_SMI, dst, rL, s8.and(255), ln)
+          } else if a == lexer.TK_SHR {
+            emitABC(ctx, bytecode.OP_SHR_SMI, dst, rL, s8, ln)
+          } else if a == lexer.TK_PIPE {
+            emitABC(ctx, bytecode.OP_BOR_SMI, dst, rL, s8.and(255), ln)
+          } else {
+            emitABC(ctx, bytecode.OP_BAND_SMI, dst, rL, s8, ln)
           }
         } else {
           rL = isSideEffectFree(ctx, c) ? localReg(ctx, b) : -1
@@ -1258,19 +1278,40 @@ impl {
           }
         }
       }
-      6 => { // NK_IF
-        condR = allocReg(ctx)
-        emitExpr(ctx, a, condR)
-        elseJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
-        ctx.st[ST_REG_TOP] = savedTop
-        emitStmt(ctx, b)
-        if c != parser.NO_NODE {
-          endJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
-          patchJump(ctx, elseJ, curPc(ctx))
-          emitStmt(ctx, c)
-          patchJump(ctx, endJ, curPc(ctx))
-        } else {
-          patchJump(ctx, elseJ, curPc(ctx))
+      6 => { // NK_IF (with fused LE_SMI_JMP_FALSE for `if (x <= k) return ...`)
+        fused = false
+        if c == parser.NO_NODE && ctx.ast.kind[b] == parser.NK_RETURN && ctx.ast.kind[a] == parser.NK_BINARY && ctx.ast.a[a] == lexer.TK_LE {
+          fReg = localReg(ctx, ctx.ast.b[a])
+          fK = smallSmi8(ctx, ctx.ast.c[a])
+          if fReg >= 0 && fK != 999 {
+            jmpIdx = ctx.code.len
+            jmpRel = curPc(ctx)
+            emitABC(ctx, bytecode.OP_LE_SMI_JMP_FALSE, fReg, fK.and(255), 0, ln)
+            emitStmt(ctx, b)
+            skipDist = curPc(ctx) - (jmpRel + 1)
+            if skipDist >= 0 && skipDist <= 255 {
+              ctx.code[jmpIdx] = bytecode.encABC(bytecode.OP_LE_SMI_JMP_FALSE, fReg, fK.and(255), skipDist)
+              fused = true
+            }
+          }
+        }
+        if !fused {
+          condR = localReg(ctx, a)
+          if condR < 0 {
+            condR = allocReg(ctx)
+            emitExpr(ctx, a, condR)
+          }
+          elseJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, condR, ln)
+          ctx.st[ST_REG_TOP] = savedTop
+          emitStmt(ctx, b)
+          if c != parser.NO_NODE {
+            endJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+            patchJump(ctx, elseJ, curPc(ctx))
+            emitStmt(ctx, c)
+            patchJump(ctx, endJ, curPc(ctx))
+          } else {
+            patchJump(ctx, elseJ, curPc(ctx))
+          }
         }
       }
       7 => { // NK_WHILE

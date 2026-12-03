@@ -1,0 +1,67 @@
+/// SPEC Section 5.1 Isolate Lifecycle Driver & Durable Checkpoint/Resume Host Bridge.
+/// Orchestrates Compiling -> Verified -> Running <-> Suspended <-> Checkpointed -> Completed|Faulted|Rejected.
+unit host_bridge
+
+use ./arena
+use ./parser
+use ./scope
+use ./ir
+use ./builtins
+use ./vm
+use ./snapshot
+
+interface {
+  /// Execute `src` with optional `toolResultsJson`; if execution suspends on host tool calls,
+  /// automatically emit a SPEC Section 12 `EXOC` binary snapshot alongside the pending call batch.
+  pure fn evalAndSnapshot(src: str, toolResultsJson: str, fuel: int, maxMem: int): str
+
+  /// Verify and restore an `EXOC` binary snapshot, inject `newToolResultsJson`, and resume execution.
+  pure fn resumeFromSnapshot(snapHex: str, newToolResultsJson: str, fuel: int, maxMem: int): str
+}
+
+impl {
+  fn evalAndSnapshot {
+    memCap = maxMem > 4096 ? maxMem : 4096
+    ast = parser.parse(src)
+    if ast.errKind != parser.ERR_NONE {
+      ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol)
+    }
+    sc = scope.resolve(ast)
+    if sc.errKind != parser.ERR_NONE {
+      ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol)
+    }
+    a = arena.Arena.new(memCap)
+    mod = ir.compile(ast, sc, a)
+    env = vm.executeWithTools(mod, a, fuel, toolResultsJson)
+    // If suspended on pending host tool calls, attach verified EXOC v1 binary snapshot!
+    if env.starts("{\"status\":\"suspended\",") {
+      snapHex = snapshot.serialize(src, toolResultsJson, fuel, a)
+      romHex = snapshot.computeRomHash(a)
+      // Inject `"snapshot":"...","snapshotBytes":...,"romHash":"..."` right before final `}`
+      prefix = env.slice(0, env.len - 1)
+      sb = str.builder(cap: prefix.len + snapHex.len + 128)
+      sb.push(prefix)
+      sb.push(",\"snapshot\":")
+      sb.push(builtins.jsonQuote(snapHex))
+      sb.push(",\"snapshotBytes\":")
+      sb.push(builtins.formatNum(int(snapHex.len / 2) + 0.0))
+      sb.push(",\"romHash\":")
+      sb.push(builtins.jsonQuote(romHex))
+      sb.push("}")
+      return sb.str()
+    }
+    return env
+  }
+
+  fn resumeFromSnapshot {
+    memCap = maxMem > 4096 ? maxMem : 4096
+    probeArena = arena.Arena.new(65536)
+    rr = snapshot.deserialize(snapHex, newToolResultsJson, probeArena)
+    if !rr.ok {
+      return builtins.mkRejectedJson("SnapshotCorrupted", rr.errMsg, 0, 0)
+    }
+    return evalAndSnapshot(rr.src, rr.mergedToolsJson, fuel, memCap)
+  }
+}

@@ -266,6 +266,8 @@ interface {
   const NF_NUM_TO_FIXED: int = 281
   const NF_NUM_TO_STRING: int = 282
   const NF_CONSOLE_LOG: int = 283
+  const NF_PROMISE_DO_RESOLVE: int = 284
+  const NF_PROMISE_DO_REJECT: int = 285
 
   // Synthetic global namespace object handles (stored with tag HI_OBJ and special handle range 0x7fffff00+)
   const NS_BASE: int = 2147483392 // 0x7fffff00
@@ -331,6 +333,8 @@ interface {
   pure fn mkFaultedJson(kind: str, msg: str, lineNo: int, fuelUsed: int): str
   /// Build SPEC Section 13.2 Rejected JSON envelope.
   pure fn mkRejectedJson(kind: str, msg: str, lineNo: int, colNo: int): str
+  /// Build SPEC Section 5.3.2 Suspended JSON envelope with pending batched host tool calls.
+  pure fn mkSuspendedJson(a: arena.Arena, fuelUsed: int, memPeak: int): str
 }
 
 impl {
@@ -1264,6 +1268,31 @@ impl {
     appendIntDigits(sb, lineNo)
     sb.push(",\"col\":")
     appendIntDigits(sb, colNo)
+    sb.push("}")
+    return sb.str()
+  }
+
+  fn mkSuspendedJson {
+    sb = str.builder(cap: 128)
+    sb.push("{\"status\":\"suspended\",\"calls\":[")
+    first = true
+    for i in 0..a.toolCount {
+      if a.toolResolved[i] == 0 {
+        if !first { sb.push.byte(44) }
+        first = false
+        sb.push("{\"id\":")
+        appendIntDigits(sb, i)
+        sb.push(",\"name\":")
+        sb.push(jsonQuote(a.strToVerin(a.toolNameHandle[i])))
+        sb.push(",\"args\":")
+        sb.push(a.strToVerin(a.toolArgsJsonHandle[i]))
+        sb.push("}")
+      }
+    }
+    sb.push("],\"fuelUsed\":")
+    appendIntDigits(sb, fuelUsed)
+    sb.push(",\"memBytes\":")
+    appendIntDigits(sb, memPeak)
     sb.push("}")
     return sb.str()
   }

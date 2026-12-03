@@ -25,10 +25,12 @@ interface {
   /// Verify and execute a compiled BytecodeModule on `a` with deterministic `fuelLimit`.
   /// Returns a SPEC Section 13.2 compact JSON envelope string.
   fn execute(mod: bytecode.BytecodeModule, var a: arena.Arena, fuelLimit: int): str
+  /// Execute with optional pre-supplied host tool call results JSON (`[{"id":0,"ok":true,"value":...}]`).
+  fn executeWithTools(mod: bytecode.BytecodeModule, var a: arena.Arena, fuelLimit: int, toolResultsJson: str): str
 }
 
 impl {
-  // Callback trampoline kinds for Array higher-order methods (zero host recursion!)
+  // Callback trampoline kinds for Array higher-order methods & Phase 3 Promises (zero host recursion!)
   const CB_NONE: int = 0
   const CB_MAP: int = 1
   const CB_FILTER: int = 2
@@ -46,6 +48,8 @@ impl {
   const CB_SORT_CMP: int = 14
   const CB_IGNORE_RET: int = 15
   const CB_PROXY_SET_RET_BOOL: int = 16
+  const CB_PROMISE_REACT: int = 17
+  const CB_PROMISE_CTOR: int = 18
 
   fn mkErrorObj(var a: arena.Arena, errNameRomIdx: int, msg: str): val.JSVal {
     proto = val.mkRomHandle(arena.ROM_OBJ_ERROR_PROTO)
@@ -949,7 +953,83 @@ impl {
     return false
   }
 
+  fn mkIterResult(var a: arena.Arena, vHi: int, vLo: int, done: bool): val.JSVal {
+    o = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+    if o == arena.NULL_HANDLE { return val.mkUndefined() }
+    valKh = a.internStr("value")
+    doneKh = a.internStr("done")
+    a.setObjProp(o, valKh, vHi, vLo)
+    a.setObjProp(o, doneKh, val.HI_PRIM, done ? val.PRIM_TRUE : val.PRIM_FALSE)
+    return val.mkObj(o)
+  }
+
+  fn execHostToolCall(
+    var a: arena.Arena, nameH: int, regsHi: u32[], regsLo: u32[], argStart: int, argc: int,
+    preResArr: int
+  ): int {
+    // Serialize tool arguments array as JSON string (SPEC Section 5.3)
+    sb = str.builder(cap: 64)
+    sb.push.byte(91) // '['
+    for i in 0..argc {
+      if i > 0 { sb.push.byte(44) }
+      sb.push(builtins.jsJsonStringify(a, regsHi[argStart + i], regsLo[argStart + i], 0))
+    }
+    sb.push.byte(93) // ']'
+    argsH = a.internStr(sb.str())
+    promId = a.allocPromise()
+    callId = a.allocToolCall(nameH, argsH, promId)
+    // Check if host pre-supplied a result for this tool call ID
+    if preResArr != arena.NULL_HANDLE {
+      nRes = a.arrLength(preResArr)
+      idKh = a.internStr("id")
+      okKh = a.internStr("ok")
+      valKh = a.internStr("value")
+      errKh = a.internStr("error")
+      for ri in 0..nRes {
+        el = a.getArrElem(preResArr, ri)
+        if el.hi == val.HI_OBJ {
+          idV = a.getObjPropByKey(el.lo, idKh)
+          if val.isNum(idV.hi) && int(val.toFloat(idV.hi, idV.lo)) == callId {
+            a.toolResolved[callId] = 1
+            okV = a.getObjPropByKey(el.lo, okKh)
+            if builtins.valToBool(a, okV.hi, okV.lo) {
+              vv = a.getObjPropByKey(el.lo, valKh)
+              a.settlePromise(promId, arena.PROM_FULFILLED, vv.hi, vv.lo)
+            } else {
+              ev = a.getObjPropByKey(el.lo, errKh)
+              eObj = mkErrorObj(a, arena.ROM_STR_ERROR, builtins.valToStr(a, ev.hi, ev.lo))
+              a.settlePromise(promId, arena.PROM_REJECTED, eObj.hi, eObj.lo)
+            }
+            break
+          }
+        }
+      }
+    }
+    return promId
+  }
+
+  fn saveRegsToFrame(var a: arena.Arena, frameId: int, regsHi: u32[], regsLo: u32[], srcBase: int, count: int) {
+    off = a.frameRegOff[frameId]
+    for r in 0..count {
+      a.frameRegsHi[off + r] = regsHi[srcBase + r]
+      a.frameRegsLo[off + r] = regsLo[srcBase + r]
+    }
+  }
+
+  fn loadRegsFromFrame(a: arena.Arena, frameId: int, regsHi: u32[], regsLo: u32[], dstBase: int) {
+    off = a.frameRegOff[frameId]
+    cnt = a.frameRegCount[frameId]
+    for r in 0..cnt {
+      regsHi[dstBase + r] = a.frameRegsHi[off + r]
+      regsLo[dstBase + r] = a.frameRegsLo[off + r]
+    }
+  }
+
   fn execute {
+    return executeWithTools(mod, a, fuelLimit, "")
+  }
+
+  fn executeWithTools {
     // 1. Check compile-time errors first
     if mod.errKind != parser.ERR_NONE {
       ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
@@ -990,6 +1070,38 @@ impl {
     frCbAccHi = u32[fCap]
     frCbAccLo = u32[fCap]
     frSortJ = u32[fCap]
+    // Phase 3 per-frame async Promise ID & generator frame ID (-1 = none)
+    hasAsyncOrGen = false
+    for fci in 0..mod.fnCount {
+      if mod.fnIsAsync[fci] == 1 || mod.fnIsGen[fci] == 1 { hasAsyncOrGen = true; break }
+    }
+    frPromId = i32[fCap]
+    frGenId = i32[fCap]
+    if hasAsyncOrGen {
+      for fi in 0..fCap {
+        frPromId[fi] = -1
+        frGenId[fi] = -1
+      }
+    } else {
+      frPromId[0] = -1
+      frGenId[0] = -1
+    }
+
+    // Parse optional pre-supplied host tool results JSON array
+    preToolResArr = arena.NULL_HANDLE
+    if toolResultsJson.len > 0 {
+      tb = bytes(toolResultsJson)
+      tst = i32[2]
+      tst[0] = 0; tst[1] = 0
+      trv = jsonParseVal(a, toolResultsJson, tb, tst, 0)
+      if tst[1] == 0 && trv.hi == val.HI_ARR {
+        preToolResArr = trv.lo
+      }
+    }
+
+    rootDone = false
+    rootHi = val.HI_PRIM
+    rootLo = val.PRIM_UNDEFINED
 
     // Iterator table (for..of / for..in) stored in fixed slabs with explicit scalar count
     iterArr = u32[256]
@@ -1053,6 +1165,21 @@ impl {
         handled = false
         while fp >= 0 {
           if frCbKind[fp] != CB_NONE {
+            cbk = frCbKind[fp]
+            if cbk == CB_PROMISE_REACT || cbk == CB_PROMISE_CTOR {
+              // Reject the child/new Promise on uncaught throw in reaction or executor!
+              pId = frCbRes[fp]
+              a.settlePromise(pId, arena.PROM_REJECTED, throwHi, throwLo)
+              destR = frRetReg[fp]
+              fp -= 1
+              if cbk == CB_PROMISE_CTOR && fp >= 0 {
+                regsHi[destR] = val.HI_PROMISE; regsLo[destR] = pId
+                sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+              }
+              throwing = false
+              handled = true
+              break
+            }
             // Unwind right through callback trampoline frames
             fp -= 1
             continue
@@ -1098,6 +1225,25 @@ impl {
               a.upvalIsOpen[uid] = 0
             }
           }
+          // If unwinding out of an async function frame, reject its Promise instead of faulting!
+          if hasAsyncOrGen && frPromId[fp] >= 0 {
+            pId = frPromId[fp]
+            frPromId[fp] = -1
+            a.settlePromise(pId, arena.PROM_REJECTED, throwHi, throwLo)
+            destR = frRetReg[fp]
+            fp -= 1
+            if fp >= 0 {
+              regsHi[destR] = val.HI_PROMISE; regsLo[destR] = pId
+              sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+            }
+            throwing = false
+            handled = true
+            break
+          }
+          if hasAsyncOrGen && frGenId[fp] >= 0 {
+            a.frameDone[frGenId[fp]] = 1
+            frGenId[fp] = -1
+          }
           fp -= 1
         }
         if !handled {
@@ -1105,6 +1251,86 @@ impl {
           return builtins.mkFaultedJson("UncaughtException", msg, errLine, initialFuel - fuel)
         }
         continue
+      }
+
+      // Phase 3 Microtask Queue Drain & Code Mode Suspension (when active call stack is empty)
+      if fp < 0 {
+        cachedFp = -1
+        resumed = false
+        while true {
+          prog = a.drainCombinators()
+          firedAny = false
+          for ri in 0..a.reactCount {
+            if a.reactFired[ri] == 1 { continue }
+            pid = a.reactPromId[ri]
+            pst = a.promState[pid]
+            if (pst == arena.PROM_PENDING) { continue }
+            a.reactFired[ri] = 1
+            firedAny = true
+            pvH = a.promValHi[pid]; pvL = a.promValLo[pid]
+            fId = a.reactFrameId[ri]
+            if fId >= 0 {
+              // Resume suspended AsyncFrame onto empty call stack (fp = 0)!
+              rFn = a.frameFnId[fId]
+              rClos = a.frameClosId[fId]
+              rCnt = a.frameRegCount[fId]
+              loadRegsFromFrame(a, fId, regsHi, regsLo, 0)
+              fp = 0
+              frFn[0] = rFn; frClos[0] = rClos; frBase[0] = 0
+              frPc[0] = a.framePc[fId]; frRetReg[0] = 0; frIsCtor[0] = 0; frCbKind[0] = CB_NONE
+              frPromId[0] = a.framePromId[fId]; frGenId[0] = -1
+              sp = rCnt
+              if pst == arena.PROM_FULFILLED {
+                regsHi[a.frameDstReg[fId]] = pvH; regsLo[a.frameDstReg[fId]] = pvL
+              } else {
+                throwHi = pvH; throwLo = pvL; throwing = true
+              }
+              resumed = true
+              break
+            } else {
+              // Promise .then / .catch / .finally reaction
+              childP = a.reactChildProm[ri]
+              hHi = pst == arena.PROM_FULFILLED ? a.reactOnFulHi[ri] : a.reactOnRejHi[ri]
+              hLo = pst == arena.PROM_FULFILLED ? a.reactOnFulLo[ri] : a.reactOnRejLo[ri]
+              if hHi == val.HI_CLOSURE {
+                tFn = a.closFnId[hLo]; needR = mod.fnNumRegs[tFn]
+                for r in 0..needR { regsHi[r] = val.HI_PRIM; regsLo[r] = val.PRIM_UNDEFINED }
+                pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+                if mod.fnNumParams[tFn] >= 1 { regsHi[pB] = pvH; regsLo[pB] = pvL }
+                fp = 0; frCbKind[0] = CB_PROMISE_REACT; frCbRes[0] = childP; frRetReg[0] = 0; frBase[0] = 0; frIsCtor[0] = 0; frPromId[0] = -1; frGenId[0] = -1
+                fp = 1; frFn[1] = tFn; frClos[1] = hLo; frBase[1] = 0; frPc[1] = 0; frRetReg[1] = 0; frIsCtor[1] = 0; frCbKind[1] = CB_NONE; frPromId[1] = -1; frGenId[1] = -1
+                sp = needR
+                resumed = true
+                break
+              } else {
+                a.settlePromise(childP, pst, pvH, pvL)
+              }
+            }
+          }
+          if resumed { break }
+          if !prog && !firedAny { break }
+        }
+        if resumed { continue }
+
+        // Check for unresolved host tool calls -> SPEC Section 5.3.2 Suspended envelope!
+        hasPendingTool = false
+        for ti in 0..a.toolCount {
+          if a.toolResolved[ti] == 0 { hasPendingTool = true; break }
+        }
+        if hasPendingTool {
+          return builtins.mkSuspendedJson(a, initialFuel - fuel, a.memPeak)
+        }
+        // Unwrap settled top-level Promise if returned directly
+        if rootHi == val.HI_PROMISE && rootLo < a.promCount {
+          if a.promState[rootLo] == arena.PROM_FULFILLED {
+            return builtins.mkCompletedJson(a, a.promValHi[rootLo], a.promValLo[rootLo], initialFuel - fuel, a.memPeak)
+          }
+          if a.promState[rootLo] == arena.PROM_REJECTED {
+            msg = builtins.valToStr(a, a.promValHi[rootLo], a.promValLo[rootLo])
+            return builtins.mkFaultedJson("UncaughtException", msg, 1, initialFuel - fuel)
+          }
+        }
+        return builtins.mkCompletedJson(a, rootHi, rootLo, initialFuel - fuel, a.memPeak)
       }
 
       // Check memory cap / trigger Mark-Sweep GC if OOM occurred
@@ -2442,6 +2668,14 @@ impl {
             }
           }
 
+          // Phase 3: Host Tool Call (`tools.<ns>.<fn>(...args)`) -> returns pending/settled Promise!
+          if fnHi == val.HI_TOOL_NS {
+            pid = execHostToolCall(a, fnLo, regsHi, regsLo, argStart, argc, preToolResArr)
+            regsHi[base + ra] = val.HI_PROMISE
+            regsLo[base + ra] = pid
+            continue
+          }
+
           if fnHi == val.HI_CLOSURE {
             if fp + 1 >= MAX_CALL_DEPTH {
               err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
@@ -2492,7 +2726,24 @@ impl {
               regsLo[newBase + rSlot] = rArr
             }
 
-            fp += 1
+            if hasAsyncOrGen {
+              // Phase 3: Generator function (`function*`) allocates suspended heap frame immediately!
+              if mod.fnIsGen[calleeFn] == 1 {
+                gId = a.allocFrame(calleeFn, fnLo, 0, needRegs, 0, -1, 1, thisHi, thisLo)
+                saveRegsToFrame(a, gId, regsHi, regsLo, newBase, needRegs)
+                regsHi[base + ra] = val.HI_GEN
+                regsLo[base + ra] = gId
+                continue
+              }
+              // Phase 3: Async function allocates result Promise on entry!
+              asyncPid = mod.fnIsAsync[calleeFn] == 1 ? a.allocPromise() : -1
+              fp += 1
+              frPromId[fp] = asyncPid
+              frGenId[fp] = -1
+            } else {
+              fp += 1
+            }
+
             frFn[fp] = calleeFn
             frClos[fp] = fnLo
             frBase[fp] = newBase
@@ -2505,6 +2756,61 @@ impl {
           } else if fnHi == val.HI_NATIVE {
             // Native built-in function dispatch (SPEC Section 7)
             nfId = fnLo
+            // Phase 3: new Promise((resolve, reject) => ...)
+            if nfId == builtins.NF_PROMISE_CTOR {
+              if argc < 1 || regsHi[argStart] != val.HI_CLOSURE {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Promise resolver is not a function")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+                continue
+              }
+              pid = a.allocPromise()
+              emptyA = a.allocArr(0)
+              resFn = a.allocBoundFn(val.HI_NATIVE, builtins.NF_PROMISE_DO_RESOLVE, val.HI_PROMISE, pid, emptyA)
+              rejFn = a.allocBoundFn(val.HI_NATIVE, builtins.NF_PROMISE_DO_REJECT, val.HI_PROMISE, pid, emptyA)
+              exClos = regsLo[argStart]; exFn = a.closFnId[exClos]; needR = mod.fnNumRegs[exFn]; cBase = sp
+              for r in 0..needR { regsHi[cBase + r] = val.HI_PRIM; regsLo[cBase + r] = val.PRIM_UNDEFINED }
+              pB = mod.fnIsArrow[exFn] == 1 ? 0 : 1
+              if mod.fnNumParams[exFn] >= 1 { regsHi[cBase + pB] = val.HI_BOUND_FN; regsLo[cBase + pB] = resFn }
+              if mod.fnNumParams[exFn] >= 2 { regsHi[cBase + pB + 1] = val.HI_BOUND_FN; regsLo[cBase + pB + 1] = rejFn }
+              fp += 1; frCbKind[fp] = CB_PROMISE_CTOR; frCbRes[fp] = pid; frRetReg[fp] = base + ra; frBase[fp] = sp; frIsCtor[fp] = 0; frPromId[fp] = -1; frGenId[fp] = -1
+              fp += 1; frFn[fp] = exFn; frClos[fp] = exClos; frBase[fp] = cBase; frPc[fp] = 0; frRetReg[fp] = base + ra; frIsCtor[fp] = 0; frCbKind[fp] = CB_NONE; frPromId[fp] = -1; frGenId[fp] = -1
+              sp = cBase + needR
+              continue
+            }
+            // Phase 3: Generator.prototype.next / return
+            if nfId == builtins.NF_GEN_NEXT || nfId == builtins.NF_GEN_RETURN {
+              if thisHi != val.HI_GEN || thisLo >= a.frameCount {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Generator method called on non-Generator")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+                continue
+              }
+              gId = thisLo
+              argH = argc >= 1 ? regsHi[argStart] : val.HI_PRIM
+              argL = argc >= 1 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if nfId == builtins.NF_GEN_RETURN || a.frameDone[gId] == 1 {
+                a.frameDone[gId] = 1
+                resObj = mkIterResult(a, nfId == builtins.NF_GEN_RETURN ? argH : val.HI_PRIM, nfId == builtins.NF_GEN_RETURN ? argL : val.PRIM_UNDEFINED, true)
+                regsHi[base + ra] = resObj.hi; regsLo[base + ra] = resObj.lo
+                continue
+              }
+              gFn = a.frameFnId[gId]; gClos = a.frameClosId[gId]; needR = a.frameRegCount[gId]; cBase = sp
+              if cBase + needR >= REG_STACK_CAP {
+                err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+                continue
+              }
+              loadRegsFromFrame(a, gId, regsHi, regsLo, cBase)
+              if a.framePc[gId] > 0 {
+                regsHi[cBase + a.frameDstReg[gId]] = argH
+                regsLo[cBase + a.frameDstReg[gId]] = argL
+              }
+              fp += 1
+              frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase
+              frPc[fp] = a.framePc[gId]; frRetReg[fp] = base + ra; frIsCtor[fp] = 0
+              frCbKind[fp] = CB_NONE; frPromId[fp] = -1; frGenId[fp] = gId
+              sp = cBase + needR
+              continue
+            }
             // Check Array/Map/Set HOF callbacks (map/filter/reduce/forEach/find/some/every/findIndex/flatMap/sort) -> trampoline frame!
             if (nfId >= builtins.NF_ARR_MAP && nfId <= builtins.NF_ARR_EVERY) || nfId == builtins.NF_ARR_FIND_INDEX || nfId == builtins.NF_ARR_FLAT_MAP || nfId == builtins.NF_MAP_FOR_EACH || nfId == builtins.NF_SET_FOR_EACH {
               isMapFe = nfId == builtins.NF_MAP_FOR_EACH
@@ -2895,16 +3201,55 @@ impl {
               }
             }
           }
+          // Phase 3: Returning from an async function or generator (zero cost for sync modules!)
+          if hasAsyncOrGen {
+            if frPromId[fp] >= 0 {
+              pId = frPromId[fp]
+              frPromId[fp] = -1
+              a.settlePromise(pId, arena.PROM_FULFILLED, retHi, retLo)
+              retHi = val.HI_PROMISE; retLo = pId
+            } else if frGenId[fp] >= 0 {
+              gId = frGenId[fp]
+              frGenId[fp] = -1
+              a.frameDone[gId] = 1
+              resObj = mkIterResult(a, retHi, retLo, true)
+              retHi = resObj.hi; retLo = resObj.lo
+            }
+          }
+
           if fp == 0 {
-            return builtins.mkCompletedJson(a, retHi, retLo, initialFuel - fuel, a.memPeak)
+            // If there are no pending microtasks/combinators/tool calls and result is not a Promise, fast exit!
+            if a.reactCount == 0 && a.combCount == 0 && a.toolCount == 0 && retHi != val.HI_PROMISE {
+              return builtins.mkCompletedJson(a, retHi, retLo, initialFuel - fuel, a.memPeak)
+            }
+            if frFn[0] == 0 {
+              rootDone = true; rootHi = retHi; rootLo = retLo
+            }
+            fp = -1
+            cachedFp = -1
+            continue
           }
           destReg = frRetReg[fp]
           fp -= 1
           cachedFp = -1
 
-          // Check if returning into a callback / Proxy / Setter / Sort trampoline driver frame!
+          // Check if returning into a callback / Proxy / Setter / Sort / Promise trampoline driver frame!
           if frCbKind[fp] != CB_NONE {
             cbKind = frCbKind[fp]
+            if cbKind == CB_PROMISE_REACT {
+              childP = frCbRes[fp]
+              a.settlePromise(childP, arena.PROM_FULFILLED, retHi, retLo)
+              fp -= 1
+              continue
+            }
+            if cbKind == CB_PROMISE_CTOR {
+              pId = frCbRes[fp]
+              cbDest = frRetReg[fp]
+              fp -= 1
+              regsHi[cbDest] = val.HI_PROMISE; regsLo[cbDest] = pId
+              sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+              continue
+            }
             if cbKind == CB_PROXY_SET {
               fp -= 1
               sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
@@ -3092,6 +3437,58 @@ impl {
           throwHi = regsHi[base + ra]
           throwLo = regsLo[base + ra]
           throwing = true
+        }
+
+        // 0x30 AWAIT ABC: suspend on Promise R[a], resume value into R[b] (SPEC Section 5.3)
+        48 => {
+          ah = regsHi[base + ra]; al = regsLo[base + ra]
+          if ah != val.HI_PROMISE || al >= a.promCount {
+            regsHi[base + rb] = ah; regsLo[base + rb] = al
+          } else {
+            a.drainCombinators()
+            pst = a.promState[al]
+            if pst == arena.PROM_FULFILLED {
+              regsHi[base + rb] = a.promValHi[al]; regsLo[base + rb] = a.promValLo[al]
+            } else if pst == arena.PROM_REJECTED {
+              throwHi = a.promValHi[al]; throwLo = a.promValLo[al]; throwing = true
+            } else {
+              // Suspend current async/top-level frame into flat heap AsyncFrame slab!
+              nRegs = mod.fnNumRegs[fid]
+              pId = frPromId[fp]
+              fId = a.allocFrame(fid, frClos[fp], frPc[fp], nRegs, rb, pId, 0, regsHi[base], regsLo[base])
+              saveRegsToFrame(a, fId, regsHi, regsLo, base, nRegs)
+              a.addReaction(al, val.HI_PRIM, val.PRIM_UNDEFINED, val.HI_PRIM, val.PRIM_UNDEFINED, 0, fId)
+              frPromId[fp] = -1
+              if fp > 0 {
+                destReg = frRetReg[fp]
+                fp -= 1
+                cachedFp = -1
+                regsHi[destReg] = val.HI_PROMISE; regsLo[destReg] = pId
+                sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+              } else {
+                fp = -1
+                cachedFp = -1
+              }
+            }
+          }
+        }
+
+        // 0x31 YIELD ABC: suspend generator yielding R[a], resume next(arg) into R[b]
+        49 => {
+          gId = frGenId[fp]
+          yHi = regsHi[base + ra]; yLo = regsLo[base + ra]
+          if gId >= 0 {
+            saveRegsToFrame(a, gId, regsHi, regsLo, base, mod.fnNumRegs[fid])
+            a.framePc[gId] = frPc[fp]
+            a.frameDstReg[gId] = rb
+            frGenId[fp] = -1
+          }
+          resObj = mkIterResult(a, yHi, yLo, false)
+          destReg = frRetReg[fp]
+          fp -= 1
+          cachedFp = -1
+          regsHi[destReg] = resObj.hi; regsLo[destReg] = resObj.lo
+          sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
         }
 
         // 0x32 ITER_INIT ABC (rc==0: for..of, rc==1: for..in)
@@ -3284,6 +3681,43 @@ impl {
           } else {
             nv = val.mkNum(builtins.valToFloat(a, h1, l1) + (k8 + 0.0))
             regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
+          }
+        }
+
+        // 0x3F OP_SHR_SMI ABC: R[a] = toInt32(R[b]) >> (c & 31)
+        63 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          i1 = h1 == val.HI_SMI ? (l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
+          res = i1.shr(rc)
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = res < 0 ? (res + val.U32_MOD) : res
+        }
+
+        // 0x40 OP_BOR_SMI ABC: R[a] = toInt32(R[b]) | signed8(c)
+        64 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          k8 = rc >= 128 ? (rc - 256) : rc
+          i1 = h1 == val.HI_SMI ? (l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
+          res = k8 == 0 ? i1 : i1.or(k8)
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = res < 0 ? (res + val.U32_MOD) : res
+        }
+
+        // 0x41 OP_BAND_SMI ABC: R[a] = toInt32(R[b]) & c
+        65 => {
+          h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
+          i1 = h1 == val.HI_SMI ? (l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
+          regsHi[base + ra] = val.HI_SMI
+          regsLo[base + ra] = i1.and(rc)
+        }
+
+        // 0x42 OP_LE_SMI_JMP_FALSE ABC: if !(R[a] <= signed8(b)) pc += c
+        66 => {
+          h1 = regsHi[base + ra]; l1 = regsLo[base + ra]
+          k8 = rb >= 128 ? (rb - 256) : rb
+          le = h1 == val.HI_SMI ? ((l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1) <= k8) : (builtins.valToFloat(a, h1, l1) <= (k8 + 0.0))
+          if !le {
+            frPc[fp] = frPc[fp] + rc
           }
         }
 
