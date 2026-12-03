@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build/
+*.wasm
+*.o
+*.so
+*.a
+*.ll
+.DS_Store
