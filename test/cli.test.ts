@@ -237,7 +237,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const listRes = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     assert.deepEqual(
       listRes.result.tools.map((t: any) => t.name),
-      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume", "exocomp_batch", "exocomp_explain", "exocomp_stats"],
+      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume", "exocomp_batch", "exocomp_explain", "exocomp_stats", "exocomp_profile"],
     );
     const evalCall = await mcpRpc({
       jsonrpc: "2.0",
@@ -906,7 +906,17 @@ return u.name.toUpperCase() + ":" + u.score;`,
           params: { name: "exocomp_eval", arguments: { code: "return 6 * 7;" } },
         }) +
         "\n" +
-        JSON.stringify({ jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: "exocomp://stats" } }) +
+        JSON.stringify({ id: 5, jsonrpc: "2.0", method: "resources/read", params: { uri: "exocomp://stats" } }) +
+        "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: {
+            name: "exocomp_profile",
+            arguments: { code: "const sq = (x) => x * x; return sq(9);", iters: 3 },
+          },
+        }) +
         "\n",
       encoding: "utf8",
     })
@@ -919,10 +929,15 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const capsDoc = JSON.parse(mcpResLines[2].result.contents[0].text);
     assert.equal(capsDoc.caps, "none");
     assert.equal(capsDoc.security.evalDisabled, true);
-    assert.equal(capsDoc.tools.length, 11);
+    assert.equal(capsDoc.tools.length, 12);
     const statsDoc = JSON.parse(mcpResLines[4].result.contents[0].text);
     assert.equal(statsDoc.totalEvals, 1);
     assert.equal(statsDoc.tier0Evals, 1);
+    const mcpProf = JSON.parse(mcpResLines[5].result.content[0].text);
+    assert.equal(mcpProf.status, "completed");
+    assert.equal(mcpProf.value, 81);
+    assert.equal(mcpProf.tier1.eligible, true);
+    assert.ok(mcpProf.tier0.fuelUsed > 0);
 
     // 28. `exocomp profile` unified Tier 0 / Tier 1 AOT+SIMD / V8 parity & speedup profiler
     const profCode = `const a = new Array(256).fill(1.5); let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s;`;

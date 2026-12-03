@@ -976,24 +976,24 @@ export const BETS = defineBets({
       "TOMBSTONED & REVERTED: Counterbalanced ABBA (`experiments/bench.ts ab`, `n=15`) showed `42.048ms -> 44.514ms` (`+2.466ms` / `+5.87%`, `p=0.1035`, `CI95=[-0.57, +5.50]`). Duplicating the 40-line `OP_CALL` fast path inside the giant `runVm` dispatch function increased register pressure / WASM spill overhead; reverted `src/vm.verin` cleanly.",
   },
   phase5WasmSimdElementwiseMinMaxAllTypedArrays: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 32-byte/iter WASM 128-bit SIMD elementwise 2-array (`y[i] = Math.max/min(y[i], x[i])`) and 3-array out-of-place (`out[i] = Math.max/min(a[i], b[i])`, alias-guarded) across all 4 TypedArrays — Float32Array (`f32x4.max`/`min`, 8 floats/iter), Float64Array (`f64x2.max`/`min`, 4 doubles/iter), Int32Array (`i32x4.max_s`/`min_s`, 8 elems/iter), and Uint8Array (`i8x16.max_u`/`min_u`, 32 bytes/iter) — in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >4x-41x with 100% Object.is IEEE-754/integer parity and zero Tier 0 VM overhead.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5AD, 30/30 PASS): 8 kernels in 3,244B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/INT32_MIN/0..255 + partial-overlap alias fallback) runs n=15 medians vs V8 JIT: min3U8(16KB)=1.045us (**41.27x**, 15.7 GB/s), maxBufU8(16KB)=1.282us (**30.59x**), maxBufI32(4K)=0.710us (**14.22x**, 23.1 GB/s), min3I32(4K)=1.041us (**10.43x**), min3F32(4K)=1.634us (**7.40x**), maxBufF32(4K)=1.633us (**7.15x**), min3F64(4K)=3.286us (**4.97x**), maxBufF64(4K)=3.718us (**4.65x**); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 8 elementwise min/max SIMD kernels across all 4 TypedArrays (`min3U8` 41.27x, `maxBufU8` 30.59x, `maxBufI32` 14.22x, `min3F32` 7.40x, `min3F64` 4.97x vs V8) verified in Phase 5AD.",
   },
   exocompSdkToolTraceAndRetryPolicy: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding structured `toolTrace` telemetry (`turn`, `callId`, `tool`, `durationMs`, `attempts`, `ok`, `error`) plus optional `toolRetries` and `toolTimeoutMs` resilience policies to `sandbox.runAgent()` in src/sdk.ts improves AI Agent observability and reliability in production hosts with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/sdk.test.ts PASS: verified `toolTrace` capturing turn/id/name/args/ok/durationMs/attempts/error, `toolRetries: 2` recovering a flaky tool on attempt #3, and `toolTimeoutMs: 25` cleanly surfacing timeout errors to isolate `try/catch` while logging failed trace entries.",
+      "BANKED (proven across 7 cycles): SDK `toolTrace`, `toolRetries`, and `toolTimeoutMs` verified in CI.",
   },
   phase5WasmSimdFloatEqIndexOfAndU8I32Bitwise3: {
     status: "accretive",
@@ -1114,6 +1114,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp profile -e ... --iters 3 --compare-v8 --json` and human output reporting Tier 0 VM median/cold/fuel/mem, Tier 1 WASM + 128-bit SIMD compile/median/speedup, Node V8 parity & speedup, and shell completion registration.",
+  },
+  phase5AotArrowHelpersAndSimdArrayFill: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Preserving arrow-function return-type annotations in src/parser.verin, promoting non-capturing top-level `const f = (...) => ...` arrow functions (both concise expression & block bodies) and `const f = function(...) {}` expressions across src/aot/guard.verin, wasm_aot.verin, and llvm_aot.verin (with TDZ soundness & call-site TypedArray SIMD inference), and upgrading `new Array(N).fill(nonZero)` initialization in wasm_aot.verin to 32-byte/iter `f64x2.splat` + 2×`v128.store` cuts `plainJsArrayDot4096` latency significantly (>6x-9x vs V8 JIT) while unlocking modern arrow-heavy TS/JS AOT+SIMD with 100% soundness.",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AK, 37/37 PASS): typed TS arrow libraries (`sq`, `dot`, `addFn`) and zero-annotation plain JS arrow/funcExpr scripts with 32B/iter SIMD `new Array(N).fill(nonZero)` (incl. odd tail N=7) compile cleanly to Safe==Fast byte-identical `.wasm` & `opt -passes=verify`/`clang -O3` LLVM native matching V8 bit-for-bit, while rejecting all 3 soundness guards (TDZ order, mutable `let`, closure capture). Benchmark (n=15, zero annotations, zero TypedArrays): `arrowDot4096_plainJs` (555B .wasm) = 4.09us (**7.88x faster than Node V8 JIT** 32.20us & **9,415x vs Tier 0 VM** 38.48ms); `plainJsArrayDot4096_simdFill` (520B .wasm) = 5.66us (**7.01x faster than V8 JIT** 39.72us & **108,591x vs Tier 0 VM** 614.80ms).",
+  },
+  exocompMcpProfileToolAndSdkRunAgentAll: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `exocomp_profile` as the 12th MCP tool on `exocomp --mcp` in bin/exocomp.ts (returning Tier 0 fuel/mem/timing, Tier 1 WASM+SIMD eligibility/speedup, and bytecode telemetry) and adding `pool.runAgentAll(tasks)` to `createExocompPool()` in src/sdk.ts improves AI agent self-profiling and concurrent multi-agent batch ergonomics with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts (dxAxScore=100/100) & test/sdk.test.ts (2/2 PASS): verified MCP exposing 12 tools including `exocomp_profile` returning Tier 0 fuel/timing & Tier 1 eligibility/speedup, and `pool.runAgentAll()` running 5 concurrent multi-turn Code Mode agents capped at `size=2` in exact input order.",
   },
 });
 

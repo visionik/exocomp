@@ -125,6 +125,27 @@ interface {
   /// Match `<localTypedArr>.length` with statically known length (returns >= 0 or -1).
   pure fn matchStaticArrLen(ast: parser.AstPool, plan: AotFnPlan, nodeId: int): int
 
+  /// Extract function AST node from top-level `function f()` or `const f = (...) => ...` / `function(...) {}` (else NO_NODE).
+  pure fn topFnNode(ast: parser.AstPool, stmt: int): int
+
+  /// Extract bound identifier nameId from top-level function declaration or `const f = ...` arrow/funcExpr.
+  pure fn topFnNameId(ast: parser.AstPool, stmt: int): int
+
+  /// Parameter slice offset for NK_FUNC_DECL / NK_FUNC_EXPR / NK_ARROW_FN.
+  pure fn fnParamsOff(ast: parser.AstPool, fnNode: int): int
+
+  /// Parameter count for NK_FUNC_DECL / NK_FUNC_EXPR / NK_ARROW_FN.
+  pure fn fnParamsLen(ast: parser.AstPool, fnNode: int): int
+
+  /// Body node (block or expression) for NK_FUNC_DECL / NK_FUNC_EXPR / NK_ARROW_FN.
+  pure fn fnBodyNode(ast: parser.AstPool, fnNode: int): int
+
+  /// True when `fnNode` is a concise expression-body arrow (`x => x * x`).
+  pure fn fnIsExprBody(ast: parser.AstPool, fnNode: int): bool
+
+  /// True when `stmt` is registered as an eligible top-level function in `tbl`.
+  pure fn isEligibleTopFnStmt(tbl: AotModTable, stmt: int): bool
+
   /// Build module-wide fixed-point AOT eligibility table for cross-function calls (default zero-import WASM mode).
   pure fn buildModTable(ast: parser.AstPool): AotModTable
 
@@ -433,6 +454,46 @@ impl {
     return plan.varStaticLen[sl]
   }
 
+  fn topFnNode {
+    if (stmt == parser.NO_NODE) { return parser.NO_NODE }
+    sk = ast.kind[stmt]
+    if (sk == parser.NK_FUNC_DECL && ast.a[stmt] != parser.NO_NODE) { return stmt }
+    if (sk == parser.NK_VAR_DECL && ast.a[stmt] == 2 && ast.d[stmt] == parser.NO_NODE && ast.c[stmt] != parser.NO_NODE) {
+      initN = ast.c[stmt]
+      ik = ast.kind[initN]
+      if (ik == parser.NK_ARROW_FN || ik == parser.NK_FUNC_EXPR) { return initN }
+    }
+    return parser.NO_NODE
+  }
+
+  fn topFnNameId {
+    if (ast.kind[stmt] == parser.NK_FUNC_DECL) { return ast.a[stmt] }
+    return ast.b[stmt]
+  }
+
+  fn fnParamsOff {
+    return ast.kind[fnNode] == parser.NK_ARROW_FN ? ast.a[fnNode] : ast.b[fnNode]
+  }
+
+  fn fnParamsLen {
+    return ast.kind[fnNode] == parser.NK_ARROW_FN ? ast.b[fnNode] : ast.c[fnNode]
+  }
+
+  fn fnBodyNode {
+    return ast.kind[fnNode] == parser.NK_ARROW_FN ? ast.c[fnNode] : ast.d[fnNode]
+  }
+
+  fn fnIsExprBody {
+    return ast.kind[fnNode] == parser.NK_ARROW_FN && ast.d[fnNode] == 1
+  }
+
+  fn isEligibleTopFnStmt {
+    for i in 0..tbl.count {
+      if tbl.fnNodeIds[i] == stmt && tbl.fnEligible[i] == 1 { return true }
+    }
+    return false
+  }
+
   pure fn isSupportedBinOp(op: int): bool {
     return op == lexer.TK_PLUS || op == lexer.TK_MINUS || op == lexer.TK_STAR || op == lexer.TK_SLASH || op == lexer.TK_PERCENT || op == lexer.TK_AMP || op == lexer.TK_PIPE || op == lexer.TK_CARET || op == lexer.TK_SHL || op == lexer.TK_SHR || op == lexer.TK_USHR || op == lexer.TK_LT || op == lexer.TK_LE || op == lexer.TK_GT || op == lexer.TK_GE || op == lexer.TK_EQEQ || op == lexer.TK_NEQEQ
   }
@@ -715,14 +776,15 @@ impl {
     return true
   }
 
-  pure fn checkSignature(ast: parser.AstPool, fnNodeId: int): bool {
-    if ast.kind[fnNodeId] != parser.NK_FUNC_DECL { return false }
-    fl = ast.flags[fnNodeId]
+  pure fn checkSignature(ast: parser.AstPool, stmt: int): bool {
+    fnN = topFnNode(ast, stmt)
+    if (fnN == parser.NO_NODE) { return false }
+    fl = ast.flags[fnN]
     if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 { return false }
-    if ast.a[fnNodeId] == parser.NO_NODE { return false }
-    if lookupNodeType(ast, fnNodeId) != parser.TY_NUMBER { return false }
-    pOff = ast.b[fnNodeId]
-    pLen = ast.c[fnNodeId]
+    if topFnNameId(ast, stmt) == parser.NO_NODE { return false }
+    if lookupNodeType(ast, fnN) != parser.TY_NUMBER { return false }
+    pOff = fnParamsOff(ast, fnN)
+    pLen = fnParamsLen(ast, fnN)
     for i in 0..pLen {
       pNode = ast.children[pOff + i]
       if ast.b[pNode] != parser.NO_NODE || ast.c[pNode] == 1 { return false }
@@ -731,15 +793,16 @@ impl {
     return true
   }
 
-  pure fn checkInferredSignature(ast: parser.AstPool, fnNodeId: int): bool {
-    if ast.kind[fnNodeId] != parser.NK_FUNC_DECL { return false }
-    fl = ast.flags[fnNodeId]
+  pure fn checkInferredSignature(ast: parser.AstPool, stmt: int): bool {
+    fnN = topFnNode(ast, stmt)
+    if (fnN == parser.NO_NODE) { return false }
+    fl = ast.flags[fnN]
     if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 { return false }
-    if ast.a[fnNodeId] == parser.NO_NODE { return false }
+    if topFnNameId(ast, stmt) == parser.NO_NODE { return false }
     // Return type must be `: number` or completely unannotated (rejects explicit `: any`, `: string`, `: boolean`)
-    if hasTypeAnnotation(ast, fnNodeId) && lookupNodeType(ast, fnNodeId) != parser.TY_NUMBER { return false }
-    pOff = ast.b[fnNodeId]
-    pLen = ast.c[fnNodeId]
+    if hasTypeAnnotation(ast, fnN) && lookupNodeType(ast, fnN) != parser.TY_NUMBER { return false }
+    pOff = fnParamsOff(ast, fnN)
+    pLen = fnParamsLen(ast, fnN)
     for i in 0..pLen {
       pNode = ast.children[pOff + i]
       if ast.b[pNode] != parser.NO_NODE || ast.c[pNode] == 1 { return false }
@@ -877,7 +940,7 @@ impl {
     for i in 0..rootLen {
       st0 = ast.children[rootOff + i]
       sk0 = ast.kind[st0]
-      if (sk0 != parser.NK_EMPTY && sk0 != parser.NK_FUNC_DECL) {
+      if (sk0 != parser.NK_EMPTY && topFnNode(ast, st0) == parser.NO_NODE) {
         lastExec = st0
       }
     }
@@ -888,7 +951,8 @@ impl {
       stmt = ast.children[rootOff + i]
       sk = ast.kind[stmt]
       if (sk == parser.NK_EMPTY) { continue }
-      if (sk == parser.NK_VAR_DECL) {
+      fnN = topFnNode(ast, stmt)
+      if (sk == parser.NK_VAR_DECL && fnN == parser.NO_NODE) {
         // Collect top-level `const NAME = <numLit | -numLit | +numLit | Math.CONST | boolLit>` before any executable stmt (TDZ-sound)
         if (!seenExecStmt && ast.a[stmt] == 2 && ast.d[stmt] == parser.NO_NODE && ast.c[stmt] != parser.NO_NODE) {
           initN = ast.c[stmt]
@@ -923,7 +987,7 @@ impl {
             constLo.push(loC)
             constHi.push(hiC)
             constCnt += 1
-          } else {
+          } else if (ik != parser.NK_NEW && ik != parser.NK_ARRAY_LIT) {
             seenExecStmt = true
           }
         } else {
@@ -931,14 +995,16 @@ impl {
         }
         continue
       }
-      if (sk != parser.NK_FUNC_DECL) {
+      if (fnN == parser.NO_NODE) {
         seenExecStmt = true
         continue
       }
-      nid = ast.a[stmt]
+      // TDZ soundness: `const f = (...) => ...` / `function(...) {}` is only promotable before any executable stmt!
+      if (sk == parser.NK_VAR_DECL && seenExecStmt) { continue }
+      nid = topFnNameId(ast, stmt)
       if (nid == parser.NO_NODE) { continue }
-      pOff = ast.b[stmt]
-      pLen = ast.c[stmt]
+      pOff = fnParamsOff(ast, fnN)
+      pLen = fnParamsLen(ast, fnN)
       fnNodeIds.push(stmt)
       fnNameIds.push(nid)
       fnParams.push(pLen)
@@ -992,8 +1058,7 @@ impl {
         for z in 0..tbl.fnParamTypes.len { infState.push(0) }
         for i in 0..rootLen {
           stA = ast.children[rootOff + i]
-          skA = ast.kind[stA]
-          if (skA == parser.NK_FUNC_DECL || skA == parser.NK_EMPTY) { continue }
+          if (ast.kind[stA] == parser.NK_EMPTY || topFnNode(ast, stA) != parser.NO_NODE) { continue }
           collectCallArgTypes(ast, tbl, stA, topArrNames, topArrTypes, infState, 0)
         }
         // Up to 4 rounds of monotone propagation across helper-to-helper calls
@@ -1001,9 +1066,9 @@ impl {
           propChanged = false
           for r in 0..cnt {
             if tbl.fnEligible[r] == 0 || tbl.fnInferred[r] == 0 { continue }
-            fnN = tbl.fnNodeIds[r]
-            pOff = ast.b[fnN]
-            pLen = ast.c[fnN]
+            fnN = topFnNode(ast, tbl.fnNodeIds[r])
+            pOff = fnParamsOff(ast, fnN)
+            pLen = fnParamsLen(ast, fnN)
             tpOff = tbl.fnParamOff[r]
             conflict = false
             for p in 0..pLen {
@@ -1029,9 +1094,9 @@ impl {
           if propRound == 3 || (!propChanged && propRound > 0) { break }
           for r in 0..cnt {
             if tbl.fnEligible[r] == 0 { continue }
-            fnN = tbl.fnNodeIds[r]
-            pOff = ast.b[fnN]
-            pLen = ast.c[fnN]
+            fnN = topFnNode(ast, tbl.fnNodeIds[r])
+            pOff = fnParamsOff(ast, fnN)
+            pLen = fnParamsLen(ast, fnN)
             tpOff = tbl.fnParamOff[r]
             hasArrP = false
             for p in 0..pLen {
@@ -1044,7 +1109,7 @@ impl {
               hNames.push(ast.a[ast.children[pOff + p]])
               hTypes.push(tbl.fnParamTypes[tpOff + p])
             }
-            collectCallArgTypes(ast, tbl, ast.d[fnN], hNames, hTypes, infState, 0)
+            collectCallArgTypes(ast, tbl, fnBodyNode(ast, fnN), hNames, hTypes, infState, 0)
           }
         }
       }
@@ -1058,9 +1123,11 @@ impl {
       rounds += 1
       for i in 0..cnt {
         if tbl.fnEligible[i] == 0 { continue }
-        fnN = tbl.fnNodeIds[i]
-        pOff = ast.b[fnN]
-        pLen = ast.c[fnN]
+        fnN = topFnNode(ast, tbl.fnNodeIds[i])
+        pOff = fnParamsOff(ast, fnN)
+        pLen = fnParamsLen(ast, fnN)
+        bNode = fnBodyNode(ast, fnN)
+        isExprB = fnIsExprBody(ast, fnN)
         tpOff = tbl.fnParamOff[i]
         vars = u32[](cap: pLen + 8)
         vTypes = u8[](cap: pLen + 8)
@@ -1070,9 +1137,9 @@ impl {
           vTypes.push(tbl.fnParamTypes[tpOff + p])
           vLens.push(-1)
         }
-        okBody = checkStmt(ast, tbl, ast.d[fnN], vars, vTypes, vLens, false, 0, 0, 0)
+        okBody = isExprB ? checkExpr(ast, tbl, bNode, vars, vTypes, vLens, 0) : checkStmt(ast, tbl, bNode, vars, vTypes, vLens, false, 0, 0, 0)
         if okBody && tbl.fnInferred[i] == 1 {
-          okBody = stmtAlwaysReturns(ast, ast.d[fnN], 0) && checkMainReturnsNumeric(ast, ast.d[fnN], 0) && hasNoUninitVar(ast, ast.d[fnN], 0)
+          okBody = isExprB ? isNumericValueExpr(ast, bNode) : (stmtAlwaysReturns(ast, bNode, 0) && checkMainReturnsNumeric(ast, bNode, 0) && hasNoUninitVar(ast, bNode, 0))
         }
         if !okBody {
           tbl.fnEligible[i] = 0
@@ -1105,9 +1172,11 @@ impl {
             r2 += 1
             for i in 0..cnt {
               if tbl.fnEligible[i] == 0 { continue }
-              fnN = tbl.fnNodeIds[i]
-              pOff = ast.b[fnN]
-              pLen = ast.c[fnN]
+              fnN = topFnNode(ast, tbl.fnNodeIds[i])
+              pOff = fnParamsOff(ast, fnN)
+              pLen = fnParamsLen(ast, fnN)
+              bNode = fnBodyNode(ast, fnN)
+              isExprB = fnIsExprBody(ast, fnN)
               tpOff = tbl.fnParamOff[i]
               vars = u32[](cap: pLen + 8)
               vTypes = u8[](cap: pLen + 8)
@@ -1117,7 +1186,8 @@ impl {
                 vTypes.push(tbl.fnParamTypes[tpOff + p])
                 vLens.push(-1)
               }
-              if !checkStmt(ast, tbl, ast.d[fnN], vars, vTypes, vLens, false, 0, 0, 0) {
+              ok2 = isExprB ? checkExpr(ast, tbl, bNode, vars, vTypes, vLens, 0) : checkStmt(ast, tbl, bNode, vars, vTypes, vLens, false, 0, 0, 0)
+              if !ok2 {
                 tbl.fnEligible[i] = 0
                 ch2 = true
               }
@@ -1141,33 +1211,40 @@ impl {
     empty = u32[](cap: 0)
     emptyT = u8[](cap: 0)
     emptyI = i32[](cap: 0)
-    if ast.kind[fnNodeId] != parser.NK_FUNC_DECL {
+    fnN = topFnNode(ast, fnNodeId)
+    if fnN == parser.NO_NODE {
       return AotFnPlan { eligible: false, reason: "not a function declaration", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
     }
-    fl = ast.flags[fnNodeId]
+    fl = ast.flags[fnN]
     if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 {
       return AotFnPlan { eligible: false, reason: "async/generator requires Tier 0 state machine", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
     }
-    nameId = ast.a[fnNodeId]
+    nameId = topFnNameId(ast, fnNodeId)
     if nameId == parser.NO_NODE {
       return AotFnPlan { eligible: false, reason: "anonymous function", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
     }
     fnName = ast.getName(nameId)
-    infRowIdx = -1
+    // Verify function is registered & eligible in tbl (enforces TDZ for `const fn = (...) => ...`!)
+    tblRow = -1
     for i in 0..tbl.count {
-      if tbl.fnNodeIds[i] == fnNodeId && tbl.fnEligible[i] == 1 && tbl.fnInferred[i] == 1 {
-        infRowIdx = i
+      if tbl.fnNodeIds[i] == fnNodeId {
+        tblRow = i
         break
       }
     }
-    retTy = lookupNodeType(ast, fnNodeId)
-    if retTy != parser.TY_NUMBER && !(infRowIdx >= 0 && !hasTypeAnnotation(ast, fnNodeId)) {
+    if tblRow < 0 {
+      return AotFnPlan { eligible: false, reason: "function binding requires Tier 0 (TDZ or non-const)", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
+    }
+    infRowIdx = (tbl.fnEligible[tblRow] == 1 && tbl.fnInferred[tblRow] == 1) ? tblRow : -1
+    retTy = lookupNodeType(ast, fnN)
+    if retTy != parser.TY_NUMBER && !(infRowIdx >= 0 && !hasTypeAnnotation(ast, fnN)) {
       return AotFnPlan { eligible: false, reason: "return type is not annotated 'number'", fnNodeId: fnNodeId, fnName: fnName, paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
     }
 
-    pOff = ast.b[fnNodeId]
-    pLen = ast.c[fnNodeId]
-    bodyNode = ast.d[fnNodeId]
+    pOff = fnParamsOff(ast, fnN)
+    pLen = fnParamsLen(ast, fnN)
+    bodyNode = fnBodyNode(ast, fnN)
+    isExprB = fnIsExprBody(ast, fnN)
     vars = u32[](cap: pLen + 8)
     vTypes = u8[](cap: pLen + 8)
     vLens = i32[](cap: pLen + 8)
@@ -1188,7 +1265,8 @@ impl {
       vLens.push(-1)
     }
 
-    if !checkStmt(ast, tbl, bodyNode, vars, vTypes, vLens, false, 0, 0, 0) {
+    okBody = isExprB ? checkExpr(ast, tbl, bodyNode, vars, vTypes, vLens, 0) : checkStmt(ast, tbl, bodyNode, vars, vTypes, vLens, false, 0, 0, 0)
+    if !okBody {
       return AotFnPlan { eligible: false, reason: "body contains dynamic/heap/Proxy operations (falling back to Tier 0)", fnNodeId: fnNodeId, fnName: fnName, paramCount: pLen, localCount: vars.len, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
     }
 
@@ -1282,7 +1360,7 @@ impl {
     for i in 0..rootLen {
       stmt = ast.children[rootOff + i]
       sk = ast.kind[stmt]
-      if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY) { continue }
+      if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY || isEligibleTopFnStmt(tbl, stmt)) { continue }
       // Reject uninitialized top-level vars (JS value is `undefined`, not `0`)
       if sk == parser.NK_VAR_DECL && ast.c[stmt] == parser.NO_NODE {
         return AotFnPlan { eligible: false, reason: "uninitialized top-level var", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0 }
