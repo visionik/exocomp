@@ -686,6 +686,21 @@ return u.name.toUpperCase() + ":" + u.score;`,
     assert.equal(explainOut.tier0Fallbacks[0].name, "greet");
     assert.ok(explainOut.tier0Fallbacks[0].hint.length > 10);
 
+    // 21b. `exocomp explain` exposes `hasMain`, `mainSimd`, `usesMemory`, `llvmHasMain` for local-TypedArray SIMD scripts
+    const mainSimdCode = `const a = new Float32Array(256); for (let i = 0; i < a.length; i++) a[i] = 2.5; let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s;`;
+    const explainMainJson = JSON.parse(
+      execFileSync(process.execPath, [CLI, "explain", "-e", mainSimdCode, "--json"], { encoding: "utf8" }),
+    );
+    assert.equal(explainMainJson.status, "completed");
+    assert.equal(explainMainJson.hasMain, true);
+    assert.equal(explainMainJson.hasMainTier1, true);
+    assert.equal(explainMainJson.mainSimd, true);
+    assert.equal(explainMainJson.usesMemory, true);
+    assert.equal(explainMainJson.llvmHasMain, true);
+    const explainMainHuman = execFileSync(process.execPath, [CLI, "explain", "-e", mainSimdCode], { encoding: "utf8" });
+    assert.match(explainMainHuman, /Tier 1 WASM AOT \+ 128-bit SIMD \(__exo_main\)/);
+    assert.match(explainMainHuman, /\[linear-mem\]/);
+
     // 22. `exocomp serve --cors --token <secret>` CORS preflight + Bearer auth enforcement
     const authSrv = spawn(process.execPath, [CLI, "serve", "--port", "0", "--cors", "--token", "exo-secret-99"], {
       stdio: ["ignore", "pipe", "pipe"],

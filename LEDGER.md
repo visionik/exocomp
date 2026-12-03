@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 14 | `true` |
-| **Banked** (folded into core) | 70 | core |
+| **Banked** (folded into core) | 72 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 13 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5WasmSimdU8RangeMinMaxBitwiseAndI32AbsNeg` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5Z, 26/26 PASS): 10 kernels in 3,329B .wasm (Safe==Fast byte-identical, verified across lengths 0..256 on all bytes 0..255, NaN/-Inf/+Inf, reversed/OOB range fallback & INT32_MIN=-2147483648) runs n=15 medians vs V8 JIT (16KB U8 / 4096 I32): minU8Math=0.455us (**71.35x** vs V8 32.498us, 36.0 GB/s — new all-time record!), orMaskU8=0.636us (**47.84x**, 25.8 GB/s), maxU8=0.425us (**47.10x**, 38.5 GB/s), countRangeU8=1.007us (**46.31x**, 16.3 GB/s), notU8=0.875us (**35.83x**, 18.7 GB/s), andMaskU8=0.653us (**28.82x**, 25.1 GB/s), orBufU8/andBufU8=0.82us (**28x**), absI32=0.582us (**9.87x**, 28.1 GB/s), negOutI32=0.732us (6.39x, 22.4 GB/s); zero edits to Tier 0 VM/arena/IR. |
-| `exocompCliCheckDirectoryAndStdioStats` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp check <dir> --json` auditing multi-file agent directories (merging SPEC 5.2 tool manifests & failing non-zero when `eval()` is present) and `--stdio` `op: 'stats'` reporting `evals`, `tier0Evals`, `tier1Evals`, and `aotCacheHits`. |
 | `phase5WasmSimdI32x4ShiftsSearchCountAndEq` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AA, 27/27 PASS): 7 kernels in 2,298B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on INT32_MIN/-1/shifts 0..33/non-i32 targets 1.5,NaN,2147483648,-0 & lanes 0..7) runs n=15 medians vs V8 JIT (4096 I32 / 16KB): replaceI32=0.916us (**10.46x**, 17.9 GB/s), arraysEqualI32=1.005us (**9.28x**, 16.3 GB/s), countEqI32=1.086us (**7.52x**, 15.1 GB/s), indexOfI32=0.876us (**5.53x**, 18.7 GB/s), shlI32=0.930us (**5.12x**, 17.6 GB/s), ushrI32=0.925us (**5.03x**, 17.7 GB/s), shrI32=0.982us (4.79x, 16.7 GB/s); zero edits to Tier 0 VM/arena/IR. |
 | `exocompCliCompletionAndJsonVersionInfo` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp --version --json` emitting structured runtime/caps/features/aotTargets JSON and `exocomp completion bash`, `zsh`, and `fish` generating complete shell completion scripts covering all 19 subcommands and flags. |
 | `phase5WasmSimdFloatThresholdCountAndI32RangeClamp` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AB, 28/28 PASS): 9 kernels in 1,993B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on NaN/-0/±Inf/0.1 non-f32 fallback/INT32_MIN/INT32_MAX & reversed-bounds fallback) runs n=15 medians vs V8 JIT (n=4096): clampI32=0.666us (**17.94x**, 24.6 GB/s), countRangeI32=1.312us (**9.30x**, 12.5 GB/s), countLeF32=1.070us (**6.13x**, 15.3 GB/s), countGtF32=1.089us (**5.91x**, 15.0 GB/s), countLeF64=2.179us (3.09x, 15.0 GB/s), countGtF64=2.217us (2.96x, 14.8 GB/s); zero edits to Tier 0 VM/arena/IR. |
@@ -42,8 +40,10 @@
 | `phase5WasmSimdFloatEqIndexOfAndU8I32Bitwise3` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5AE, 31/31 PASS): 9 kernels in 3,282B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on -0==+0, NaN!=NaN, non-f32-exact 0.1 fallback & 3-array bitwise) runs n=15 medians vs V8 JIT: xor3U8(16KB)=1.042us (**35.56x**, 15.7 GB/s), and3U8(16KB)=1.057us (**35.21x**), or3U8(16KB)=1.049us (**34.96x**), eqF32(4K)=1.084us (**10.00x**, 15.1 GB/s), and3I32(4K)=1.028us (**6.37x**, 15.9 GB/s), or3I32(4K)=1.097us (**6.12x**), indexOfF32(4K)=1.177us (**4.69x**), eqF64(4K)=4.740us (**3.26x**), indexOfF64(4K)=6.929us (1.53x); zero edits to Tier 0 VM/arena/IR. |
 | `exocompServeOpenApiSchemaAndInspectEndpoint` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` returning valid OpenAPI 3.1.0 schema with `x-exocomp` zero-cap metadata and all 13 HTTP routes, and authenticated `POST /inspect` returning verified bytecode `codeCount` and Type Sidecar `typeAnnotations`. |
 | `phase5AotUnannotatedJsClosedScriptInference` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AF, 32/32 PASS): plain unannotated JS (`fib`, `gcd`, `isPrime` with zero TS types) compiles cleanly to byte-identical Safe==Fast `.wasm` (`hasMain=true`) and `opt -passes=verify` + `clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 5 soundness negative cases (stringCall, boolReturn, missingReturnPath, uninitLocal, explicitAny). Benchmark (n=15) on ZERO-ANNOTATION JS: `fib(26)`=1.181ms (**2.14x faster than V8 JIT** 2.531ms, 138B .wasm); `sumPrimes(4000)`=138.9us (**4,209x over Tier 0 VM** 584.6ms & **1.35x faster than V8 JIT** 188.2us, 309B .wasm). |
+| `phase5AotLocalTypedArrayAllocAndSimdMain` | benchMs, dxAxScore, parityPassRate | test/phase5-aot.test.ts (Phase 5AG, 33/33 PASS): zero-annotation local `new Float32Array\|Float64Array\|Int32Array\|Uint8Array(N)` + `.length` compiles to byte-identical Safe==Fast `.wasm` (`hasMain=true`, `mainSimd=true`, repeated-call `memory.fill` zero-init & helper-passing verified) + `opt -passes=verify`/`clang -O3` LLVM native, while rejecting all 5 negative guards (len>65536, dynamicLen, returnTypedArray, shadowTypedArray, >8MB). Benchmark (n=15, warmup=3, zero annotations): `localF32_dot4096` (1,210B .wasm) = 5.24us (**14.94x faster than Node V8 JIT** 78.21us & **117,476x vs Tier 0 VM** 615.05ms); `localU8_xorSum16K` (878B .wasm) = 2.22us (**78.55x faster than Node V8 JIT** 174.01us & **110,404x vs Tier 0 VM** 244.58ms). |
+| `exocompExplainHasMainAndReadmeRefresh` | dxAxScore, parityPassRate | test/cli.test.ts (dxAxScore=100/100) & test/sdk.test.ts PASS: verified `explainCode()` exposing `hasMain`, `hasMainTier1`, `mainSimd`, `usesMemory`, `llvmHasMain` across JSON and human CLI output (`Tier 1 WASM AOT + 128-bit SIMD (__exo_main) [linear-mem]`), `evalHybrid()` repeated zero-init tier=1 parity, and refreshed README.md with verified 50+ suite / 70-program corpus / AOT+SIMD numbers. |
 
-## Banked (Permanent Core) (70)
+## Banked (Permanent Core) (72)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -117,6 +117,8 @@
 | `expandedTsCorpus60RealWorldPrograms` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): 60/60 4-way TS corpus + destructuring parameter support in src/parser.verin. |
 | `phase5WasmSimdF64DivAndF32Native8WideMulScale` | benchMs, parityPassRate | BANKED (proven across 7 cycles): native 8-wide `f32x4.mul`/`scale` (`mulF32` 9.90x, `mul3F32` 7.73x, `scaleF32` 5.48x) & `f64x2.div` (3.0x–3.2x vs V8 JIT). |
 | `exocompCliTestFlagsAndMcpStats` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `exocomp test --filter/--aot/--fail-fast` & MCP `exocomp_stats` verified in CI. |
+| `phase5WasmSimdU8RangeMinMaxBitwiseAndI32AbsNeg` | benchMs, parityPassRate | BANKED (proven across 7 cycles): 10 U8/I32 SIMD kernels (`minU8Math` 71.35x, `maxU8` 47.10x, `countRangeU8` 46.31x, `absI32` 9.87x vs V8) verified in Phase 5Z. |
+| `exocompCliCheckDirectoryAndStdioStats` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `exocomp check <dir>` & `--stdio op: 'stats'` verified in CI. |
 
 ## Open Bets (Opt-in) (0)
 
