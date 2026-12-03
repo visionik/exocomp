@@ -208,6 +208,7 @@ Usage:
   exocomp init [dir] [--force] [--json]    Scaffold a zero-dep TypeScript Code Mode + SIMD starter project
   exocomp serve [--port 8787] [options]    Local HTTP JSON Code Mode sandbox server (caps: none)
   exocomp doctor [--json]                  Verify runtime, toolchain, security gate, NFA & WASM AOT
+  exocomp completion bash|zsh|fish         Print shell tab-completion script
   exocomp --stdio [options]                Persistent CORE-style NDJSON Code Mode protocol
   exocomp --mcp [options]                  Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
 
@@ -231,7 +232,7 @@ Options:
   --aot               Enable hybrid Tier 1 WASM AOT (__exo_main) with sound Tier 0 fallback
   --json              Emit SPEC Section 13.2 compact JSON envelope
   --help, -h          Show this help message
-  --version, -v       Show version
+  --version, -v       Show version (pass --json for machine-readable build & capability info)
 `);
 }
 
@@ -882,7 +883,33 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     process.exit(0);
   }
   if (args.includes("--version") || args.includes("-v")) {
-    console.log(`exocomp ${VERSION}`);
+    if (args.includes("--json")) {
+      console.log(
+        JSON.stringify({
+          name: "exocomp",
+          version: VERSION,
+          caps: "none",
+          node: process.version,
+          platform: process.platform,
+          arch: process.arch,
+          engines: ["fast", "safe"],
+          aotTargets: ["wasm", "llvm"],
+          features: [
+            "native-typescript",
+            "zero-capability",
+            "bytecode-verifier",
+            "nfa-regex",
+            "exoc-snapshots",
+            "wasm-128bit-simd-aot",
+            "llvm-ir-aot",
+            "stdio-ndjson",
+            "mcp-jsonrpc",
+          ],
+        }),
+      );
+    } else {
+      console.log(`exocomp ${VERSION}`);
+    }
     process.exit(0);
   }
 
@@ -2211,6 +2238,180 @@ exocomp bench agent.ts --compare-v8
       console.log(`  next: exocomp run ${join(dirArg, "agent.ts")}  &&  exocomp explain ${join(dirArg, "kernel.ts")}`);
     }
     process.exit(0);
+  } else if (cmd === "completion") {
+    const shell = (args[1] ?? "").toLowerCase();
+    const subcommands = [
+      "eval",
+      "run",
+      "check",
+      "inspect",
+      "bench",
+      "aot",
+      "diff",
+      "repl",
+      "watch",
+      "test",
+      "trace",
+      "explain",
+      "snapshot",
+      "resume",
+      "dts",
+      "init",
+      "serve",
+      "doctor",
+      "completion",
+    ];
+    const flags = [
+      "--fuel",
+      "--max-mem",
+      "--iters",
+      "--compare-v8",
+      "--force",
+      "--filter",
+      "--fail-fast",
+      "--target",
+      "--bench",
+      "--results",
+      "--port",
+      "--host",
+      "--cors",
+      "--token",
+      "--out",
+      "--engine",
+      "--aot",
+      "--json",
+      "--stdio",
+      "--mcp",
+      "--help",
+      "--version",
+    ];
+    if (shell === "bash") {
+      console.log(`# exocomp bash completion
+_exocomp_completions() {
+  local cur prev cmds flags
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  cmds="${subcommands.join(" ")}"
+  flags="${flags.join(" ")}"
+  if [[ \${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "\${cmds} --stdio --mcp --help --version" -- "\${cur}") )
+    return 0
+  fi
+  case "\${prev}" in
+    completion)
+      COMPREPLY=( $(compgen -W "bash zsh fish" -- "\${cur}") )
+      return 0
+      ;;
+    --engine)
+      COMPREPLY=( $(compgen -W "fast safe" -- "\${cur}") )
+      return 0
+      ;;
+    --target)
+      COMPREPLY=( $(compgen -W "wasm llvm" -- "\${cur}") )
+      return 0
+      ;;
+  esac
+  if [[ "\${cur}" == -* ]]; then
+    COMPREPLY=( $(compgen -W "\${flags}" -- "\${cur}") )
+  else
+    COMPREPLY=( $(compgen -f -- "\${cur}") )
+  fi
+}
+complete -F _exocomp_completions exocomp`);
+      process.exit(0);
+    } else if (shell === "zsh") {
+      console.log(`#compdef exocomp
+_exocomp() {
+  local -a commands flags
+  commands=(
+    'eval:Evaluate TypeScript or JavaScript directly'
+    'run:Execute a .ts or .js file directly'
+    'check:Static syntax, security, verifier & tool manifest check'
+    'inspect:Inspect verified bytecode, Type Sidecar & tool manifest'
+    'bench:Run warmup + N-iter microbenchmark'
+    'aot:Phase 5 TS-guided AOT compile to .wasm or .ll'
+    'diff:Differential parity check against Node.js V8'
+    'repl:Interactive strict-TS/JS REPL'
+    'watch:Live file-watch strict-TS runner'
+    'test:Run .ts/.js scripts in zero-cap isolates'
+    'trace:Execution telemetry & Tier 1 AOT advisor'
+    'explain:Explain Tier 1 AOT/SIMD eligibility vs Tier 0 fallback'
+    'snapshot:Run to tool suspension & write .exoc snapshot'
+    'resume:Verify SHA-256 & resume suspended .exoc snapshot'
+    'dts:Generate ambient host tools .d.ts'
+    'init:Scaffold a zero-dep TypeScript Code Mode + SIMD starter'
+    'serve:Local HTTP JSON Code Mode sandbox server'
+    'doctor:Verify runtime, security gate, NFA & WASM AOT'
+    'completion:Print shell tab-completion script'
+  )
+  flags=(
+    '--fuel[Deterministic fuel budget]:number:'
+    '--max-mem[Hard isolate memory cap in bytes]:bytes:'
+    '--iters[Benchmark iterations]:number:'
+    '--compare-v8[Compare against Node.js V8]'
+    '--force[Overwrite existing starter files]'
+    '--filter[Run only matching filenames in test]:pattern:'
+    '--fail-fast[Stop on first failure in test]'
+    '--target[AOT output target]:target:(wasm llvm)'
+    '--bench[Run Tier 0 vs Tier 1 AOT benchmark]'
+    '--results[JSON array of host tool results]:json:'
+    '--port[HTTP port for serve]:port:'
+    '--host[HTTP bind host for serve]:host:'
+    '--cors[Enable CORS headers on serve]'
+    '--token[Require Bearer token on serve]:secret:'
+    '--out[Write binary output to disk]:file:_files'
+    '--engine[Select WASM engine]:engine:(fast safe)'
+    '--aot[Enable hybrid Tier 1 WASM AOT]'
+    '--json[Emit compact JSON envelope]'
+    '--stdio[Persistent NDJSON Code Mode protocol]'
+    '--mcp[Model Context Protocol JSON-RPC 2.0 server]'
+    '--help[Show help]'
+    '--version[Show version]'
+  )
+  _arguments -C '1: :->cmd' '*: :->args'
+  case $state in
+    cmd) _describe 'command' commands ;;
+    args)
+      if [[ $words[2] == completion ]]; then
+        _values 'shell' bash zsh fish
+      else
+        _arguments $flags '*:file:_files'
+      fi
+      ;;
+  esac
+}
+compdef _exocomp exocomp`);
+      process.exit(0);
+    } else if (shell === "fish") {
+      const lines = [
+        "# exocomp fish completion",
+        ...subcommands.map((c) => `complete -c exocomp -n "__fish_use_subcommand" -a "${c}"`),
+        `complete -c exocomp -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"`,
+        `complete -c exocomp -l engine -xa "fast safe"`,
+        `complete -c exocomp -l target -xa "wasm llvm"`,
+        `complete -c exocomp -l fuel -r -d "Deterministic fuel budget"`,
+        `complete -c exocomp -l max-mem -r -d "Hard isolate memory cap in bytes"`,
+        `complete -c exocomp -l iters -r -d "Benchmark iterations"`,
+        `complete -c exocomp -l compare-v8 -d "Compare against Node.js V8"`,
+        `complete -c exocomp -l force -d "Overwrite existing starter files"`,
+        `complete -c exocomp -l filter -r -d "Filter test filenames"`,
+        `complete -c exocomp -l fail-fast -d "Stop on first test failure"`,
+        `complete -c exocomp -l bench -d "Benchmark Tier 0 vs Tier 1 AOT"`,
+        `complete -c exocomp -l cors -d "Enable CORS on serve"`,
+        `complete -c exocomp -l token -r -d "Bearer auth token for serve"`,
+        `complete -c exocomp -l aot -d "Enable hybrid Tier 1 WASM AOT"`,
+        `complete -c exocomp -l json -d "Emit compact JSON envelope"`,
+        `complete -c exocomp -l stdio -d "Persistent NDJSON Code Mode protocol"`,
+        `complete -c exocomp -l mcp -d "MCP JSON-RPC 2.0 stdio server"`,
+        `complete -c exocomp -s h -l help -d "Show help"`,
+        `complete -c exocomp -s v -l version -d "Show version"`,
+      ];
+      console.log(lines.join("\n"));
+      process.exit(0);
+    } else {
+      console.error("Error: specify a shell ('bash', 'zsh', or 'fish'). Usage: exocomp completion bash|zsh|fish");
+      process.exit(2);
+    }
   } else {
     console.error(`Unknown command '${cmd}'. Run 'exocomp --help' for usage.`);
     process.exit(2);
