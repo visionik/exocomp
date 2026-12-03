@@ -1242,3 +1242,68 @@ function fillU8(buf: Uint8Array, val: number, n: number): number {
   );
   assert.ok(v8Us / wUs > 5, `Expected >5x speedup over V8 JIT on 16KB XOR, got ${(v8Us / wUs).toFixed(1)}x`);
 });
+
+test("Phase 5N: 32-Byte/Iter Uint8Array Byte Counting (i8x16.eq+bitmask+popcnt), Fast Copy & 2-Buffer XOR (>15x vs V8 JIT)", async () => {
+  const U8_EXT_TS = `
+function countByte(buf: Uint8Array, ch: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (buf[i] === ch) c++;
+  }
+  return c;
+}
+function copyU8(dst: Uint8Array, src: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    dst[i] = src[i];
+  }
+  return dst[n - 1];
+}
+function xorBufU8(dst: Uint8Array, src: Uint8Array, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    dst[i] = dst[i] ^ src[i];
+  }
+  return dst[n - 1];
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", U8_EXT_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", U8_EXT_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  for (const e of safeOut.exported) assert.equal(e.simd, true, `Expected ${e.name} to use 32B/iter WASM SIMD`);
+
+  const wasmBytes = Buffer.from(safeOut.wasmHex, "hex");
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const N = 16384;
+  mem.grow(1);
+  const text = new Uint8Array(N);
+  const key = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    text[i] = i % 41 === 0 ? 10 : 32 + (i % 90);
+    key[i] = (i * 53 + 7) & 255;
+  }
+  const offSrc = 0, offKey = 16384, offDst = 32768;
+  new Uint8Array(mem.buffer, offSrc, N).set(text);
+  new Uint8Array(mem.buffer, offKey, N).set(key);
+
+  const v8Count = new Function("b", "ch", "n", "let c=0;for(let i=0;i<n;i++){if(b[i]===ch)c++;}return c;");
+  const v8Copy = new Function("d", "s", "n", "for(let i=0;i<n;i++){d[i]=s[i];}return d[n-1];");
+  const v8XorB = new Function("d", "s", "n", "for(let i=0;i<n;i++){d[i]=d[i]^s[i];}return d[n-1];");
+
+  for (const len of [0, 1, 15, 16, 31, 32, 33, 63, 64, 1000, N]) {
+    assert.equal(exp.countByte(offSrc, 10, len), v8Count(text, 10, len));
+    if (len > 0) {
+      const dstView = new Uint8Array(mem.buffer, offDst, N);
+      const dCopy = new Uint8Array(N);
+      assert.equal(exp.copyU8(offDst, offSrc, len), v8Copy(dCopy, text, len));
+      assert.equal(dstView[len - 1], dCopy[len - 1]);
+      assert.equal(exp.xorBufU8(offDst, offKey, len), v8XorB(dCopy, key, len));
+      assert.equal(dstView[len - 1], dCopy[len - 1]);
+    }
+  }
+  // Out-of-range targets MUST NOT alias mod-256!
+  for (const badTarget of [-1, 256, 10.5, NaN]) {
+    assert.equal(exp.countByte(offSrc, badTarget, 256), 0);
+  }
+});

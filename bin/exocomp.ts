@@ -625,6 +625,34 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
         required: ["code"],
       },
     },
+    {
+      name: "exocomp_snapshot",
+      description: "Execute an async Code Mode agent script to tool suspension and emit a SHA-256 tamper-protected SPEC 12 EXOC binary snapshot.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          code: { type: "string" },
+          results: { type: "array", description: "Optional initial host tool result envelopes." },
+          fuel: { type: "integer" },
+          maxMem: { type: "integer" },
+        },
+        required: ["code"],
+      },
+    },
+    {
+      name: "exocomp_resume",
+      description: "Verify SHA-256 integrity and resume a suspended SPEC 12 EXOC hex snapshot with host tool results.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          snapshot: { type: "string", description: "Hex-encoded EXOC snapshot from exocomp_snapshot." },
+          results: { type: "array", description: "Array of host tool results [{ id, ok, value|error }]." },
+          fuel: { type: "integer" },
+          maxMem: { type: "integer" },
+        },
+        required: ["snapshot"],
+      },
+    },
   ];
 
   const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\n");
@@ -690,6 +718,14 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
         const target: "wasm" | "llvm" = a.target === "llvm" ? "llvm" : "wasm";
         payload = eng.aotCompileJs(code, target);
         isError = payload.status !== "completed";
+      } else if (name === "exocomp_snapshot") {
+        const resJson = typeof a.results === "string" ? a.results : JSON.stringify(a.results ?? []);
+        payload = eng.snapshotJs(code, resJson, fuel, maxMem);
+        isError = payload.status !== "completed" && payload.status !== "suspended";
+      } else if (name === "exocomp_resume") {
+        const resJson = typeof a.results === "string" ? a.results : JSON.stringify(a.results ?? []);
+        payload = eng.resumeJs(String(a.snapshot ?? ""), resJson, fuel, maxMem);
+        isError = payload.status !== "completed" && payload.status !== "suspended";
       } else {
         send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool '${name}'` } });
         continue;
@@ -1512,6 +1548,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
             { method: "GET", path: "/health", description: "Runtime health, engine mode, and cumulative eval/fuel metrics" },
             { method: "POST", path: "/eval", description: "Tier 0 strict TS/JS sandboxed eval ({ code, fuel?, maxMem? })" },
             { method: "POST", path: "/eval-hybrid", description: "Tier 1 WASM AOT (cached) + sound Tier 0 fallback ({ code, fuel?, maxMem? })" },
+            { method: "POST", path: "/batch", description: "Execute multiple scripts in one request ({ scripts: string[], hybrid?, fuel?, maxMem? })" },
             { method: "POST", path: "/check", description: "Static security check + SPEC 5.2 tool manifest ({ code })" },
             { method: "POST", path: "/dts", description: "Generate ambient `declare const tools` TypeScript types ({ code })" },
             { method: "POST", path: "/aot", description: "Phase 5 TS-guided AOT compile ({ code, target?: 'wasm'|'llvm' })" },
@@ -1549,6 +1586,19 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
         evals += 1;
         totalFuel += env.fuelUsed ?? 0;
         sendJson(res, env.status === "completed" ? 200 : 422, env);
+      } else if (urlPath === "/batch") {
+        const scripts: string[] = Array.isArray(body.scripts) ? body.scripts.map((s: unknown) => String(s)) : [];
+        const hybrid = Boolean(body.hybrid);
+        const results: any[] = [];
+        let allOk = true;
+        for (const s of scripts) {
+          const env = hybrid ? await evalHybrid(s, reqFuel, reqMem) : eng.evalJs(s, reqFuel, reqMem);
+          evals += 1;
+          totalFuel += env.fuelUsed ?? 0;
+          if (env.status !== "completed") allOk = false;
+          results.push(env);
+        }
+        sendJson(res, allOk ? 200 : 422, { ok: allOk, count: results.length, results });
       } else if (urlPath === "/check") {
         const env = eng.checkJs(String(body.code ?? ""));
         sendJson(res, env.status === "completed" ? 200 : 422, env);

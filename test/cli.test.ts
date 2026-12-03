@@ -236,7 +236,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const listRes = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     assert.deepEqual(
       listRes.result.tools.map((t: any) => t.name),
-      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot"],
+      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume"],
     );
     const evalCall = await mcpRpc({
       jsonrpc: "2.0",
@@ -285,6 +285,23 @@ return u.name.toUpperCase() + ":" + u.score;`,
     });
     assert.equal(aotCall.result.isError, false);
     assert.equal(JSON.parse(aotCall.result.content[0].text).exported[0].name, "inc");
+    const snapMcp = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "exocomp_snapshot", arguments: { code: "const v = await tools.kv.get('k'); return v + 1;" } },
+    });
+    const snapMcpP = JSON.parse(snapMcp.result.content[0].text);
+    assert.equal(snapMcp.result.isError, false);
+    assert.equal(snapMcpP.status, "suspended");
+    const resMcp = await mcpRpc({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "exocomp_resume", arguments: { snapshot: snapMcpP.snapshot, results: [{ id: 0, ok: true, value: 41 }] } },
+    });
+    assert.equal(resMcp.result.isError, false);
+    assert.equal(JSON.parse(resMcp.result.content[0].text).value, 42);
     mcpProc.stdin.end();
 
     // 14. `exocomp snapshot` + `exocomp resume` SPEC 12 EXOC binary checkpoint + tamper rejection
@@ -414,6 +431,24 @@ return u.name.toUpperCase() + ":" + u.score;`,
       const dtsHttpBody = (await dtsHttpRes.json()) as any;
       assert.deepEqual(dtsHttpBody.tools, ["db.query"]);
       assert.match(dtsHttpBody.dts, /readonly query:/);
+
+      const batchHttpRes = await fetch(`${baseUrl}/batch`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          hybrid: true,
+          scripts: [
+            "let s: number = 0; for (let i: number = 1; i <= 10; i++) s += i; return s;",
+            "return 'http-' + (3 * 4);",
+          ],
+        }),
+      });
+      assert.equal(batchHttpRes.status, 200);
+      const batchHttpBody = (await batchHttpRes.json()) as any;
+      assert.equal(batchHttpBody.ok, true);
+      assert.equal(batchHttpBody.results[0].tier, 1);
+      assert.equal(batchHttpBody.results[0].value, 55);
+      assert.equal(batchHttpBody.results[1].value, "http-12");
 
       const evalRes = await fetch(`${baseUrl}/eval`, {
         method: "POST",
