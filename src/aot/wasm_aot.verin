@@ -328,6 +328,11 @@ impl {
         pushF64Const(buf, f64.bitsLo(fLen), f64.bitsHi(fLen))
         return
       }
+      fSl = guard.resolveObjField(ast, plan, nodeId)
+      if fSl >= 0 {
+        buf.push(32); pushUleb(buf, fSl)
+        return
+      }
       arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
       vt = emitElemAddr(ast, tbl, plan, fnIdx, arrSl, b, buf, tmpSlot, tmpAddrSlot)
       emitTypedLoad(buf, vt)
@@ -350,7 +355,7 @@ impl {
       return
     }
     if k == parser.NK_UPDATE {
-      sl = guard.resolveVarSlot(ast, plan, ast.a[b])
+      sl = ast.kind[b] == parser.NK_MEMBER ? guard.resolveObjField(ast, plan, b) : guard.resolveVarSlot(ast, plan, ast.a[b])
       isPre = c == 1
       isInc = a == lexer.TK_PLUSPLUS
       buf.push(32); pushUleb(buf, sl)
@@ -368,7 +373,8 @@ impl {
       return
     }
     if k == parser.NK_ASSIGN {
-      if ast.kind[b] == parser.NK_MEMBER {
+      objFSl = ast.kind[b] == parser.NK_MEMBER ? guard.resolveObjField(ast, plan, b) : -1
+      if ast.kind[b] == parser.NK_MEMBER && objFSl < 0 {
         arrSl = guard.resolveVarSlot(ast, plan, ast.a[ast.a[b]])
         vt = emitElemAddr(ast, tbl, plan, fnIdx, arrSl, ast.b[b], buf, tmpSlot, tmpAddrSlot)
         buf.push(33); pushUleb(buf, tmpAddrSlot) // local.set $tmpAddr
@@ -389,7 +395,7 @@ impl {
         buf.push(32); pushUleb(buf, tmpSlot) // return stored f64 value
         return
       }
-      sl = guard.resolveVarSlot(ast, plan, ast.a[b])
+      sl = objFSl >= 0 ? objFSl : guard.resolveVarSlot(ast, plan, ast.a[b])
       if a == lexer.TK_ASSIGN {
         emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
       } else {
@@ -2962,6 +2968,17 @@ impl {
     }
     if k == parser.NK_VAR_DECL {
       sl = guard.resolveVarSlot(ast, plan, b)
+      if plan.varTypes[sl] == guard.VT_OBJ {
+        pOffO = ast.a[c]
+        pLenO = ast.b[c]
+        for pi in 0..pLenO {
+          pN = ast.children[pOffO + pi]
+          fSl = guard.resolveObjFieldBySlot(ast, plan, sl, ast.a[pN])
+          emitExpr(ast, tbl, plan, fnIdx, ast.c[pN], buf, tmpSlot, tmpAddrSlot)
+          buf.push(33); pushUleb(buf, fSl)
+        }
+        return
+      }
       if plan.varTypes[sl] != guard.VT_F64 {
         off = plan.varStaticOff[sl]
         sLen = plan.varStaticLen[sl]
@@ -3398,7 +3415,8 @@ impl {
       tmpAddrSlotM = mainPlan.localCount + 3
       locTypes = u8[](cap: mainPlan.localCount + 12)
       for v in 0..mainPlan.localCount {
-        locTypes.push(mainPlan.varTypes[v] == guard.VT_F64 ? VAL_F64 : VAL_I32)
+        vtM = mainPlan.varTypes[v]
+        locTypes.push((vtM == guard.VT_F64 || vtM == guard.VT_OBJ) ? VAL_F64 : VAL_I32)
       }
       locTypes.push(VAL_F64); locTypes.push(VAL_F64); locTypes.push(VAL_F64)
       if mainHasSimd {

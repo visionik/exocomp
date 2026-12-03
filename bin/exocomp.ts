@@ -2244,6 +2244,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
             { method: "POST", path: "/check", description: "Static security check + SPEC 5.2 tool manifest ({ code })" },
             { method: "POST", path: "/dts", description: "Generate ambient `declare const tools` TypeScript types ({ code })" },
             { method: "POST", path: "/explain", description: "Explain Tier 1 WASM AOT/SIMD eligibility vs Tier 0 fallback + hints ({ code })" },
+            { method: "POST", path: "/profile", description: "Profile Tier 0 fuel/latency & Tier 1 WASM+SIMD compile/speedup ({ code, iters?, fuel?, maxMem? })" },
             { method: "POST", path: "/aot", description: "Phase 5 TS-guided AOT compile ({ code, target?: 'wasm'|'llvm' })" },
             { method: "POST", path: "/snapshot", description: "Run & capture SPEC 12 EXOC binary snapshot ({ code, results? })" },
             { method: "POST", path: "/resume", description: "Verify SHA-256 & resume EXOC snapshot ({ snapshot, results? })" },
@@ -2338,6 +2339,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
             "/inspect": postJson("Inspect verified bytecode, Type Sidecar, PICs & tool manifest", { code: { type: "string" } }),
             "/dts": postJson("Generate ambient tools .d.ts from SPEC 5.2 static manifest", { code: { type: "string" } }),
             "/explain": postJson("Explain Tier 1 WASM AOT/SIMD eligibility vs Tier 0 fallback", { code: { type: "string" } }),
+            "/profile": postJson("Profile Tier 0 VM & Tier 1 WASM+SIMD timing, fuel, and speedup", { code: { type: "string" }, iters: { type: "integer" }, fuel: { type: "integer" }, maxMem: { type: "integer" } }),
             "/aot": postJson("Compile typed numeric/SIMD kernels to standalone .wasm or LLVM .ll", { code: { type: "string" }, target: { type: "string", enum: ["wasm", "llvm"] } }),
             "/snapshot": postJson("Execute until host tool suspension & emit SHA-256 EXOC snapshot", { code: { type: "string" }, results: { type: "array" } }),
             "/resume": postJson("Verify SHA-256 & resume a suspended EXOC snapshot", { snapshot: { type: "string" }, results: { type: "array" } }, ["snapshot"]),
@@ -2413,6 +2415,72 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       } else if (urlPath === "/explain") {
         const rep = explainCode(eng, String(body.code ?? ""));
         sendJson(res, rep.status === "completed" ? 200 : 422, rep);
+      } else if (urlPath === "/profile") {
+        const pCode = String(body.code ?? "");
+        const pIters = Math.max(1, Math.min(50, Number(body.iters ?? 5)));
+        const rep = explainCode(eng, pCode) as any;
+        if (rep.status !== "completed") {
+          sendJson(res, 422, rep);
+        } else {
+          const med = (xs: number[]) => {
+            const s = [...xs].sort((a, b) => a - b);
+            return s[Math.floor(s.length / 2)] ?? 0;
+          };
+          const tc0 = performance.now();
+          const vmEnv = eng.evalJs(pCode, reqFuel, reqMem);
+          const t0Cold = performance.now() - tc0;
+          const t0s: number[] = [];
+          if (vmEnv.status === "completed") {
+            for (let k = 0; k < pIters; k++) {
+              const s0 = performance.now();
+              eng.evalJs(pCode, reqFuel, reqMem);
+              t0s.push(performance.now() - s0);
+            }
+          }
+          const t0Med = t0s.length > 0 ? med(t0s) : t0Cold;
+          let tier1: any = { eligible: false, simd: false, wasmBytes: rep.wasmBytes ?? 0 };
+          if (rep.hasMain) {
+            const ac0 = performance.now();
+            const aot = eng.aotCompileJs(pCode, "wasm");
+            const { instance } = await WebAssembly.instantiate(Buffer.from(String(aot.wasmHex), "hex"));
+            const compileMs = performance.now() - ac0;
+            const mainFn = (instance.exports as Record<string, () => number>).__exo_main;
+            const val = mainFn();
+            const reps = 20;
+            const t1s: number[] = [];
+            for (let k = 0; k < pIters; k++) {
+              const s1 = performance.now();
+              for (let r = 0; r < reps; r++) mainFn();
+              t1s.push((performance.now() - s1) / reps);
+            }
+            const t1Med = med(t1s);
+            tier1 = {
+              eligible: true,
+              simd: Boolean(rep.mainSimd),
+              wasmBytes: Number(aot.wasmBytes ?? 0),
+              compileMs: Number(compileMs.toFixed(3)),
+              medianMs: Number(t1Med.toFixed(5)),
+              speedupVsTier0: t1Med > 0 ? Number((t0Med / t1Med).toFixed(2)) : undefined,
+              value: Object.is(val, -0) ? 0 : val,
+            };
+          }
+          sendJson(res, vmEnv.status === "completed" ? 200 : 422, {
+            status: vmEnv.status,
+            engine: mode,
+            caps: "none",
+            iters: pIters,
+            value: vmEnv.value,
+            tools: rep.tools,
+            bytecode: rep.bytecode,
+            tier0: {
+              coldMs: Number(t0Cold.toFixed(3)),
+              medianMs: Number(t0Med.toFixed(3)),
+              fuelUsed: vmEnv.fuelUsed ?? 0,
+              memBytes: vmEnv.memBytes ?? 0,
+            },
+            tier1,
+          });
+        }
       } else if (urlPath === "/aot") {
         const target: "wasm" | "llvm" = body.target === "llvm" ? "llvm" : "wasm";
         const env = eng.aotCompileJs(String(body.code ?? ""), target);

@@ -742,7 +742,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
       assert.equal(oaDoc.openapi, "3.1.0");
       assert.equal(oaDoc["x-exocomp"].caps, "none");
       assert.equal(oaDoc["x-exocomp"].authRequired, true);
-      assert.ok(oaDoc.paths["/eval"] && oaDoc.paths["/inspect"] && oaDoc.paths["/batch"] && oaDoc.paths["/dts"]);
+      assert.ok(oaDoc.paths["/eval"] && oaDoc.paths["/inspect"] && oaDoc.paths["/batch"] && oaDoc.paths["/dts"] && oaDoc.paths["/profile"]);
       const inspRes = await fetch(`${aUrl}/inspect`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: "Bearer exo-secret-99" },
@@ -752,6 +752,17 @@ return u.name.toUpperCase() + ":" + u.score;`,
       const inspBody = (await inspRes.json()) as any;
       assert.equal(inspBody.status, "completed");
       assert.ok(inspBody.codeCount > 0 && inspBody.typeAnnotations >= 1);
+      const profHttp = await fetch(`${aUrl}/profile`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer exo-secret-99" },
+        body: JSON.stringify({ code: "const p = { x: 20, y: 22 }; return p.x + p.y;", iters: 3 }),
+      });
+      assert.equal(profHttp.status, 200);
+      const profBody = (await profHttp.json()) as any;
+      assert.equal(profBody.status, "completed");
+      assert.equal(profBody.value, 42);
+      assert.equal(profBody.tier1.eligible, true);
+      assert.ok(profBody.tier0.fuelUsed > 0);
     } finally {
       authSrv.kill("SIGTERM");
     }

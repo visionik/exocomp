@@ -137,6 +137,12 @@ impl {
         fLen = slLen + 0.0
         return formatF64Llvm(f64.bitsLo(fLen), f64.bitsHi(fLen))
       }
+      fSl = guard.resolveObjField(ast, plan, nodeId)
+      if fSl >= 0 {
+        r = reg(nextId(st))
+        sb.push("  "); sb.push(r); sb.push(" = load double, ptr "); sb.push(slotPtr(fSl)); sb.push("\n")
+        return r
+      }
       arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
       gep = emitGep(ast, tbl, plan, arrSl, b, sb, st, usedMath)
       return emitLlvmTypedLoad(plan.varTypes[arrSl], gep, sb, st)
@@ -167,7 +173,7 @@ impl {
       return v
     }
     if k == parser.NK_UPDATE {
-      sl = guard.resolveVarSlot(ast, plan, ast.a[b])
+      sl = ast.kind[b] == parser.NK_MEMBER ? guard.resolveObjField(ast, plan, b) : guard.resolveVarSlot(ast, plan, ast.a[b])
       oldV = reg(nextId(st))
       newV = reg(nextId(st))
       sb.push("  "); sb.push(oldV); sb.push(" = load double, ptr "); sb.push(slotPtr(sl)); sb.push("\n")
@@ -177,7 +183,8 @@ impl {
       return c == 1 ? newV : oldV
     }
     if k == parser.NK_ASSIGN {
-      if ast.kind[b] == parser.NK_MEMBER {
+      objFSl = ast.kind[b] == parser.NK_MEMBER ? guard.resolveObjField(ast, plan, b) : -1
+      if ast.kind[b] == parser.NK_MEMBER && objFSl < 0 {
         arrSl = guard.resolveVarSlot(ast, plan, ast.a[ast.a[b]])
         vt = plan.varTypes[arrSl]
         gep = emitGep(ast, tbl, plan, arrSl, ast.b[b], sb, st, usedMath)
@@ -192,7 +199,7 @@ impl {
         emitLlvmTypedStore(vt, res, gep, sb, st)
         return res
       }
-      sl = guard.resolveVarSlot(ast, plan, ast.a[b])
+      sl = objFSl >= 0 ? objFSl : guard.resolveVarSlot(ast, plan, ast.a[b])
       rhs = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
       res = rhs
       if a != lexer.TK_ASSIGN {
@@ -431,6 +438,17 @@ impl {
     }
     if k == parser.NK_VAR_DECL {
       sl = guard.resolveVarSlot(ast, plan, b)
+      if plan.varTypes[sl] == guard.VT_OBJ {
+        pOffO = ast.a[c]
+        pLenO = ast.b[c]
+        for pi in 0..pLenO {
+          pN = ast.children[pOffO + pi]
+          fSl = guard.resolveObjFieldBySlot(ast, plan, sl, ast.a[pN])
+          ev = emitExpr(ast, tbl, plan, ast.c[pN], sb, st, usedMath)
+          sb.push("  store double "); sb.push(ev); sb.push(", ptr "); sb.push(slotPtr(fSl)); sb.push("\n")
+        }
+        return false
+      }
       if plan.varTypes[sl] != guard.VT_F64 {
         vtA = plan.varTypes[sl]
         elemB = vtA == guard.VT_F64_ARR ? 8 : (vtA == guard.VT_U8_ARR ? 1 : 4)
@@ -705,7 +723,7 @@ impl {
       stM[0] = 0
       bodyLl.push("define double @exo_aot___exo_main() {\nentry:\n")
       for v in 0..mainPlan.localCount {
-        if mainPlan.varTypes[v] != guard.VT_F64 {
+        if mainPlan.varTypes[v] != guard.VT_F64 && mainPlan.varTypes[v] != guard.VT_OBJ {
           vtV = mainPlan.varTypes[v]
           elemTyV = vtV == guard.VT_F64_ARR ? "double" : (vtV == guard.VT_I32_ARR ? "i32" : (vtV == guard.VT_U8_ARR ? "i8" : "float"))
           allocLen = mainPlan.varStaticLen[v] > 0 ? mainPlan.varStaticLen[v] : 1

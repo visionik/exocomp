@@ -67,7 +67,7 @@ function dynamicAny(x: any): number {
 }
 
 function proxyOrObj(n: number): number {
-  const o = { v: n };
+  const o = new Proxy({ v: n }, {});
   return o.v;
 }
 
@@ -288,7 +288,7 @@ function whileBreakContinue(n: number): number {
 
 // Fixed-point soundness check: callee is ineligible => caller MUST also fall back to Tier 0!
 function badCallee(x: number): number {
-  const o = { v: x };
+  const o = new Proxy({ v: x }, {});
   return o.v;
 }
 
@@ -721,7 +721,7 @@ test("Phase 5G: Top-level __exo_main() script AOT (arithLoop + fibRec across WAS
     return fib(20);
   `;
   const BOOL_SCRIPT = `return 1 < 2;`;
-  const OBJ_SCRIPT = `const o = { a: 1 }; return o.a;`;
+  const OBJ_SCRIPT = `const o = { a: 1 }; return o;`;
 
   for (const [label, script] of [
     ["arithLoop", ARITH_SCRIPT],
@@ -3759,5 +3759,81 @@ return scale(dot(a, b, a.length)) + sumTail(odd, odd.length);
     assert.equal(out.status, "completed");
     assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
     assert.equal(out.exported.length, 0, `${label} MUST NOT export unsafe arrow`);
+  }
+});
+
+test("Phase 5AL: Scalar Replacement (SROA) for Local Numeric JS Object Literals ({ x, y, ... }) in Helpers & __exo_main (WASM + LLVM -O3 + Sound Guards)", async () => {
+  const SROA_JS = `
+function integrate(steps, dt) {
+  const p = { x: 0, y: 10, vx: 1.5, vy: 2.25, count: 0 };
+  for (let i = 0; i < steps; i++) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy -= 9.81 * dt;
+    p.count++;
+  }
+  return p.x + p.y + p.count;
+}
+const stats = { sum: 0, min: Infinity, max: -Infinity, n: 0 };
+const data = new Float64Array(128);
+for (let i = 0; i < data.length; i++) data[i] = i * 1.25 - 50;
+for (let i = 0; i < data.length; i++) {
+  const v = data[i];
+  stats.sum += v;
+  if (v < stats.min) stats.min = v;
+  if (v > stats.max) stats.max = v;
+  ++stats.n;
+}
+const a = 3, b = 4;
+const pt = { a, b }; // shorthand properties!
+return integrate(500, 0.01) + stats.sum / stats.n + (stats.max - stats.min) + pt.a * pt.b;
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", SROA_JS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", SROA_JS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.hasMain, true);
+  assert.equal(safeOut.exported.length, 1);
+  assert.equal(safeOut.exported[0].name, "integrate");
+  assert.equal(safeOut.exported[0].usesMemory, false, "SROA helper uses ZERO linear memory (pure scalar locals!)");
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const wMain = (instance.exports as Record<string, () => number>).__exo_main;
+  const v8Res = new Function(`"use strict";\n${SROA_JS}`)();
+  assert.ok(Math.abs(wMain() - v8Res) < 1e-9, `WASM SROA mismatch: ${wMain()} vs ${v8Res}`);
+  assert.ok(Math.abs(wMain() - v8Res) < 1e-9);
+
+  const vmEnv = JSON.parse(String(fastM.view("evalJs", SROA_JS, 500000, 4 * 1024 * 1024)));
+  assert.equal(vmEnv.status, "completed");
+  assert.ok(Math.abs(vmEnv.value - v8Res) < 1e-9);
+
+  // LLVM IR parity (opt -passes=verify + clang -O3 native)
+  const llOut = JSON.parse(String(fastM.view("aotCompileJs", SROA_JS, "llvm")));
+  assert.equal(llOut.status, "completed");
+  assert.equal(llOut.hasMain, true);
+  assert.equal(llOut.exported.length, 1);
+  const llPath = join(tmpDir, "c46_sroa.ll");
+  const drvPath = join(tmpDir, "c46_sroa.c");
+  const binPath = join(tmpDir, "c46_sroa.bin");
+  writeFileSync(llPath, llOut.llvmIr, "utf8");
+  execFileSync("opt", ["-passes=verify", "-disable-output", llPath], { stdio: "pipe" });
+  writeFileSync(drvPath, `#include <stdio.h>\nextern double exo_aot___exo_main(void);\nint main(void){ printf("%.9f\\n", exo_aot___exo_main()); return 0; }\n`, "utf8");
+  execFileSync("clang", ["-O3", "-Wno-override-module", llPath, drvPath, "-lm", "-o", binPath], { stdio: "pipe" });
+  assert.ok(Math.abs(Number(execFileSync(binPath, { encoding: "utf8" }).trim()) - v8Res) < 1e-6);
+
+  // Soundness negative guards: escaping, unknown prop, duplicate key, computed key, spread, getter MUST fall back!
+  const negObjCases: Array<[string, string]> = [
+    ["escapingObj", `const p = { x: 1 }; return p;`],
+    ["unknownProp", `const p = { x: 1 }; return p.y;`],
+    ["dupKey", `const p = { x: 1, x: 2 }; return p.x;`],
+    ["computedKey", `const k = 1; const p = { [k]: 2 }; return p[1];`],
+    ["spreadObj", `const a = { x: 1 }; const b = { ...a }; return b.x;`],
+    ["getterObj", `const p = { get x() { return 1; } }; return p.x;`],
+    ["stringField", `const p = { x: "hi" }; return 1;`],
+  ];
+  for (const [label, src] of negObjCases) {
+    const out = JSON.parse(String(fastM.view("aotCompileJs", src, "wasm")));
+    assert.equal(out.status, "completed");
+    assert.equal(out.hasMain, false, `${label} MUST fall back to Tier 0 (hasMain=false)`);
   }
 });

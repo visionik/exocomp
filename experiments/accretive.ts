@@ -996,24 +996,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles): SDK `toolTrace`, `toolRetries`, and `toolTimeoutMs` verified in CI.",
   },
   phase5WasmSimdFloatEqIndexOfAndU8I32Bitwise3: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding 32-byte/iter WASM 128-bit SIMD 3-array out-of-place bitwise `&`/`|`/`^` on Uint8Array (`out[i] = a[i] &/|/^ b[i]`) and `&`/`|` on Int32Array, plus 1-branch early-exit `Float32Array`/`Float64Array` array equality (`f32x4.eq`/`f64x2.eq` + `v128.and` + `i32x4/i64x2.all_true`) and early-exit `Float32Array`/`Float64Array` `indexOf` (`eq` + `bitmask` + `i32.ctz`, exact-f32 guarded) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >1.5x-35x with 100% IEEE-754/integer parity and zero Tier 0 VM overhead.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5AE, 31/31 PASS): 9 kernels in 3,282B .wasm (Safe==Fast byte-identical, verified across lengths 0..65 on -0==+0, NaN!=NaN, non-f32-exact 0.1 fallback & 3-array bitwise) runs n=15 medians vs V8 JIT: xor3U8(16KB)=1.042us (**35.56x**, 15.7 GB/s), and3U8(16KB)=1.057us (**35.21x**), or3U8(16KB)=1.049us (**34.96x**), eqF32(4K)=1.084us (**10.00x**, 15.1 GB/s), and3I32(4K)=1.028us (**6.37x**, 15.9 GB/s), or3I32(4K)=1.097us (**6.12x**), indexOfF32(4K)=1.177us (**4.69x**), eqF64(4K)=4.740us (**3.26x**), indexOfF64(4K)=6.929us (1.53x); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): 9 3-array bitwise & early-exit F32/F64 search SIMD kernels (`xor3U8` 35.56x, `eqF32` 10.00x, `and3I32` 6.37x, `indexOfF32` 4.69x vs V8) verified in Phase 5AE.",
   },
   exocompServeOpenApiSchemaAndInspectEndpoint: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding `GET /openapi.json` (OpenAPI 3.1 machine-readable schema documenting all Exocomp HTTP Code Mode endpoints and zero-cap security posture) and `POST /inspect` (returning verified bytecode, Type Sidecar, PIC count, and SPEC 5.2 tool manifest) to `exocomp serve` in bin/exocomp.ts enables zero-config AI tool discovery and completes HTTP/CLI/SDK parity with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` returning valid OpenAPI 3.1.0 schema with `x-exocomp` zero-cap metadata and all 13 HTTP routes, and authenticated `POST /inspect` returning verified bytecode `codeCount` and Type Sidecar `typeAnnotations`.",
+      "BANKED (proven across 7 cycles): HTTP `GET /openapi.json` (OpenAPI 3.1.0) & `POST /inspect` verified in CI.",
   },
   tier0BackEdgeFuelAndAllocOomHoist: {
     status: "dilutive",
@@ -1134,6 +1134,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/cli.test.ts (dxAxScore=100/100) & test/sdk.test.ts (2/2 PASS): verified MCP exposing 12 tools including `exocomp_profile` returning Tier 0 fuel/timing & Tier 1 eligibility/speedup, and `pool.runAgentAll()` running 5 concurrent multi-turn Code Mode agents capped at `size=2` in exact input order.",
+  },
+  phase5AotLocalNumericObjectSroa: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Implementing Scalar Replacement of Aggregates (SROA) for non-escaping local numeric JS object literals (`const p = { x: 0, y: 0, ... }`, up to 16 static fields, reads/writes/compound-assign/update `p.x++`) across src/aot/guard.verin, wasm_aot.verin, and llvm_aot.verin lowers heap-allocated JS objects to zero-allocation scalar WASM `f64` locals & LLVM `alloca double` SSA registers — unlocking >1,000x speedups over Tier 0 VM and beating Node v22 V8 TurboFan JIT on object-state numeric loops with 100% soundness (escaping/unknown-prop/computed/spread/getter objects fall back to Tier 0).",
+    metric: "benchMs, dxAxScore, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5AL, 38/38 PASS): plain-JS local numeric objects (`integrate` physics helper `usesMemory=false` + `__exo_main` `stats` & shorthand `{ a, b }`) compile to Safe==Fast byte-identical WASM & `opt -passes=verify`/`clang -O3` LLVM native matching V8 & Tier 0 bit-for-bit, while rejecting all 7 negative guards (escapingObj, unknownProp, dupKey, computedKey, spreadObj, getterObj, stringField). Benchmark (n=15, warmup=3, zero annotations): `sroaPhysics100K` (244B .wasm, zero linear memory!) = 187.47us (**1.21x faster than Node V8 JIT** 226.92us); `sroaStats4096` (372B .wasm) = 27.45us (**1.37x faster than Node V8 JIT** 37.58us & **8,670x vs Tier 0 VM** 238.00ms).",
+  },
+  exocompServeProfileEndpointAndOpenApiUpdate: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `POST /profile` to `exocomp serve` in bin/exocomp.ts and documenting it in `GET /openapi.json` (14 HTTP routes total) completes full 3-surface `profile` parity across CLI, MCP (`exocomp_profile`), and HTTP `serve` with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `GET /openapi.json` listing `/profile` (14 HTTP routes) and authenticated `POST /profile` profiling an SROA object script (`value=42`, `tier1.eligible=true`, `tier0.fuelUsed>0`).",
   },
 });
 
