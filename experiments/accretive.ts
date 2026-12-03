@@ -726,24 +726,24 @@ export const BETS = defineBets({
       "BANKED (proven across 7 cycles; now expanded to 60 programs): 50/50 4-way parity & chained non-null assertion fix in src/parser.verin.",
   },
   phase5AotDoWhileLogicalOpsAndWasmSimdClampBias: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding short-circuit `&&`/`||` (`NK_LOGICAL`) and `do { ... } while` (`NK_DO_WHILE`) across src/aot/guard.verin, wasm_aot.verin, and llvm_aot.verin — plus WASM 128-bit SIMD in-place vector clamp (`y[i] = Math.min(hi, Math.max(lo, y[i]))`) and scalar bias/offset (`y[i] += bias` across Float64Array, Float32Array, and 8-elem/iter Int32Array) — eliminates Tier 0 fallbacks on real numeric TS control flow and beats Node v22 V8 TurboFan JIT by >3x-9x on clamp & bias kernels with 100% parity.",
     metric: "benchMs, parityPassRate",
     evidence:
-      "test/phase5-aot.test.ts (Phase 5S, 19/19 PASS): short-circuit `&&`/`||` (exact ECMA-262 ToBoolean handling -0.0 & NaN) & `do..while` (break/continue) verified across WASM AOT (Safe==Fast byte-identical) & LLVM `-O3` (`opt -passes=verify` + clang native). WASM v128 SIMD (1,191B .wasm, n=15 medians vs V8 JIT at n=4096): addBiasI32=0.649us (**16.67x** vs V8 10.826us, 25.2 GB/s), addBiasF64=2.071us (4.65x vs V8 9.626us, 15.8 GB/s), addBiasF32=4.944us (2.43x vs V8 11.991us), clampF64=6.691us (2.27x vs V8 15.194us, exact NaN propagation); zero edits to Tier 0 VM/arena/IR.",
+      "BANKED (proven across 7 cycles): short-circuit `&&`/`||`, `do..while`, and WASM SIMD clamp/bias (`addBiasI32` 16.67x, `addBiasF64` 4.65x vs V8 JIT).",
   },
   exocompC11EmbedExampleAndPackageExports: {
-    status: "accretive",
+    status: "banked",
     default: true,
     since: "2026-12-03",
     hypothesis:
       "Adding a CI-verified standalone C11 embedding example (`examples/embed.c` linking `dist/libexocomp.a` + `dist/exocomp.h` under zero ambient OS caps) and enriching `package.json` with standard `exports`, `bin`, and quickstart scripts improves native C/C++/Rust/Go and TypeScript embedding DX with zero runtime regression.",
     metric: "dxAxScore, parityPassRate",
     evidence:
-      "test/dist.test.ts PASS: `examples/embed.c` compiles, links cleanly against `dist/libexocomp.a` + `dist/exocomp.h` with 0 ambient OS syscalls, and verifies TS eval (`value=55`), compile-time `eval()` rejection, and Phase 5 WASM AOT from C11; `package.json` exports `.` and `./cli` plus `exocomp:doctor`/`exocomp:examples`.",
+      "BANKED (proven across 7 cycles): `examples/embed.c` C11 FFI link (0 ambient OS syscalls) & `package.json` exports verified in CI.",
   },
   phase5WasmSimdI32x4MinMaxSumAndBitwiseMasks: {
     status: "accretive",
@@ -864,6 +864,26 @@ export const BETS = defineBets({
     metric: "dxAxScore, parityPassRate",
     evidence:
       "test/corpus.test.ts PASS: 60/60 standalone .ts programs 100% 4-way parity (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`). Corpus #53 & #55 caught & led to implementing array/object destructuring parameters (`([k, t]) => ...`, `({ id }) => ...`) across arrows, functions & methods plus fixing speculative `errBytes` cleanup in src/parser.verin.",
+  },
+  phase5WasmSimdF64DivAndF32Native8WideMulScale: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Upgrading Float32Array elementwise multiplication (`y[i] *= x[i]`, `out[i] = a[i] * b[i]`, and f32-exact `y[i] *= alpha`) to native 8-float/iter (32B/iter) `f32x4.mul` (mathematically 0-ULP bit-exact for all 2^64 float32 pairs!) AND adding 128-bit WASM SIMD vector division (`y[i] /= x[i]`, `out[i] = a[i] / b[i]`, and `y[i] /= norm` scalar normalization via `f64x2.div`) in src/aot/wasm_aot.verin beats Node v22 V8 TurboFan JIT by >3x-10x with 0-ULP IEEE-754 parity and zero Tier 0 VM overhead.",
+    metric: "benchMs, parityPassRate",
+    evidence:
+      "test/phase5-aot.test.ts (Phase 5Y, 25/25 PASS): 8 kernels in 2,761B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/1e-20, non-f32-exact scalar fallback & partial-alias guard) runs n=4096 medians (n=15) vs V8 JIT: mulF32=0.827us (**9.90x**, 19.8 GB/s), mul3F32=1.128us (**7.73x**, 14.5 GB/s), scaleF32=0.814us (**5.48x**, 20.1 GB/s — 2.06x faster than prior f64x2!), div3F32=3.309us (3.19x), div3F64=3.127us (3.05x, 10.5 GB/s), divF64=3.141us (2.97x, 10.4 GB/s), normF64=3.131us (1.39x vs V8 /1.0); zero edits to Tier 0 VM/arena/IR.",
+  },
+  exocompCliTestFlagsAndMcpStats: {
+    status: "accretive",
+    default: true,
+    since: "2026-12-03",
+    hypothesis:
+      "Adding `--filter <substr>`, `--aot` (hybrid Tier 1 WASM AOT reporting), and `--fail-fast` to `exocomp test`, plus exposing `exocomp_stats` (live Tier 0/Tier 1 eval counts, AOT cache hit rate, cumulative fuel) on `exocomp --mcp` (11 MCP tools), improves CI test runner DX and MCP agent observability with zero runtime regression.",
+    metric: "dxAxScore, parityPassRate",
+    evidence:
+      "test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp test --filter math --aot --json` (`total=1, tier1Hits=1`), `exocomp test --fail-fast --json` stopping after first failure (`ran=1, total=3`), and `exocomp --mcp` exposing 11 tools with `exocomp_stats` reporting live eval, Tier 1 & AOT cache hit counts.",
   },
 });
 

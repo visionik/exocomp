@@ -199,7 +199,7 @@ Usage:
   exocomp diff <file.ts|-e 'code'>         Differential parity check: Exocomp vs Node.js V8 oracle
   exocomp repl [options]                   Interactive strict-TS/JS REPL (:inspect, :check, :aot, :fuel)
   exocomp watch <file.ts> [--aot] [--json] Live file-watch strict-TS runner (re-evaluates on save)
-  exocomp test <dir|file.ts> [--diff]      Run .ts/.js scripts in zero-cap isolates (optional V8 diff)
+  exocomp test <dir|file.ts> [options]     Run .ts/.js scripts in zero-cap isolates (--diff --aot --filter --fail-fast)
   exocomp trace <file.ts|-e 'code'>        Execution telemetry + Type Sidecar & Tier 1 AOT advisor
   exocomp explain <file.ts|-e 'code'>      Explain Tier 1 AOT/SIMD eligibility vs Tier 0 fallback + hints
   exocomp snapshot <file.ts|-e 'code'>     Run to tool suspension & write SPEC 12 EXOC .exoc snapshot
@@ -217,6 +217,8 @@ Options:
   --iters <n>         Benchmark iterations for 'bench' / 'aot --bench' (default: 20)
   --compare-v8        Compare Exocomp Tier 0 & Tier 1 WASM AOT against Node.js V8 on 'bench'
   --force             Overwrite existing starter files on 'init'
+  --filter <substr>   Run only matching filenames in 'test'
+  --fail-fast         Stop on first failure in 'test'
   --target wasm|llvm  AOT output target for 'aot' command (default: wasm)
   --bench             Run Tier 0 VM vs Tier 1 WASM AOT vs V8 speedup benchmark on 'aot'
   --results <json>    JSON array of host tool results for 'snapshot' / 'resume'
@@ -610,6 +612,18 @@ function createHybridEvaluator(eng: Awaited<ReturnType<typeof loadExocompEngine>
 async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultMaxMem: number) {
   const eng = await loadExocompEngine(mode);
   const evalHybrid = createHybridEvaluator(eng);
+  let totalEvals = 0;
+  let tier0Evals = 0;
+  let tier1Evals = 0;
+  let aotCacheHits = 0;
+  let totalFuel = 0;
+  const recordEval = (res: any) => {
+    totalEvals += 1;
+    if (res?.tier === 1) tier1Evals += 1;
+    else tier0Evals += 1;
+    if (res?.aotCacheHit) aotCacheHits += 1;
+    totalFuel += Number(res?.fuelUsed ?? 0);
+  };
   const tools = [
     {
       name: "exocomp_eval",
@@ -731,6 +745,14 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
         required: ["code"],
       },
     },
+    {
+      name: "exocomp_stats",
+      description: "Return live Exocomp MCP session telemetry (total/Tier 0/Tier 1 eval counts, AOT cache hits, cumulative fuel, engine mode).",
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+    },
   ];
 
   const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\n");
@@ -770,9 +792,11 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
       let isError = false;
       if (name === "exocomp_eval") {
         payload = eng.evalJs(code, fuel, maxMem);
+        recordEval(payload);
         isError = payload.status !== "completed";
       } else if (name === "exocomp_eval_hybrid") {
         payload = await evalHybrid(code, fuel, maxMem);
+        recordEval(payload);
         isError = payload.status !== "completed";
       } else if (name === "exocomp_check") {
         payload = eng.checkJs(code);
@@ -809,13 +833,18 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
         const hybrid = Boolean(a.hybrid);
         const results: any[] = [];
         for (const s of scripts) {
-          results.push(hybrid ? await evalHybrid(s, fuel, maxMem) : eng.evalJs(s, fuel, maxMem));
+          const item = hybrid ? await evalHybrid(s, fuel, maxMem) : eng.evalJs(s, fuel, maxMem);
+          recordEval(item);
+          results.push(item);
         }
         payload = { status: "completed", results };
         isError = false;
       } else if (name === "exocomp_explain") {
         payload = explainCode(eng, code);
         isError = payload.status !== "completed";
+      } else if (name === "exocomp_stats") {
+        payload = { status: "completed", engine: mode, caps: "none", totalEvals, tier0Evals, tier1Evals, aotCacheHits, totalFuel };
+        isError = false;
       } else {
         send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool '${name}'` } });
         continue;
@@ -1344,29 +1373,38 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
   } else if (cmd === "test") {
     const targetPath = args[1];
     if (!targetPath || targetPath.startsWith("-")) {
-      console.error("Error: missing file or directory. Usage: exocomp test <dir|file.ts> [--diff] [--json]");
+      console.error("Error: missing file or directory. Usage: exocomp test <dir|file.ts> [--diff] [--aot] [--filter <substr>] [--fail-fast] [--json]");
       process.exit(2);
     }
     const checkDiff = args.includes("--diff");
+    const failFast = args.includes("--fail-fast");
+    const filtIdx = args.indexOf("--filter");
+    const filterSub = filtIdx >= 0 && filtIdx + 1 < args.length ? args[filtIdx + 1] : null;
     const absTarget = resolve(targetPath);
     const st = statSync(absTarget);
-    const files: string[] = st.isDirectory()
+    let files: string[] = st.isDirectory()
       ? readdirSync(absTarget)
           .filter((f) => f.endsWith(".ts") || f.endsWith(".js"))
           .sort()
           .map((f) => join(absTarget, f))
       : [absTarget];
+    if (filterSub) {
+      files = files.filter((f) => f.includes(filterSub));
+    }
 
     const eng = await loadExocompEngine(mode);
-    const results: Array<{ file: string; ok: boolean; ms: number; fuelUsed: number; value?: unknown; error?: string }> = [];
+    const evalHybrid = useAot ? createHybridEvaluator(eng) : null;
+    const results: Array<{ file: string; ok: boolean; ms: number; fuelUsed: number; tier?: number; value?: unknown; error?: string }> = [];
     let passed = 0;
+    let tier1Hits = 0;
     const tAll = performance.now();
 
     for (const f of files) {
       const code = readFileSync(f, "utf8");
       const t0 = performance.now();
-      const env = eng.evalJs(code, fuel, maxMem);
+      const env: any = evalHybrid ? await evalHybrid(code, fuel, maxMem) : eng.evalJs(code, fuel, maxMem);
       const ms = Number((performance.now() - t0).toFixed(2));
+      if (env.tier === 1) tier1Hits += 1;
       let ok = env.status === "completed";
       let error = ok ? undefined : `${env.kind ?? env.status}: ${env.message ?? ""}`;
 
@@ -1385,20 +1423,33 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
         }
       }
       if (ok) passed += 1;
-      results.push({ file: f, ok, ms, fuelUsed: env.fuelUsed ?? 0, value: env.value, error });
+      results.push({ file: f, ok, ms, fuelUsed: env.fuelUsed ?? 0, ...(useAot ? { tier: env.tier ?? 0 } : {}), value: env.value, error });
+      if (!ok && failFast) break;
     }
     eng.close();
     const totalMs = Number((performance.now() - tAll).toFixed(1));
-    const report = { ok: passed === files.length, passed, failed: files.length - passed, total: files.length, diff: checkDiff, totalMs, results };
+    const report = {
+      ok: passed === files.length && results.length === files.length,
+      passed,
+      failed: results.length - passed,
+      ran: results.length,
+      total: files.length,
+      diff: checkDiff,
+      ...(useAot ? { aot: true, tier1Hits } : {}),
+      ...(filterSub ? { filter: filterSub } : {}),
+      totalMs,
+      results,
+    };
     if (jsonOut) {
       console.log(JSON.stringify(report));
     } else {
       for (const r of results) {
-        console.log(`${r.ok ? "PASS" : "FAIL"} ${r.file} (${r.ms}ms, ${r.fuelUsed} fuel)${r.error ? ` — ${r.error}` : ""}`);
+        const tierTag = useAot ? `, tier=${r.tier ?? 0}` : "";
+        console.log(`${r.ok ? "PASS" : "FAIL"} ${r.file} (${r.ms}ms, ${r.fuelUsed} fuel${tierTag})${r.error ? ` — ${r.error}` : ""}`);
       }
-      console.log(`\nEXOCOMP TEST: ${passed}/${files.length} passed (${totalMs}ms${checkDiff ? ", V8 diff verified" : ""})`);
+      console.log(`\nEXOCOMP TEST: ${passed}/${files.length} passed (${totalMs}ms${checkDiff ? ", V8 diff verified" : ""}${useAot ? `, tier1=${tier1Hits}` : ""})`);
     }
-    process.exit(passed === files.length ? 0 : 1);
+    process.exit(report.ok ? 0 : 1);
   } else if (cmd === "trace") {
     const inlineIdx = args.indexOf("-e");
     const code =

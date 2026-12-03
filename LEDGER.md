@@ -6,7 +6,7 @@
 | Stage | Count | Default |
 |---|---:|---|
 | **Accretive** (proven, live) | 15 | `true` |
-| **Banked** (folded into core) | 54 | core |
+| **Banked** (folded into core) | 56 | core |
 | **Open Bets** (testing) | 0 | `false` |
 | **Dilutive** (rejected tombstones) | 11 | `false` |
 
@@ -29,8 +29,6 @@
 | Bet | Metric | Evidence |
 |---|---|---|
 | `exocompInspectAndBenchCli` | dxAxScore, parityPassRate | test/cli.test.ts 8/8 checks PASS: dxAxScore=100/100, verified inspectJs + exocomp inspect + exocomp bench (p50=1.30ms) + --stdio inspect, parity 100%, caps: none. |
-| `phase5AotDoWhileLogicalOpsAndWasmSimdClampBias` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5S, 19/19 PASS): short-circuit `&&`/`\|\|` (exact ECMA-262 ToBoolean handling -0.0 & NaN) & `do..while` (break/continue) verified across WASM AOT (Safe==Fast byte-identical) & LLVM `-O3` (`opt -passes=verify` + clang native). WASM v128 SIMD (1,191B .wasm, n=15 medians vs V8 JIT at n=4096): addBiasI32=0.649us (**16.67x** vs V8 10.826us, 25.2 GB/s), addBiasF64=2.071us (4.65x vs V8 9.626us, 15.8 GB/s), addBiasF32=4.944us (2.43x vs V8 11.991us), clampF64=6.691us (2.27x vs V8 15.194us, exact NaN propagation); zero edits to Tier 0 VM/arena/IR. |
-| `exocompC11EmbedExampleAndPackageExports` | dxAxScore, parityPassRate | test/dist.test.ts PASS: `examples/embed.c` compiles, links cleanly against `dist/libexocomp.a` + `dist/exocomp.h` with 0 ambient OS syscalls, and verifies TS eval (`value=55`), compile-time `eval()` rejection, and Phase 5 WASM AOT from C11; `package.json` exports `.` and `./cli` plus `exocomp:doctor`/`exocomp:examples`. |
 | `phase5WasmSimdI32x4MinMaxSumAndBitwiseMasks` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5T, 20/20 PASS): 8-elem/iter (32B/iter) WASM v128 SIMD (2,641B .wasm for all 8 kernels, Safe==Fast byte-identical, verified across edge lengths 0..4096 & -Infinity/+Infinity/NaN initializers) runs n=4096 medians vs V8 JIT: minI32=0.409us (**20.50x**, 40.1 GB/s, 4x faster than prior f64x2!), maxI32=0.450us (**12.03x**, 36.4 GB/s), andMaskI32=0.615us (**15.81x**, 26.6 GB/s), orMaskI32=0.615us (**15.48x**, 26.7 GB/s), xorMaskI32=0.647us (**14.46x**, 25.3 GB/s), orBufI32=0.705us (8.92x, 23.2 GB/s), andBufI32=0.798us (8.58x, 20.5 GB/s), sumI32=1.174us (5.34x vs V8 6.266us, 14.0 GB/s); zero edits to Tier 0 VM/arena/IR. |
 | `exocompExplainAcrossMcpServeAndStdio` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified shared `explainCode()` across CLI `exocomp explain`, MCP `exocomp_explain` (10 MCP tools), HTTP `POST /explain`, and `--stdio` `op: 'explain'`. |
 | `phase5WasmSimdU8AsciiValidationCaseAndReplace` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5U, 21/21 PASS): 32B/iter branchless WASM v128 SIMD (1,481B .wasm for all 4 kernels, Safe==Fast byte-identical, verified exhaustively across all 256 byte values 0..255, lane boundaries & mod-256 out-of-range guard) runs 16KB mixed-case ASCII text medians vs V8 JIT: isAscii=0.448us (**69.94x** vs V8 31.354us, 36.5 GB/s — new record!), toLowerAscii=1.187us (**44.81x** vs V8 53.211us, 13.8 GB/s), replaceByte=0.839us (**38.72x** vs V8 32.497us, 19.5 GB/s), toUpperAscii=1.188us (**33.23x** vs V8 39.464us, 13.8 GB/s); zero edits to Tier 0 VM/arena/IR. |
@@ -43,8 +41,10 @@
 | `exocompSdkRunAgentHooksAndAbortSignal` | dxAxScore, parityPassRate | test/sdk.test.ts PASS: verified `onToolCall` & `onTurn` firing accurately across multi-turn parallel tool batches, pre-aborted `AbortSignal` returning `status: 'aborted'` (0 turns), and `timeoutMs: 40` promptly aborting a 2s stalled tool handler cleanly. |
 | `tier0RegexNfaCompilationCache` | benchMs, parityPassRate | Interleaved ABBA (`n=15`) on repeated-RegExp loop (`.test()` + `.match()` + `.replace()` across 3 alternating patterns): `81.272ms -> 37.103ms` (**2.19x speedup**, `-54.3%` latency, value=1920 identical). Core Tier 0 `experiments/bench.ts ab` (`n=15`): `44.265ms -> 40.169ms` (`-9.25%`, zero regression). Phase 2 4-way RegExp + ReDoS NFA (`22.8ms` / `16.8ms` 3-engine total) 100% PASS. |
 | `expandedTsCorpus60RealWorldPrograms` | dxAxScore, parityPassRate | test/corpus.test.ts PASS: 60/60 standalone .ts programs 100% 4-way parity (`Safe WASM == Fast WASM == LLVM Native == Node.js V8`). Corpus #53 & #55 caught & led to implementing array/object destructuring parameters (`([k, t]) => ...`, `({ id }) => ...`) across arrows, functions & methods plus fixing speculative `errBytes` cleanup in src/parser.verin. |
+| `phase5WasmSimdF64DivAndF32Native8WideMulScale` | benchMs, parityPassRate | test/phase5-aot.test.ts (Phase 5Y, 25/25 PASS): 8 kernels in 2,761B .wasm (Safe==Fast byte-identical, verified Object.is bit-exact across lengths 0..65 on -0/+0/NaN/±Inf/1e-20, non-f32-exact scalar fallback & partial-alias guard) runs n=4096 medians (n=15) vs V8 JIT: mulF32=0.827us (**9.90x**, 19.8 GB/s), mul3F32=1.128us (**7.73x**, 14.5 GB/s), scaleF32=0.814us (**5.48x**, 20.1 GB/s — 2.06x faster than prior f64x2!), div3F32=3.309us (3.19x), div3F64=3.127us (3.05x, 10.5 GB/s), divF64=3.141us (2.97x, 10.4 GB/s), normF64=3.131us (1.39x vs V8 /1.0); zero edits to Tier 0 VM/arena/IR. |
+| `exocompCliTestFlagsAndMcpStats` | dxAxScore, parityPassRate | test/cli.test.ts PASS (dxAxScore=100/100): verified `exocomp test --filter math --aot --json` (`total=1, tier1Hits=1`), `exocomp test --fail-fast --json` stopping after first failure (`ran=1, total=3`), and `exocomp --mcp` exposing 11 tools with `exocomp_stats` reporting live eval, Tier 1 & AOT cache hit counts. |
 
-## Banked (Permanent Core) (54)
+## Banked (Permanent Core) (56)
 
 | Bet | Metric | Evidence |
 |---|---|---|
@@ -102,6 +102,8 @@
 | `exocompExplainCliAndServerMetrics` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `exocomp explain` & `GET /metrics` verified in CI. |
 | `phase5AotModuleNumericConstsAndMathConstants` | benchMs, parityPassRate | BANKED (proven across 7 cycles): module-level `const` globals & 8 IEEE-754 `Math.*` constants across WASM/SIMD/LLVM (`1,559x` over Tier 0 VM). |
 | `expandedTsCorpus50RealWorldPrograms` | parityPassRate, dxAxScore | BANKED (proven across 7 cycles; now expanded to 60 programs): 50/50 4-way parity & chained non-null assertion fix in src/parser.verin. |
+| `phase5AotDoWhileLogicalOpsAndWasmSimdClampBias` | benchMs, parityPassRate | BANKED (proven across 7 cycles): short-circuit `&&`/`\|\|`, `do..while`, and WASM SIMD clamp/bias (`addBiasI32` 16.67x, `addBiasF64` 4.65x vs V8 JIT). |
+| `exocompC11EmbedExampleAndPackageExports` | dxAxScore, parityPassRate | BANKED (proven across 7 cycles): `examples/embed.c` C11 FFI link (0 ambient OS syscalls) & `package.json` exports verified in CI. |
 
 ## Open Bets (Opt-in) (0)
 
