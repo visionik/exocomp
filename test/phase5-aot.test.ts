@@ -2736,3 +2736,139 @@ function replaceI32(a: Int32Array, oldVal: number, newVal: number, n: number): n
     }
   }
 });
+
+test("Phase 5AB: 32-Byte/Iter Float32/Float64 Threshold Counting (f32x4/f64x2 cmp+bitmask+popcnt) & 8-Wide Int32Array Range Count + Clamp", async () => {
+  const THRESH_I32_TS = `
+function countGtF32(a: Float32Array, thr: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] > thr) c++;
+  }
+  return c;
+}
+function countGeF32Rev(a: Float32Array, thr: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (thr <= a[i]) c++;
+  }
+  return c;
+}
+function countLtF32(a: Float32Array, thr: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] < thr) c++;
+  }
+  return c;
+}
+function countLeF32(a: Float32Array, thr: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] <= thr) c++;
+  }
+  return c;
+}
+function countGtF64(a: Float64Array, thr: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] > thr) c++;
+  }
+  return c;
+}
+function countLeF64(a: Float64Array, thr: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] <= thr) c++;
+  }
+  return c;
+}
+function countRangeI32(a: Int32Array, lo: number, hi: number, n: number): number {
+  let c: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (a[i] >= lo && a[i] <= hi) c++;
+  }
+  return c;
+}
+function clampI32(y: Int32Array, lo: number, hi: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] = Math.min(hi, Math.max(lo, y[i]));
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+function clampI32Alt(y: Int32Array, lo: number, hi: number, n: number): number {
+  for (let i: number = 0; i < n; i++) {
+    y[i] = Math.max(lo, Math.min(hi, y[i]));
+  }
+  return n > 0 ? y[n - 1] : 0;
+}
+`;
+  const safeOut = JSON.parse(String(safeM.view("aotCompileJs", THRESH_I32_TS, "wasm")));
+  const fastOut = JSON.parse(String(fastM.view("aotCompileJs", THRESH_I32_TS, "wasm")));
+  assert.equal(safeOut.status, "completed");
+  assert.equal(safeOut.wasmHex, fastOut.wasmHex);
+  assert.equal(safeOut.exported.length, 9);
+  for (const fn of safeOut.exported) {
+    assert.equal(fn.simd, true, `${fn.name} should emit WASM 128-bit SIMD`);
+  }
+
+  const { instance } = await WebAssembly.instantiate(Buffer.from(safeOut.wasmHex, "hex"));
+  const exp = instance.exports as Record<string, (...args: number[]) => number>;
+  const mem = instance.exports.memory as WebAssembly.Memory;
+  mem.grow(3);
+
+  const offF32 = 0, offF64 = 32768, offI32 = 98304;
+  const f32 = new Float32Array(mem.buffer, offF32, 4096);
+  const f64 = new Float64Array(mem.buffer, offF64, 4096);
+  const i32 = new Int32Array(mem.buffer, offI32, 4096);
+
+  const sampleF = [-Infinity, -3.5, -0.0, 0.0, 0.1, 0.5, 1.5, NaN, 42.25, Infinity];
+  for (const len of [0, 1, 3, 4, 7, 8, 9, 17, 65]) {
+    for (let i = 0; i < len; i++) {
+      f32[i] = sampleF[i % sampleF.length];
+      f64[i] = sampleF[i % sampleF.length];
+      i32[i] = i === 0 ? -2147483648 : i === 1 ? 2147483647 : ((i * 37) % 201) - 100;
+    }
+    const orig32 = new Float32Array(f32.subarray(0, len));
+    const orig64 = new Float64Array(f64.subarray(0, len));
+    const origI = new Int32Array(i32.subarray(0, len));
+
+    // Float32 & Float64 threshold counts across exact f32s, non-exact 0.1, -0, NaN, ±Inf
+    for (const thr of [-Infinity, -1.0, -0.0, 0.0, 0.1, 0.5, 1.5, Infinity, NaN]) {
+      let wGt32 = 0, wGe32 = 0, wLt32 = 0, wLe32 = 0, wGt64 = 0, wLe64 = 0;
+      for (let i = 0; i < len; i++) {
+        if (orig32[i] > thr) wGt32++;
+        if (thr <= orig32[i]) wGe32++;
+        if (orig32[i] < thr) wLt32++;
+        if (orig32[i] <= thr) wLe32++;
+        if (orig64[i] > thr) wGt64++;
+        if (orig64[i] <= thr) wLe64++;
+      }
+      assert.equal(exp.countGtF32(offF32, thr, len), wGt32, `countGtF32(${thr})[${len}]`);
+      assert.equal(exp.countGeF32Rev(offF32, thr, len), wGe32, `countGeF32Rev(${thr})[${len}]`);
+      assert.equal(exp.countLtF32(offF32, thr, len), wLt32, `countLtF32(${thr})[${len}]`);
+      assert.equal(exp.countLeF32(offF32, thr, len), wLe32, `countLeF32(${thr})[${len}]`);
+      assert.equal(exp.countGtF64(offF64, thr, len), wGt64, `countGtF64(${thr})[${len}]`);
+      assert.equal(exp.countLeF64(offF64, thr, len), wLe64, `countLeF64(${thr})[${len}]`);
+    }
+
+    // Int32Array range count: normal, reversed, full INT32, fractional, NaN, OOB
+    for (const [lo, hi] of [[-50, 50], [50, -50], [-2147483648, 2147483647], [1.5, 50], [-50, NaN], [-3e9, 3e9]] as const) {
+      let wRng = 0;
+      for (let i = 0; i < len; i++) if (origI[i] >= lo && origI[i] <= hi) wRng++;
+      assert.equal(exp.countRangeI32(offI32, lo, hi, len), wRng, `countRangeI32(${lo},${hi})[${len}]`);
+    }
+
+    // Int32Array clamp (both min(max) & max(min), normal, reversed bounds fallback, fractional fallback)
+    for (const [lo, hi] of [[-40, 40], [40, -40], [-2147483648, 0], [1.5, 25]] as const) {
+      i32.set(origI, 0);
+      exp.clampI32(offI32, lo, hi, len);
+      for (let i = 0; i < len; i++) {
+        assert.equal(i32[i], Math.min(hi, Math.max(lo, origI[i])) | 0, `clampI32(${lo},${hi})[${len}][${i}]`);
+      }
+      i32.set(origI, 0);
+      exp.clampI32Alt(offI32, lo, hi, len);
+      for (let i = 0; i < len; i++) {
+        assert.equal(i32[i], Math.max(lo, Math.min(hi, origI[i])) | 0, `clampI32Alt(${lo},${hi})[${len}][${i}]`);
+      }
+    }
+  }
+});
