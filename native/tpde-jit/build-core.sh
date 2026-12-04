@@ -74,8 +74,8 @@ INCLUDES=(
   -I"$GEN_DIR/fadec"
   -I"$GEN_DIR/disarm"
 )
-CXXFLAGS=(-std=c++20 -O2 -fno-exceptions -fno-rtti -Wall -Wno-unused-parameter -Wno-missing-field-initializers "${INCLUDES[@]}")
-CFLAGS=(-O2 "${INCLUDES[@]}")
+CXXFLAGS=(-std=c++20 -O3 -fno-exceptions -fno-rtti -Wall -Wno-unused-parameter -Wno-missing-field-initializers "${INCLUDES[@]}")
+CFLAGS=(-O3 "${INCLUDES[@]}")
 
 # 5. Compile ONLY the 9 TPDE core .cpp files + arch FunctionWriter + fadec/disarm (ZERO LLVM!)
 TPDE_SRCS=(

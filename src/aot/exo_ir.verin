@@ -36,6 +36,9 @@ interface {
   const OP_DYN_ARR_LOAD: int = 24
   const OP_DYN_ARR_STORE: int = 25
   const OP_SIMD_KERNEL: int = 26
+  const OP_ARR_LOAD_INBOUNDS: int = 27
+  const OP_ARR_STORE_INBOUNDS: int = 28
+  const OP_FUEL_CHECK_DYN: int = 29
 
   /// Compile all eligible functions and optional `__exo_main` in `ast` into hex-encoded `EXO1` binary IR.
   pure fn compileModule(ast: parser.AstPool): str
@@ -51,15 +54,17 @@ impl {
     instB: i32[]
     instC: i32[]
     extra: i32[]
-    // st[0] = curBb, st[1] = bbCount, st[2] = nextSlot
+    // st[0] = curBb, st[1] = bbCount, st[2] = nextSlot, st[3] = bceIdxSl (-1 none), st[4] = bceMaxLen
     st: i32[]
   }
 
   fn newFnBuf(initSlots: int): FnBuf {
-    st = i32[3]
+    st = i32[5]
     st[0] = 0
     st[1] = 1
     st[2] = initSlots
+    st[3] = -1
+    st[4] = 0
     return FnBuf {
       instBb: i32[](cap: 64),
       instOp: u8[](cap: 64),
@@ -193,9 +198,15 @@ impl {
         offV = emitOp(fb, OP_LOCAL_GET, 0, arrSl, 0, 0, 0)
         return emitOp(fb, OP_DYN_ARR_LOAD, ekM, 0, offV, 0, idxV)
       }
-      return emitOp(fb, OP_ARR_LOAD, ekM, 0, plan.varStaticOff[arrSl], plan.varStaticLen[arrSl], idxV)
+      isProvenInBounds = fb.st[3] >= 0 && ast.kind[b] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[b]) == fb.st[3] && fb.st[4] <= plan.varStaticLen[arrSl]
+      return emitOp(fb, isProvenInBounds ? OP_ARR_LOAD_INBOUNDS : OP_ARR_LOAD, ekM, 0, plan.varStaticOff[arrSl], plan.varStaticLen[arrSl], idxV)
     }
     if k == parser.NK_UNARY {
+      if a == lexer.TK_MINUS && ast.kind[b] == parser.NK_NUM_LIT {
+        // Flip IEEE-754 sign bit directly so `-0` stays exact `-0.0`!
+        nIdx = ast.a[b]
+        return emitOp(fb, OP_CONST_F64, 0, 0, ast.numLo[nIdx], ast.numHi[nIdx].xor(2147483648), 0)
+      }
       v = emitExpr(ast, tbl, plan, fnMap, b, fb)
       if a == lexer.TK_MINUS { return emitOp(fb, OP_FNEG, 0, 0, v, 0, 0) }
       if a == lexer.TK_TILDE { return emitOp(fb, OP_BIT_NOT, 0, 0, v, 0, 0) }
@@ -217,7 +228,13 @@ impl {
         vt = plan.varTypes[arrSl]
         ek = arrElemKind(vt)
         idxV = emitExpr(ast, tbl, plan, fnMap, ast.b[b], fb)
-        rhs = emitExpr(ast, tbl, plan, fnMap, c, fb)
+        // Uint8Array stores already truncate to low 8 bits: strip redundant `& 255` mask!
+        rhsNode = c
+        if ek == 3 && a == lexer.TK_ASSIGN && ast.kind[c] == parser.NK_BINARY && ast.a[c] == lexer.TK_AMP {
+          if tryConstNonNegInt(ast, plan, ast.c[c]) == 255 { rhsNode = ast.b[c] }
+          else if tryConstNonNegInt(ast, plan, ast.b[c]) == 255 { rhsNode = ast.c[c] }
+        }
+        rhs = emitExpr(ast, tbl, plan, fnMap, rhsNode, fb)
         res = rhs
         if arrSl < plan.paramCount {
           offV = emitOp(fb, OP_LOCAL_GET, 0, arrSl, 0, 0, 0)
@@ -235,15 +252,17 @@ impl {
         }
         offA = plan.varStaticOff[arrSl]
         lenA = plan.varStaticLen[arrSl]
+        idxNodeA = ast.b[b]
+        isBceA = fb.st[3] >= 0 && ast.kind[idxNodeA] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[idxNodeA]) == fb.st[3] && fb.st[4] <= lenA
         if a != lexer.TK_ASSIGN {
-          oldV = emitOp(fb, OP_ARR_LOAD, ek, 0, offA, lenA, idxV)
+          oldV = emitOp(fb, isBceA ? OP_ARR_LOAD_INBOUNDS : OP_ARR_LOAD, ek, 0, offA, lenA, idxV)
           aop = a == lexer.TK_PLUSEQ ? OP_FADD : (a == lexer.TK_MINUSEQ ? OP_FSUB : (a == lexer.TK_STAREQ ? OP_FMUL : OP_FDIV))
           res = emitOp(fb, aop, 0, 0, oldV, rhs, 0)
         }
         exIdx = fb.extra.len
         fb.extra.push(idxV)
         fb.extra.push(res)
-        emitOp(fb, OP_ARR_STORE, ek, 0, offA, lenA, exIdx)
+        emitOp(fb, isBceA ? OP_ARR_STORE_INBOUNDS : OP_ARR_STORE, ek, 0, offA, lenA, exIdx)
         return res
       }
       sl = objFSl >= 0 ? objFSl : guard.resolveVarSlot(ast, plan, ast.a[b])
@@ -540,6 +559,100 @@ impl {
     if (ast.kind[c] != parser.NK_UPDATE || ast.a[c] != lexer.TK_PLUSPLUS) { return false }
     if (ast.kind[ast.b[c]] != parser.NK_IDENT || guard.resolveVarSlot(ast, plan, ast.a[ast.b[c]]) != idxSl) { return false }
 
+    // Multi-statement SIMD Softmax/Entropy patterns (2-3 statements in block)
+    if ast.kind[d] == parser.NK_BLOCK {
+      bOff = ast.a[d]
+      bLen = ast.b[d]
+      // Pattern 6 (SIMD_F64_EXP_SUB_MAX):
+      //   const e = Math.exp(a[i] - maxV); a[i] = e; sum += e;
+      if bLen == 3 {
+        s0 = ast.children[bOff]
+        s1 = ast.children[bOff + 1]
+        s2 = ast.children[bOff + 2]
+        if ast.kind[s0] == parser.NK_VAR_DECL && ast.d[s0] == parser.NO_NODE &&
+           ast.kind[s1] == parser.NK_EXPR_STMT && ast.kind[s2] == parser.NK_EXPR_STMT {
+          eSl = guard.resolveVarSlot(ast, plan, ast.b[s0])
+          callE = ast.c[s0]
+          asgn1 = ast.a[s1]
+          asgn2 = ast.a[s2]
+          if eSl >= 0 && callE != parser.NO_NODE && ast.kind[callE] == parser.NK_CALL && ast.c[callE] == 1 &&
+             guard.matchMathIntrinsic(ast, ast.a[callE], 1, plan.varNameIds) == guard.MATH_EXP &&
+             asgn1 != parser.NO_NODE && ast.kind[asgn1] == parser.NK_ASSIGN && ast.a[asgn1] == lexer.TK_ASSIGN &&
+             asgn2 != parser.NO_NODE && ast.kind[asgn2] == parser.NK_ASSIGN && ast.a[asgn2] == lexer.TK_PLUSEQ {
+            subN = ast.children[ast.b[callE]]
+            if subN != parser.NO_NODE && ast.kind[subN] == parser.NK_BINARY && ast.a[subN] == lexer.TK_MINUS {
+              arrSl6 = matchSimpleArrElem(ast, plan, ast.b[subN], idxSl)
+              maxN = ast.c[subN]
+              arrSlW = matchSimpleArrElem(ast, plan, ast.b[asgn1], idxSl)
+              rhs1 = ast.c[asgn1]
+              lhs2 = ast.b[asgn2]
+              rhs2 = ast.c[asgn2]
+              if arrSl6 >= 0 && arrSl6 == arrSlW && plan.varTypes[arrSl6] == guard.VT_F64_ARR &&
+                 ast.kind[rhs1] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[rhs1]) == eSl &&
+                 ast.kind[rhs2] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[rhs2]) == eSl &&
+                 ast.kind[lhs2] == parser.NK_IDENT &&
+                 (ast.kind[maxN] == parser.NK_NUM_LIT || (ast.kind[maxN] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[maxN]) != idxSl && guard.resolveVarSlot(ast, plan, ast.a[maxN]) != eSl)) {
+                sumSl = guard.resolveVarSlot(ast, plan, ast.a[lhs2])
+                if sumSl >= 0 && sumSl != idxSl && sumSl != eSl {
+                  offV6 = emitArrOffset(plan, arrSl6, fb)
+                  maxV6 = emitExpr(ast, tbl, plan, fnMap, maxN, fb)
+                  boundV6 = emitExpr(ast, tbl, plan, fnMap, boundN, fb)
+                  sumV6 = emitOp(fb, OP_LOCAL_GET, 0, sumSl, 0, 0, 0)
+                  ex6 = fb.extra.len
+                  fb.extra.push(offV6); fb.extra.push(maxV6); fb.extra.push(boundV6); fb.extra.push(sumV6)
+                  res6 = emitOp(fb, OP_SIMD_KERNEL, 6, 0, ex6, 0, 0)
+                  emitOp(fb, OP_LOCAL_SET, 0, sumSl, res6, 0, 0)
+                  emitOp(fb, OP_LOCAL_SET, 0, idxSl, boundV6, 0, 0)
+                  return true
+                }
+              }
+            }
+          }
+        }
+      }
+      // Pattern 7 (SIMD_F64_SOFTMAX_ENTROPY):
+      //   const p = a[i] / sum; entropy -= p * Math.log(p);
+      if bLen == 2 {
+        s0 = ast.children[bOff]
+        s1 = ast.children[bOff + 1]
+        if ast.kind[s0] == parser.NK_VAR_DECL && ast.d[s0] == parser.NO_NODE && ast.kind[s1] == parser.NK_EXPR_STMT {
+          pSl = guard.resolveVarSlot(ast, plan, ast.b[s0])
+          divN = ast.c[s0]
+          asgnE = ast.a[s1]
+          if pSl >= 0 && divN != parser.NO_NODE && ast.kind[divN] == parser.NK_BINARY && ast.a[divN] == lexer.TK_SLASH &&
+             asgnE != parser.NO_NODE && ast.kind[asgnE] == parser.NK_ASSIGN && ast.a[asgnE] == lexer.TK_MINUSEQ &&
+             ast.kind[ast.b[asgnE]] == parser.NK_IDENT {
+            arrSl7 = matchSimpleArrElem(ast, plan, ast.b[divN], idxSl)
+            sumN7 = ast.c[divN]
+            mulN7 = ast.c[asgnE]
+            if arrSl7 >= 0 && plan.varTypes[arrSl7] == guard.VT_F64_ARR &&
+               mulN7 != parser.NO_NODE && ast.kind[mulN7] == parser.NK_BINARY && ast.a[mulN7] == lexer.TK_STAR &&
+               ast.kind[ast.b[mulN7]] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[ast.b[mulN7]]) == pSl &&
+               ast.kind[ast.c[mulN7]] == parser.NK_CALL && ast.c[ast.c[mulN7]] == 1 &&
+               guard.matchMathIntrinsic(ast, ast.a[ast.c[mulN7]], 1, plan.varNameIds) == guard.MATH_LOG &&
+               (ast.kind[sumN7] == parser.NK_NUM_LIT || (ast.kind[sumN7] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[sumN7]) != idxSl && guard.resolveVarSlot(ast, plan, ast.a[sumN7]) != pSl)) {
+              logArg = ast.children[ast.b[ast.c[mulN7]]]
+              if ast.kind[logArg] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[logArg]) == pSl {
+                entSl = guard.resolveVarSlot(ast, plan, ast.a[ast.b[asgnE]])
+                if entSl >= 0 && entSl != idxSl && entSl != pSl {
+                  offV7 = emitArrOffset(plan, arrSl7, fb)
+                  sumV7 = emitExpr(ast, tbl, plan, fnMap, sumN7, fb)
+                  boundV7 = emitExpr(ast, tbl, plan, fnMap, boundN, fb)
+                  entV7 = emitOp(fb, OP_LOCAL_GET, 0, entSl, 0, 0, 0)
+                  ex7 = fb.extra.len
+                  fb.extra.push(offV7); fb.extra.push(sumV7); fb.extra.push(boundV7); fb.extra.push(entV7)
+                  res7 = emitOp(fb, OP_SIMD_KERNEL, 7, 0, ex7, 0, 0)
+                  emitOp(fb, OP_LOCAL_SET, 0, entSl, res7, 0, 0)
+                  emitOp(fb, OP_LOCAL_SET, 0, idxSl, boundV7, 0, 0)
+                  return true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     // Single-statement body (unwrap 1-stmt block)
     bodyS = d
     if ast.kind[bodyS] == parser.NK_BLOCK {
@@ -653,6 +766,81 @@ impl {
       return true
     }
     return false
+  }
+
+  /// Pure check: true if `nodeId` has no inner loops, no break/return, no user calls, and never mutates `idxSl`.
+  pure fn isCountedSafe(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, idxSl: int): bool {
+    if (nodeId == parser.NO_NODE) { return true }
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]
+    b = ast.b[nodeId]
+    c = ast.c[nodeId]
+    d = ast.d[nodeId]
+    if (k == parser.NK_WHILE || k == parser.NK_DO_WHILE || k == parser.NK_FOR || k == parser.NK_FOR_OF || k == parser.NK_BREAK || k == parser.NK_RETURN || k == parser.NK_SWITCH) {
+      return false
+    }
+    if k == parser.NK_BLOCK {
+      for i in 0..b {
+        if !isCountedSafe(ast, plan, ast.children[a + i], idxSl) { return false }
+      }
+      return true
+    }
+    if k == parser.NK_VAR_DECL {
+      if (d != parser.NO_NODE) { return false }
+      if guard.resolveVarSlot(ast, plan, b) == idxSl { return false }
+      return isCountedSafe(ast, plan, c, idxSl)
+    }
+    if k == parser.NK_EXPR_STMT {
+      return isCountedSafe(ast, plan, a, idxSl)
+    }
+    if k == parser.NK_IF {
+      return isCountedSafe(ast, plan, a, idxSl) && isCountedSafe(ast, plan, b, idxSl) && isCountedSafe(ast, plan, c, idxSl)
+    }
+    if k == parser.NK_ASSIGN {
+      if ast.kind[b] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[b]) == idxSl { return false }
+      return isCountedSafe(ast, plan, b, idxSl) && isCountedSafe(ast, plan, c, idxSl)
+    }
+    if k == parser.NK_UPDATE {
+      if ast.kind[b] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[b]) == idxSl { return false }
+      return true
+    }
+    if k == parser.NK_CALL {
+      if guard.matchMathIntrinsic(ast, a, c, plan.varNameIds) == guard.MATH_NONE { return false }
+      for i in 0..c {
+        if !isCountedSafe(ast, plan, ast.children[b + i], idxSl) { return false }
+      }
+      return true
+    }
+    if k == parser.NK_BINARY || k == parser.NK_LOGICAL {
+      return isCountedSafe(ast, plan, b, idxSl) && isCountedSafe(ast, plan, c, idxSl)
+    }
+    if k == parser.NK_COND {
+      return isCountedSafe(ast, plan, a, idxSl) && isCountedSafe(ast, plan, b, idxSl) && isCountedSafe(ast, plan, c, idxSl)
+    }
+    if k == parser.NK_UNARY {
+      return isCountedSafe(ast, plan, b, idxSl)
+    }
+    if k == parser.NK_MEMBER {
+      return isCountedSafe(ast, plan, b, idxSl)
+    }
+    return true
+  }
+
+  /// Extract exact non-negative integer literal from a node, or -1 if not a small integer literal.
+  pure fn tryConstNonNegInt(ast: parser.AstPool, plan: guard.AotFnPlan, n: int): int {
+    if (n == parser.NO_NODE) { return -1 }
+    if ast.kind[n] == parser.NK_NUM_LIT {
+      v = f64.fromHalves(ast.numLo[ast.a[n]], ast.numHi[ast.a[n]])
+      if v >= 0.0 && v <= 16777216.0 {
+        iv = int(v)
+        if (iv + 0.0) == v { return iv }
+      }
+      return -1
+    }
+    if ast.kind[n] == parser.NK_MEMBER {
+      return guard.matchStaticArrLen(ast, plan, n)
+    }
+    return -1
   }
 
   fn emitStmt(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnMap: i32[], nodeId: int, fb: FnBuf, brkBb: int, cntBb: int): bool {
@@ -883,9 +1071,63 @@ impl {
       if tryEmitSimdFor(ast, tbl, plan, fnMap, a, b, c, d, fb) {
         return false
       }
+      // Detect clean counted loop `for (let i = start; i < end | i <= end; i++)` for fuel pre-debit, BCE & bottom-tested CFG!
+      preDebited = false
+      countedTrips = 0
+      prevBceIdx = fb.st[3]
+      prevBceLen = fb.st[4]
+      if a != parser.NO_NODE && b != parser.NO_NODE && c != parser.NO_NODE && d != parser.NO_NODE {
+        idxC = -1
+        startN = parser.NO_NODE
+        if ast.kind[a] == parser.NK_VAR_DECL && ast.d[a] == parser.NO_NODE {
+          idxC = guard.resolveVarSlot(ast, plan, ast.b[a])
+          startN = ast.c[a]
+        } else if ast.kind[a] == parser.NK_ASSIGN && ast.a[a] == lexer.TK_ASSIGN && ast.kind[ast.b[a]] == parser.NK_IDENT {
+          idxC = guard.resolveVarSlot(ast, plan, ast.a[ast.b[a]])
+          startN = ast.c[a]
+        }
+        startInt = tryConstNonNegInt(ast, plan, startN)
+        if idxC >= 0 && startInt >= 0 &&
+           ast.kind[b] == parser.NK_BINARY && (ast.a[b] == lexer.TK_LT || ast.a[b] == lexer.TK_LE) &&
+           ast.kind[ast.b[b]] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[ast.b[b]]) == idxC &&
+           ast.kind[c] == parser.NK_UPDATE && ast.a[c] == lexer.TK_PLUSPLUS &&
+           ast.kind[ast.b[c]] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[ast.b[c]]) == idxC &&
+           isCountedSafe(ast, plan, d, idxC) {
+          endInt = tryConstNonNegInt(ast, plan, ast.c[b])
+          if endInt >= 0 {
+            exclEnd = ast.a[b] == lexer.TK_LE ? (endInt + 1) : endInt
+            countedTrips = exclEnd > startInt ? (exclEnd - startInt) : 0
+            if countedTrips > 0 {
+              tripV = emitConstF64(fb, countedTrips + 0.0)
+              emitOp(fb, OP_FUEL_CHECK_DYN, 0, 0, tripV, 0, 0)
+            }
+            preDebited = true
+            if startInt == 0 {
+              fb.st[3] = idxC
+              fb.st[4] = exclEnd
+            }
+          }
+        }
+      }
       if a != parser.NO_NODE {
         if ast.kind[a] == parser.NK_VAR_DECL { emitStmt(ast, tbl, plan, fnMap, a, fb, brkBb, cntBb) }
         else { emitExpr(ast, tbl, plan, fnMap, a, fb) }
+      }
+      if preDebited {
+        if countedTrips > 0 {
+          // Bottom-tested single-block loop: 1 conditional backedge per iter, ZERO unconditional jumps!
+          bbB = newBb(fb); bbX = newBb(fb)
+          emitOp(fb, OP_BR, 0, 0, bbB, 0, 0)
+          fb.st[0] = bbB
+          emitStmt(ast, tbl, plan, fnMap, d, fb, bbX, bbB)
+          emitExpr(ast, tbl, plan, fnMap, c, fb)
+          cv = emitExpr(ast, tbl, plan, fnMap, b, fb)
+          emitOp(fb, OP_CONDBR, 0, 0, cv, bbB, bbX)
+          fb.st[0] = bbX
+        }
+        fb.st[3] = prevBceIdx
+        fb.st[4] = prevBceLen
+        return false
       }
       bbH = newBb(fb); bbB = newBb(fb); bbU = newBb(fb); bbX = newBb(fb)
       emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
@@ -905,6 +1147,8 @@ impl {
       if c != parser.NO_NODE { emitExpr(ast, tbl, plan, fnMap, c, fb) }
       emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
       fb.st[0] = bbX
+      fb.st[3] = prevBceIdx
+      fb.st[4] = prevBceLen
       return false
     }
     if k == parser.NK_FOR_OF {
@@ -955,7 +1199,7 @@ impl {
   }
 
   pure fn isValRefA(op: int): bool {
-    return op == OP_LOCAL_SET || op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV || op == OP_FREM || op == OP_FNEG || op == OP_FCMP || op == OP_BIT_BIN || op == OP_BIT_NOT || op == OP_LNOT || op == OP_MATH1 || op == OP_MATH2 || op == OP_CONDBR || op == OP_RET || op == OP_DYN_ARR_LOAD
+    return op == OP_LOCAL_SET || op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV || op == OP_FREM || op == OP_FNEG || op == OP_FCMP || op == OP_BIT_BIN || op == OP_BIT_NOT || op == OP_LNOT || op == OP_MATH1 || op == OP_MATH2 || op == OP_CONDBR || op == OP_RET || op == OP_DYN_ARR_LOAD || op == OP_FUEL_CHECK_DYN
   }
 
   pure fn isValRefB(op: int): bool {
@@ -963,7 +1207,7 @@ impl {
   }
 
   pure fn isValRefC(op: int): bool {
-    return op == OP_ARR_LOAD || op == OP_DYN_ARR_LOAD
+    return op == OP_ARR_LOAD || op == OP_DYN_ARR_LOAD || op == OP_ARR_LOAD_INBOUNDS
   }
 
   fn serializeFn(out: u8[], name: str, paramCount: int, fb: FnBuf) {

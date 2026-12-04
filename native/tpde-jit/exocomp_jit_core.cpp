@@ -358,6 +358,291 @@ static double exo_h_simd_u8_xor(ExoCtx *ctx, double offF, double maskF, double l
   for (; i < n; ++i) p[i] ^= m;
   return 0.0;
 }
+
+// Vectorized 2-wide <1 ULP exp(x) helper for [-700, 700] (exact Cody-Waite + degree-13 Estrin)
+static constexpr double EXO_INV_LN2 = 1.44269504088896340736;
+static constexpr double EXO_LN2_HI  = 0x1.62e42fefa0000p-1; // 36-bit exact split: k * LN2_HI is exact!
+static constexpr double EXO_LN2_LO  = 0x1.cf79abc9e3b3ap-40;
+
+#if defined(EXO_ARCH_X64)
+static inline __m128d simdExp2(__m128d x) {
+  const __m128d invLn2 = _mm_set1_pd(EXO_INV_LN2);
+  const __m128d magic  = _mm_set1_pd(6755399441055744.0); // 1.5 * 2^52 (SSE2 round-to-nearest)
+  const __m128d ln2Hi  = _mm_set1_pd(EXO_LN2_HI);
+  const __m128d ln2Lo  = _mm_set1_pd(EXO_LN2_LO);
+
+  __m128d t = _mm_add_pd(_mm_mul_pd(x, invLn2), magic);
+  __m128d k = _mm_sub_pd(t, magic);
+  // Extract integer k from low 32 bits of magic-shifted double, bias by 1023, shift to exponent bits
+  __m128i ki = _mm_castpd_si128(t);
+  // Clear top 12 bits? Actually k fits in signed 11-bit int: (t_low32 + 1023) << 20 in high 32-bit word of each 64-bit lane!
+  __m128i bias = _mm_set_epi32(0, 1023, 0, 1023);
+  __m128i scale = _mm_slli_epi64(_mm_add_epi32(ki, bias), 52);
+
+  __m128d r = _mm_sub_pd(_mm_sub_pd(x, _mm_mul_pd(k, ln2Hi)), _mm_mul_pd(k, ln2Lo));
+  __m128d r2 = _mm_mul_pd(r, r);
+  __m128d r4 = _mm_mul_pd(r2, r2);
+  __m128d r8 = _mm_mul_pd(r4, r4);
+
+  // Degree-13 Taylor polynomial evaluated via Estrin's scheme (low latency!)
+  __m128d p01 = _mm_add_pd(_mm_set1_pd(1.0), r);
+  __m128d p23 = _mm_add_pd(_mm_set1_pd(0.5), _mm_mul_pd(r, _mm_set1_pd(1.0 / 6.0)));
+  __m128d p45 = _mm_add_pd(_mm_set1_pd(1.0 / 24.0), _mm_mul_pd(r, _mm_set1_pd(1.0 / 120.0)));
+  __m128d p67 = _mm_add_pd(_mm_set1_pd(1.0 / 720.0), _mm_mul_pd(r, _mm_set1_pd(1.0 / 5040.0)));
+  __m128d p89 = _mm_add_pd(_mm_set1_pd(1.0 / 40320.0), _mm_mul_pd(r, _mm_set1_pd(1.0 / 362880.0)));
+  __m128d p10 = _mm_add_pd(_mm_set1_pd(1.0 / 3628800.0), _mm_mul_pd(r, _mm_set1_pd(1.0 / 39916800.0)));
+  __m128d p12 = _mm_add_pd(_mm_set1_pd(1.0 / 479001600.0), _mm_mul_pd(r, _mm_set1_pd(1.0 / 6227020800.0)));
+
+  __m128d q03 = _mm_add_pd(p01, _mm_mul_pd(r2, p23));
+  __m128d q47 = _mm_add_pd(p45, _mm_mul_pd(r2, p67));
+  __m128d q8b = _mm_add_pd(p89, _mm_mul_pd(r2, p10));
+  __m128d q07 = _mm_add_pd(q03, _mm_mul_pd(r4, q47));
+  __m128d q8d = _mm_add_pd(q8b, _mm_mul_pd(r4, p12));
+  __m128d poly = _mm_add_pd(q07, _mm_mul_pd(r8, q8d));
+  return _mm_mul_pd(poly, _mm_castsi128_pd(scale));
+}
+
+static inline __m128d simdLog2(__m128d p) {
+  const __m128i vOff  = _mm_set1_epi64x(0x00095F619980C433LL);
+  const __m128i vMask = _mm_set1_epi64x(0x000FFFFFFFFFFFFFLL);
+  const __m128i vBase = _mm_set1_epi64x(0x3FE6A09E667F3BCDLL);
+  const __m128d vOne  = _mm_set1_pd(1.0);
+  const __m128d vTwo  = _mm_set1_pd(2.0);
+  const __m128d ln2Hi = _mm_set1_pd(EXO_LN2_HI);
+  const __m128d ln2Lo = _mm_set1_pd(EXO_LN2_LO);
+
+  __m128i ua = _mm_add_epi64(_mm_castpd_si128(p), vOff);
+  __m128i eInt = _mm_srli_epi64(ua, 52);
+  // Convert 2 unsigned 11-bit exponents (0..2047) to f64 via OR with 2^52 magic (pure SSE2!)
+  __m128i eBits = _mm_or_si128(eInt, _mm_set1_epi64x(0x4330000000000000LL));
+  __m128d e = _mm_sub_pd(_mm_castsi128_pd(eBits), _mm_set1_pd(4503599627371519.0)); // 2^52 + 1023
+
+  __m128d m = _mm_castsi128_pd(_mm_add_epi64(_mm_and_si128(ua, vMask), vBase));
+  __m128d s = _mm_div_pd(_mm_sub_pd(m, vOne), _mm_add_pd(m, vOne));
+  __m128d z = _mm_mul_pd(s, s);
+  __m128d z2 = _mm_mul_pd(z, z);
+  __m128d z4 = _mm_mul_pd(z2, z2);
+  __m128d z8 = _mm_mul_pd(z4, z4);
+
+  __m128d p01 = _mm_add_pd(vOne, _mm_mul_pd(z, _mm_set1_pd(1.0 / 3.0)));
+  __m128d p23 = _mm_add_pd(_mm_set1_pd(1.0 / 5.0), _mm_mul_pd(z, _mm_set1_pd(1.0 / 7.0)));
+  __m128d p45 = _mm_add_pd(_mm_set1_pd(1.0 / 9.0), _mm_mul_pd(z, _mm_set1_pd(1.0 / 11.0)));
+  __m128d p67 = _mm_add_pd(_mm_set1_pd(1.0 / 13.0), _mm_mul_pd(z, _mm_set1_pd(1.0 / 15.0)));
+  __m128d p89 = _mm_add_pd(_mm_set1_pd(1.0 / 17.0), _mm_mul_pd(z, _mm_set1_pd(1.0 / 19.0)));
+
+  __m128d q03 = _mm_add_pd(p01, _mm_mul_pd(z2, p23));
+  __m128d q47 = _mm_add_pd(p45, _mm_mul_pd(z2, p67));
+  __m128d q07 = _mm_add_pd(q03, _mm_mul_pd(z4, q47));
+  __m128d poly = _mm_add_pd(q07, _mm_mul_pd(z8, p89));
+  __m128d lm = _mm_mul_pd(_mm_mul_pd(vTwo, s), poly);
+  return _mm_add_pd(_mm_mul_pd(e, ln2Hi), _mm_add_pd(_mm_mul_pd(e, ln2Lo), lm));
+}
+#elif defined(EXO_ARCH_A64)
+static inline float64x2_t simdExp2(float64x2_t x) {
+  const float64x2_t invLn2 = vdupq_n_f64(EXO_INV_LN2);
+  const float64x2_t ln2Hi  = vdupq_n_f64(EXO_LN2_HI);
+  const float64x2_t ln2Lo  = vdupq_n_f64(EXO_LN2_LO);
+
+  float64x2_t k = vrndnq_f64(vmulq_f64(x, invLn2));
+  int64x2_t ki = vcvtq_s64_f64(k);
+  uint64x2_t scale = vshlq_n_u64(vreinterpretq_u64_s64(vaddq_s64(ki, vdupq_n_s64(1023))), 52);
+
+  float64x2_t r = vfmsq_f64(vfmsq_f64(x, k, ln2Hi), k, ln2Lo);
+  float64x2_t r2 = vmulq_f64(r, r);
+  float64x2_t r4 = vmulq_f64(r2, r2);
+  float64x2_t r8 = vmulq_f64(r4, r4);
+
+  float64x2_t p01 = vaddq_f64(vdupq_n_f64(1.0), r);
+  float64x2_t p23 = vfmaq_f64(vdupq_n_f64(0.5), r, vdupq_n_f64(1.0 / 6.0));
+  float64x2_t p45 = vfmaq_f64(vdupq_n_f64(1.0 / 24.0), r, vdupq_n_f64(1.0 / 120.0));
+  float64x2_t p67 = vfmaq_f64(vdupq_n_f64(1.0 / 720.0), r, vdupq_n_f64(1.0 / 5040.0));
+  float64x2_t p89 = vfmaq_f64(vdupq_n_f64(1.0 / 40320.0), r, vdupq_n_f64(1.0 / 362880.0));
+  float64x2_t p10 = vfmaq_f64(vdupq_n_f64(1.0 / 3628800.0), r, vdupq_n_f64(1.0 / 39916800.0));
+  float64x2_t p12 = vfmaq_f64(vdupq_n_f64(1.0 / 479001600.0), r, vdupq_n_f64(1.0 / 6227020800.0));
+
+  float64x2_t q03 = vfmaq_f64(p01, r2, p23);
+  float64x2_t q47 = vfmaq_f64(p45, r2, p67);
+  float64x2_t q8b = vfmaq_f64(p89, r2, p10);
+  float64x2_t q07 = vfmaq_f64(q03, r4, q47);
+  float64x2_t q8d = vfmaq_f64(q8b, r4, p12);
+  float64x2_t poly = vfmaq_f64(q07, r8, q8d);
+  return vmulq_f64(poly, vreinterpretq_f64_u64(scale));
+}
+
+static inline float64x2_t simdLog2(float64x2_t p) {
+  const uint64x2_t vOff  = vdupq_n_u64(0x00095F619980C433ULL);
+  const uint64x2_t vMask = vdupq_n_u64(0x000FFFFFFFFFFFFFULL);
+  const uint64x2_t vBase = vdupq_n_u64(0x3FE6A09E667F3BCDULL);
+  const float64x2_t vOne  = vdupq_n_f64(1.0);
+  const float64x2_t vTwo  = vdupq_n_f64(2.0);
+  const float64x2_t ln2Hi = vdupq_n_f64(EXO_LN2_HI);
+  const float64x2_t ln2Lo = vdupq_n_f64(EXO_LN2_LO);
+
+  uint64x2_t ua = vaddq_u64(vreinterpretq_u64_f64(p), vOff);
+  int64x2_t eInt = vsubq_s64(vreinterpretq_s64_u64(vshrq_n_u64(ua, 52)), vdupq_n_s64(1023));
+  float64x2_t e = vcvtq_f64_s64(eInt);
+
+  float64x2_t m = vreinterpretq_f64_u64(vaddq_u64(vandq_u64(ua, vMask), vBase));
+  float64x2_t s = vdivq_f64(vsubq_f64(m, vOne), vaddq_f64(m, vOne));
+  float64x2_t z = vmulq_f64(s, s);
+  float64x2_t z2 = vmulq_f64(z, z);
+  float64x2_t z4 = vmulq_f64(z2, z2);
+  float64x2_t z8 = vmulq_f64(z4, z4);
+
+  float64x2_t p01 = vfmaq_f64(vOne, z, vdupq_n_f64(1.0 / 3.0));
+  float64x2_t p23 = vfmaq_f64(vdupq_n_f64(1.0 / 5.0), z, vdupq_n_f64(1.0 / 7.0));
+  float64x2_t p45 = vfmaq_f64(vdupq_n_f64(1.0 / 9.0), z, vdupq_n_f64(1.0 / 11.0));
+  float64x2_t p67 = vfmaq_f64(vdupq_n_f64(1.0 / 13.0), z, vdupq_n_f64(1.0 / 15.0));
+  float64x2_t p89 = vfmaq_f64(vdupq_n_f64(1.0 / 17.0), z, vdupq_n_f64(1.0 / 19.0));
+
+  float64x2_t q03 = vfmaq_f64(p01, z2, p23);
+  float64x2_t q47 = vfmaq_f64(p45, z2, p67);
+  float64x2_t q07 = vfmaq_f64(q03, z4, q47);
+  float64x2_t poly = vfmaq_f64(q07, z8, p89);
+  float64x2_t lm = vmulq_f64(vmulq_f64(vTwo, s), poly);
+  return vfmaq_f64(vfmaq_f64(lm, e, ln2Lo), e, ln2Hi);
+}
+#endif
+
+static double exo_h_simd_f64_exp_sub_max(ExoCtx *ctx, double offF, double maxV, double lenF, double initSum) {
+  i64 n = static_cast<i64>(lenF);
+  if (n <= 0) return initSum;
+  if (offF < 0 || !simdCheckFuelAndRange(ctx, n, static_cast<u64>(offF), 8)) return 0.0;
+  double *p = reinterpret_cast<double *>(ctx->scratchBase + static_cast<u64>(offF));
+  double acc = initSum;
+  i64 i = 0;
+  if (std::isfinite(maxV)) {
+#if defined(EXO_ARCH_X64)
+    __m128d vmax = _mm_set1_pd(maxV);
+    __m128d vsum0 = _mm_setzero_pd();
+    __m128d vsum1 = _mm_setzero_pd();
+    __m128d vLo = _mm_set1_pd(-700.0);
+    __m128d vHi = _mm_set1_pd(700.0);
+    for (; i + 4 <= n; i += 4) {
+      __m128d x0 = _mm_sub_pd(_mm_loadu_pd(p + i), vmax);
+      __m128d x1 = _mm_sub_pd(_mm_loadu_pd(p + i + 2), vmax);
+      int ok0 = _mm_movemask_pd(_mm_and_pd(_mm_cmpge_pd(x0, vLo), _mm_cmple_pd(x0, vHi)));
+      int ok1 = _mm_movemask_pd(_mm_and_pd(_mm_cmpge_pd(x1, vLo), _mm_cmple_pd(x1, vHi)));
+      if (ok0 == 3 && ok1 == 3) {
+        __m128d e0 = simdExp2(x0);
+        __m128d e1 = simdExp2(x1);
+        _mm_storeu_pd(p + i, e0);
+        _mm_storeu_pd(p + i + 2, e1);
+        vsum0 = _mm_add_pd(vsum0, e0);
+        vsum1 = _mm_add_pd(vsum1, e1);
+      } else {
+        for (i64 k = i; k < i + 4; ++k) {
+          double e = std::exp(p[k] - maxV);
+          p[k] = e;
+          acc += e;
+        }
+      }
+    }
+    alignas(16) double tmp[2];
+    _mm_store_pd(tmp, _mm_add_pd(vsum0, vsum1));
+    acc += tmp[0] + tmp[1];
+#elif defined(EXO_ARCH_A64)
+    float64x2_t vmax = vdupq_n_f64(maxV);
+    float64x2_t vsum0 = vdupq_n_f64(0.0);
+    float64x2_t vsum1 = vdupq_n_f64(0.0);
+    float64x2_t vLo = vdupq_n_f64(-700.0);
+    float64x2_t vHi = vdupq_n_f64(700.0);
+    for (; i + 4 <= n; i += 4) {
+      float64x2_t x0 = vsubq_f64(vld1q_f64(p + i), vmax);
+      float64x2_t x1 = vsubq_f64(vld1q_f64(p + i + 2), vmax);
+      uint64x2_t m0 = vandq_u64(vcgeq_f64(x0, vLo), vcleq_f64(x0, vHi));
+      uint64x2_t m1 = vandq_u64(vcgeq_f64(x1, vLo), vcleq_f64(x1, vHi));
+      uint64x2_t mAll = vandq_u64(m0, m1);
+      if ((vgetq_lane_u64(mAll, 0) & vgetq_lane_u64(mAll, 1)) == ~0ULL) {
+        float64x2_t e0 = simdExp2(x0);
+        float64x2_t e1 = simdExp2(x1);
+        vst1q_f64(p + i, e0);
+        vst1q_f64(p + i + 2, e1);
+        vsum0 = vaddq_f64(vsum0, e0);
+        vsum1 = vaddq_f64(vsum1, e1);
+      } else {
+        for (i64 k = i; k < i + 4; ++k) {
+          double e = std::exp(p[k] - maxV);
+          p[k] = e;
+          acc += e;
+        }
+      }
+    }
+    acc += vaddvq_f64(vaddq_f64(vsum0, vsum1));
+#endif
+  }
+  for (; i < n; ++i) {
+    double e = std::exp(p[i] - maxV);
+    p[i] = e;
+    acc += e;
+  }
+  return acc;
+}
+
+static double exo_h_simd_f64_entropy(ExoCtx *ctx, double offF, double sumV, double lenF, double initEnt) {
+  i64 n = static_cast<i64>(lenF);
+  if (n <= 0) return initEnt;
+  if (offF < 0 || !simdCheckFuelAndRange(ctx, n, static_cast<u64>(offF), 8)) return 0.0;
+  const double *a = reinterpret_cast<const double *>(ctx->scratchBase + static_cast<u64>(offF));
+  double ent = initEnt;
+  i64 i = 0;
+  if (sumV > 0.0 && std::isfinite(sumV)) {
+    const double invSum = 1.0 / sumV;
+#if defined(EXO_ARCH_X64)
+    __m128d vInvSum = _mm_set1_pd(invSum);
+    __m128d vMinNorm = _mm_set1_pd(2.2250738585072014e-308);
+    __m128d vMaxFin  = _mm_set1_pd(1.7976931348623157e+308);
+    __m128d vacc0 = _mm_setzero_pd();
+    __m128d vacc1 = _mm_setzero_pd();
+    for (; i + 4 <= n; i += 4) {
+      __m128d p0 = _mm_mul_pd(_mm_loadu_pd(a + i), vInvSum);
+      __m128d p1 = _mm_mul_pd(_mm_loadu_pd(a + i + 2), vInvSum);
+      int ok0 = _mm_movemask_pd(_mm_and_pd(_mm_cmpge_pd(p0, vMinNorm), _mm_cmple_pd(p0, vMaxFin)));
+      int ok1 = _mm_movemask_pd(_mm_and_pd(_mm_cmpge_pd(p1, vMinNorm), _mm_cmple_pd(p1, vMaxFin)));
+      if (ok0 == 3 && ok1 == 3) {
+        vacc0 = _mm_add_pd(vacc0, _mm_mul_pd(p0, simdLog2(p0)));
+        vacc1 = _mm_add_pd(vacc1, _mm_mul_pd(p1, simdLog2(p1)));
+      } else {
+        for (i64 k = i; k < i + 4; ++k) {
+          double pv = a[k] / sumV;
+          ent -= pv * std::log(pv);
+        }
+      }
+    }
+    alignas(16) double tmp[2];
+    _mm_store_pd(tmp, _mm_add_pd(vacc0, vacc1));
+    ent -= (tmp[0] + tmp[1]);
+#elif defined(EXO_ARCH_A64)
+    float64x2_t vInvSum = vdupq_n_f64(invSum);
+    float64x2_t vMinNorm = vdupq_n_f64(2.2250738585072014e-308);
+    float64x2_t vMaxFin  = vdupq_n_f64(1.7976931348623157e+308);
+    float64x2_t vacc0 = vdupq_n_f64(0.0);
+    float64x2_t vacc1 = vdupq_n_f64(0.0);
+    for (; i + 4 <= n; i += 4) {
+      float64x2_t p0 = vmulq_f64(vld1q_f64(a + i), vInvSum);
+      float64x2_t p1 = vmulq_f64(vld1q_f64(a + i + 2), vInvSum);
+      uint64x2_t m0 = vandq_u64(vcgeq_f64(p0, vMinNorm), vcleq_f64(p0, vMaxFin));
+      uint64x2_t m1 = vandq_u64(vcgeq_f64(p1, vMinNorm), vcleq_f64(p1, vMaxFin));
+      uint64x2_t mAll = vandq_u64(m0, m1);
+      if ((vgetq_lane_u64(mAll, 0) & vgetq_lane_u64(mAll, 1)) == ~0ULL) {
+        vacc0 = vfmaq_f64(vacc0, p0, simdLog2(p0));
+        vacc1 = vfmaq_f64(vacc1, p1, simdLog2(p1));
+      } else {
+        for (i64 k = i; k < i + 4; ++k) {
+          double pv = a[k] / sumV;
+          ent -= pv * std::log(pv);
+        }
+      }
+    }
+    ent -= vaddvq_f64(vaddq_f64(vacc0, vacc1));
+#endif
+  }
+  for (; i < n; ++i) {
+    double pv = a[i] / sumV;
+    ent -= pv * std::log(pv);
+  }
+  return ent;
+}
 } // extern "C"
 
 enum HelperId : u32 {
@@ -366,6 +651,7 @@ enum HelperId : u32 {
   H_POW, H_ATAN2, H_IS_INT, H_IS_SAFE_INT, H_ARR_ZERO,
   H_DYN_LOAD, H_DYN_STORE,
   H_SIMD_U8_MAX, H_SIMD_U8_SUM, H_SIMD_F64_SUM, H_SIMD_F64_DOT, H_SIMD_U8_XOR,
+  H_SIMD_F64_EXP_SUB_MAX, H_SIMD_F64_ENTROPY,
   H_COUNT
 };
 
@@ -405,6 +691,8 @@ static const HelperEntry HELPER_TABLE[H_COUNT] = {
   {"exo_h_simd_f64_sum",reinterpret_cast<void *>(&exo_h_simd_f64_sum),5, true},
   {"exo_h_simd_f64_dot",reinterpret_cast<void *>(&exo_h_simd_f64_dot),5, true},
   {"exo_h_simd_u8_xor", reinterpret_cast<void *>(&exo_h_simd_u8_xor), 5, true},
+  {"exo_h_simd_f64_exp_sub_max", reinterpret_cast<void *>(&exo_h_simd_f64_exp_sub_max), 5, true},
+  {"exo_h_simd_f64_entropy",     reinterpret_cast<void *>(&exo_h_simd_f64_entropy),     5, true},
 };
 
 static void *resolveHelperSymbol(std::string_view name) {
@@ -445,6 +733,9 @@ enum RawOp : u8 {
   ROP_DYN_ARR_LOAD = 24,
   ROP_DYN_ARR_STORE = 25,
   ROP_SIMD_KERNEL = 26,
+  ROP_ARR_LOAD_INBOUNDS = 27,
+  ROP_ARR_STORE_INBOUNDS = 28,
+  ROP_FUEL_CHECK_DYN = 29,
 };
 
 struct RawInst {
@@ -600,6 +891,7 @@ enum SsaOp : u8 {
   SOP_FSUB,
   SOP_FMUL,
   SOP_FDIV,
+  SOP_FREM_HW,    // inline hardware fmod (zero C calls on normal range!)
   SOP_FNEG,
   SOP_FCMP,       // aux: 0=EQ,1=NE,2=LT,3=LE,4=GT,5=GE -> f64 (1.0/0.0)
   SOP_BIT_BIN,    // aux: 0=AND,1=OR,2=XOR,3=SHL,4=SHR,5=USHR,6=IMUL -> f64
@@ -607,14 +899,17 @@ enum SsaOp : u8 {
   SOP_LNOT,       // -> f64
   SOP_MATH1_HW,   // aux: 0=abs,1=sqrt,2=floor,3=ceil,4=trunc,5=round,8=fround,18=isNaN,19=isFinite -> f64
   SOP_FMINMAX_HW, // aux: 0=min,1=max -> f64 (IEEE-754-2019 exact, inline HW!)
-  SOP_HYPOT_HW,   // ops=[a, b] -> f64 (overflow-safe inline HW!)
+  SOP_HYPOT_HW,   // ops=[a, b] -> f64 (zero-divide fast path + overflow-safe inline HW!)
   SOP_ARR_LOAD,   // aux: elemKind(1..4), imm0=baseOff, imm1=elemLen, ops=[ctx, idxF64] -> f64
   SOP_ARR_STORE,  // aux: elemKind(1..4), imm0=baseOff, imm1=elemLen, ops=[ctx, idxF64, valF64] -> void
+  SOP_ARR_LOAD_INBOUNDS,  // proven 0 <= idx < elemLen (BCE), statically verified <= maxMemBytes
+  SOP_ARR_STORE_INBOUNDS, // proven 0 <= idx < elemLen (BCE), statically verified <= maxMemBytes
   SOP_CALL,       // funcIdx=imm0, ops=[args...] -> f64
   SOP_SET_TRAP,       // imm0=trapCode, ops=[ctx] -> void
   SOP_EPILOGUE_POP,   // ops=[ctx] -> void
   SOP_DEPTH_BR,       // ops=[ctx], imm0=trapStackBb, imm1=nextBb -> terminator
   SOP_FUEL_BR,        // aux=cost, ops=[ctx], imm0=trapFuelBb, imm1=contBb -> terminator
+  SOP_FUEL_DYN_BR,    // ops=[ctx, tripsF64], imm0=trapFuelBb, imm1=contBb -> terminator
   SOP_CHECK_TRAP_BR,  // ops=[ctx], imm0=trapBb, imm1=contBb -> terminator
   SOP_BR,             // imm0=targetBb -> terminator
   SOP_CONDBR_F64,     // ops=[condF64], imm0=trueBb, imm1=falseBb -> terminator
@@ -625,10 +920,12 @@ enum SsaOp : u8 {
 static bool ssaOpHasResult(SsaOp op) {
   switch (op) {
   case SOP_ARR_STORE:
+  case SOP_ARR_STORE_INBOUNDS:
   case SOP_SET_TRAP:
   case SOP_EPILOGUE_POP:
   case SOP_DEPTH_BR:
   case SOP_FUEL_BR:
+  case SOP_FUEL_DYN_BR:
   case SOP_CHECK_TRAP_BR:
   case SOP_BR:
   case SOP_CONDBR_F64:
@@ -645,13 +942,14 @@ static bool ssaOpIsI64(SsaOp op, u8 aux) {
 }
 
 static bool ssaOpIsTerm(SsaOp op) {
-  return op == SOP_DEPTH_BR || op == SOP_FUEL_BR || op == SOP_CHECK_TRAP_BR ||
-         op == SOP_BR || op == SOP_CONDBR_F64 || op == SOP_CONDBR_FCMP || op == SOP_RET;
+  return op == SOP_DEPTH_BR || op == SOP_FUEL_BR || op == SOP_FUEL_DYN_BR ||
+         op == SOP_CHECK_TRAP_BR || op == SOP_BR || op == SOP_CONDBR_F64 ||
+         op == SOP_CONDBR_FCMP || op == SOP_RET;
 }
 
 static bool ssaOpIsTwoWayBr(SsaOp op) {
-  return op == SOP_DEPTH_BR || op == SOP_FUEL_BR || op == SOP_CHECK_TRAP_BR ||
-         op == SOP_CONDBR_F64 || op == SOP_CONDBR_FCMP;
+  return op == SOP_DEPTH_BR || op == SOP_FUEL_BR || op == SOP_FUEL_DYN_BR ||
+         op == SOP_CHECK_TRAP_BR || op == SOP_CONDBR_F64 || op == SOP_CONDBR_FCMP;
 }
 
 struct SsaVal {
@@ -776,13 +1074,15 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
       paramVals[p] = addVal(SOP_ARG, 0, false, p + 1, 0, {});
     }
 
-    // Reserve blocks: 0 = prologueDepth, 1 = prologueFuel, 2 = trapProp, 3 = trapFuel, 4 = trapStack, 5.. = raw blocks
+    // Reserve blocks: 0 = prologueFuel, 1 = trapNoPop, 2 = trapFuel, 3 = trapPop, 4 = trapStackPop, 5.. = raw blocks
+    // Note: Recursion depth++ / depth-- is emitted ONLY around user call-sites (per raw block),
+    // so leaf functions and recursive base cases (e.g. fib(0), fib(1)) pay ZERO depth overhead!
     std::vector<TmpBlock> bbs(5 + nOrigBb);
     const u32 BB_PROLOGUE = 0;
-    const u32 BB_PROLOGUE_FUEL = 1;
-    const u32 BB_TRAP = 2;
-    const u32 BB_TRAP_FUEL = 3;
-    const u32 BB_TRAP_STACK = 4;
+    const u32 BB_TRAP = 1;
+    const u32 BB_TRAP_FUEL = 2;
+    const u32 BB_TRAP_POP = 3;
+    const u32 BB_TRAP_STACK_POP = 4;
     auto mapOrigBb = [](u32 b) -> u32 { return 5 + b; };
 
     auto emitToBb = [&](u32 bb, SsaOp op, u8 aux, u32 imm0, u32 imm1, std::vector<u32> ops) -> u32 {
@@ -798,27 +1098,29 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
       return vid;
     };
 
-    // Prologue: depth check -> fuel check -> entry body (zero taken branches on hot path!)
+    // Prologue: single fuel check -> entry body (zero taken branches on hot path!)
     u32 zeroConst = emitToBb(BB_PROLOGUE, SOP_CONST_F64, 0, 0, 0, {});
-    emitToBb(BB_PROLOGUE, SOP_DEPTH_BR, 0, BB_TRAP_STACK, BB_PROLOGUE_FUEL, {ctxVal});
-    emitToBb(BB_PROLOGUE_FUEL, SOP_FUEL_BR, 1, BB_TRAP_FUEL, mapOrigBb(0), {ctxVal});
+    emitToBb(BB_PROLOGUE, SOP_FUEL_BR, 1, BB_TRAP_FUEL, mapOrigBb(0), {ctxVal});
 
-    // Shared Trap block 2 (callee trap propagation): pop depth & return 0.0
-    emitToBb(BB_TRAP, SOP_EPILOGUE_POP, 0, 0, 0, {ctxVal});
+    // Shared Trap block 1 (non-call trap propagation, e.g. SIMD kernel): return 0.0
     u32 trapZero = emitToBb(BB_TRAP, SOP_CONST_F64, 0, 0, 0, {});
     emitToBb(BB_TRAP, SOP_RET, 0, 0, 0, {trapZero});
 
-    // Shared Fuel Trap block 3: set TRAP_OUT_OF_FUEL, pop depth & return 0.0
+    // Shared Fuel Trap block 2: set TRAP_OUT_OF_FUEL & return 0.0
     emitToBb(BB_TRAP_FUEL, SOP_SET_TRAP, 0, TRAP_OUT_OF_FUEL, 0, {ctxVal});
-    emitToBb(BB_TRAP_FUEL, SOP_EPILOGUE_POP, 0, 0, 0, {ctxVal});
     u32 trapZeroF = emitToBb(BB_TRAP_FUEL, SOP_CONST_F64, 0, 0, 0, {});
     emitToBb(BB_TRAP_FUEL, SOP_RET, 0, 0, 0, {trapZeroF});
 
+    // Shared Call-Site Trap block 3 (callee trap propagation): pop depth & return 0.0
+    emitToBb(BB_TRAP_POP, SOP_EPILOGUE_POP, 0, 0, 0, {ctxVal});
+    u32 trapZeroP = emitToBb(BB_TRAP_POP, SOP_CONST_F64, 0, 0, 0, {});
+    emitToBb(BB_TRAP_POP, SOP_RET, 0, 0, 0, {trapZeroP});
+
     // Shared Stack Trap block 4: set TRAP_STACK_OVERFLOW, pop depth & return 0.0
-    emitToBb(BB_TRAP_STACK, SOP_SET_TRAP, 0, TRAP_STACK_OVERFLOW, 0, {ctxVal});
-    emitToBb(BB_TRAP_STACK, SOP_EPILOGUE_POP, 0, 0, 0, {ctxVal});
-    u32 trapZeroS = emitToBb(BB_TRAP_STACK, SOP_CONST_F64, 0, 0, 0, {});
-    emitToBb(BB_TRAP_STACK, SOP_RET, 0, 0, 0, {trapZeroS});
+    emitToBb(BB_TRAP_STACK_POP, SOP_SET_TRAP, 0, TRAP_STACK_OVERFLOW, 0, {ctxVal});
+    emitToBb(BB_TRAP_STACK_POP, SOP_EPILOGUE_POP, 0, 0, 0, {ctxVal});
+    u32 trapZeroS = emitToBb(BB_TRAP_STACK_POP, SOP_CONST_F64, 0, 0, 0, {});
+    emitToBb(BB_TRAP_STACK_POP, SOP_RET, 0, 0, 0, {trapZeroS});
 
     // Braun SSA state: per-(slot, bb) current def
     std::vector<std::unordered_map<u32, u32>> curDef(nSlots);
@@ -850,6 +1152,13 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
       u32 curBb = mapOrigBb(ob);
       const u32 st = rf.blocks[ob].start;
       const u32 en = rf.blocks[ob].end;
+      bool depthActive = false;
+      auto flushDepth = [&]() {
+        if (depthActive) {
+          emitToBb(curBb, SOP_EPILOGUE_POP, 0, 0, 0, {ctxVal});
+          depthActive = false;
+        }
+      };
 
       for (u32 ri = st; ri < en; ++ri) {
         if (bbs[curBb].terminated) break;
@@ -884,8 +1193,7 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
           rawValMap[ri] = emitToBb(curBb, SOP_FDIV, 0, 0, 0, {getR(ins.a), getR(ins.b)});
           break;
         case ROP_FREM:
-          sf.hasCall = true;
-          rawValMap[ri] = emitToBb(curBb, SOP_CALL, 0, nUserFns + H_FREM, 0, {getR(ins.a), getR(ins.b)});
+          rawValMap[ri] = emitToBb(curBb, SOP_FREM_HW, 0, 0, 0, {getR(ins.a), getR(ins.b)});
           break;
         case ROP_FNEG:
           rawValMap[ri] = emitToBb(curBb, SOP_FNEG, 0, 0, 0, {getR(ins.a)});
@@ -949,17 +1257,20 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
           rawValMap[ri] = emitToBb(curBb, SOP_CALL, 0, nUserFns + hid, 0, {a0, a1});
           break;
         }
-        case ROP_ARR_LOAD: {
+        case ROP_ARR_LOAD:
+        case ROP_ARR_LOAD_INBOUNDS: {
           if (ins.aux < 1 || ins.aux > 4) { err = "Invalid ARR_LOAD elemKind"; return false; }
           u64 eb = (ins.aux == 1) ? 8 : (ins.aux == 3 ? 1 : 4);
           if (static_cast<u64>(ins.a) + static_cast<u64>(ins.b) * eb > static_cast<u64>(maxMemBytes)) {
             err = "ARR_LOAD static range exceeds maxMem";
             return false;
           }
-          rawValMap[ri] = emitToBb(curBb, SOP_ARR_LOAD, ins.aux, ins.a, ins.b, {ctxVal, getR(ins.c)});
+          SsaOp lop = (ins.op == ROP_ARR_LOAD_INBOUNDS) ? SOP_ARR_LOAD_INBOUNDS : SOP_ARR_LOAD;
+          rawValMap[ri] = emitToBb(curBb, lop, ins.aux, ins.a, ins.b, {ctxVal, getR(ins.c)});
           break;
         }
-        case ROP_ARR_STORE: {
+        case ROP_ARR_STORE:
+        case ROP_ARR_STORE_INBOUNDS: {
           if (ins.aux < 1 || ins.aux > 4 || ins.c + 2 > rf.extra.size()) {
             err = "Invalid ARR_STORE";
             return false;
@@ -969,7 +1280,8 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
             err = "ARR_STORE static range exceeds maxMem";
             return false;
           }
-          emitToBb(curBb, SOP_ARR_STORE, ins.aux, ins.a, ins.b,
+          SsaOp sop = (ins.op == ROP_ARR_STORE_INBOUNDS) ? SOP_ARR_STORE_INBOUNDS : SOP_ARR_STORE;
+          emitToBb(curBb, sop, ins.aux, ins.a, ins.b,
                    {ctxVal, getR(rf.extra[ins.c]), getR(rf.extra[ins.c + 1])});
           break;
         }
@@ -992,6 +1304,13 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
             return false;
           }
           sf.hasCall = true;
+          if (!depthActive) {
+            u32 callBb = static_cast<u32>(bbs.size());
+            bbs.emplace_back();
+            emitToBb(curBb, SOP_DEPTH_BR, 0, BB_TRAP_STACK_POP, callBb, {ctxVal});
+            curBb = callBb;
+            depthActive = true;
+          }
           std::vector<u32> cargs;
           cargs.reserve(1 + ins.aux);
           cargs.push_back(ctxVal);
@@ -1001,11 +1320,12 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
           // Propagate callee traps directly (2 instructions, zero result reg!)
           u32 contBb = static_cast<u32>(bbs.size());
           bbs.emplace_back();
-          emitToBb(curBb, SOP_CHECK_TRAP_BR, 0, BB_TRAP, contBb, {ctxVal});
+          emitToBb(curBb, SOP_CHECK_TRAP_BR, 0, BB_TRAP_POP, contBb, {ctxVal});
           curBb = contBb;
           break;
         }
         case ROP_FUEL_CHECK: {
+          flushDepth();
           u8 cost = static_cast<u8>(ins.a > 0 && ins.a <= 255 ? ins.a : 1);
           u32 contBb = static_cast<u32>(bbs.size());
           bbs.emplace_back();
@@ -1013,8 +1333,17 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
           curBb = contBb;
           break;
         }
+        case ROP_FUEL_CHECK_DYN: {
+          flushDepth();
+          u32 contBb = static_cast<u32>(bbs.size());
+          bbs.emplace_back();
+          emitToBb(curBb, SOP_FUEL_DYN_BR, 0, BB_TRAP_FUEL, contBb, {ctxVal, getR(ins.a)});
+          curBb = contBb;
+          break;
+        }
         case ROP_BR: {
           if (ins.a >= nOrigBb) { err = "BR target OOB"; return false; }
+          flushDepth();
           emitToBb(curBb, SOP_BR, 0, mapOrigBb(ins.a), 0, {});
           break;
         }
@@ -1026,14 +1355,16 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
               bbs[curBb].insts.back().tmpValId == getR(ins.a)) {
             auto fcmp = bbs[curBb].insts.back();
             bbs[curBb].insts.pop_back();
+            flushDepth();
             emitToBb(curBb, SOP_CONDBR_FCMP, fcmp.aux, mapOrigBb(ins.b), mapOrigBb(ins.c), std::move(fcmp.ops));
           } else {
+            flushDepth();
             emitToBb(curBb, SOP_CONDBR_F64, 0, mapOrigBb(ins.b), mapOrigBb(ins.c), {getR(ins.a)});
           }
           break;
         }
         case ROP_RET: {
-          emitToBb(curBb, SOP_EPILOGUE_POP, 0, 0, 0, {ctxVal});
+          flushDepth();
           emitToBb(curBb, SOP_RET, 0, 0, 0, {getR(ins.a)});
           break;
         }
@@ -1058,10 +1389,11 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
           break;
         }
         case ROP_SIMD_KERNEL: {
-          if (ins.aux < 1 || ins.aux > 5 || ins.a + 4 > rf.extra.size()) {
+          if (ins.aux < 1 || ins.aux > 7 || ins.a + 4 > rf.extra.size()) {
             err = "Invalid SIMD_KERNEL";
             return false;
           }
+          flushDepth();
           sf.hasCall = true;
           u32 hid = H_SIMD_U8_MAX + (ins.aux - 1);
           u32 resS = emitToBb(curBb, SOP_CALL, 0, nUserFns + hid, 0,
@@ -1082,7 +1414,7 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
 
       // If an empty/fallthrough block had no terminator (e.g. unreachable join), terminate safely
       if (!bbs[curBb].terminated) {
-        emitToBb(curBb, SOP_EPILOGUE_POP, 0, 0, 0, {ctxVal});
+        flushDepth();
         u32 zv = emitToBb(curBb, SOP_CONST_F64, 0, 0, 0, {});
         emitToBb(curBb, SOP_RET, 0, 0, 0, {zv});
       }
@@ -1229,6 +1561,83 @@ static bool buildExoSsa(const RawModule &raw, u32 maxMemBytes, ExoSSA &ssa, std:
           if (tvals[pid].replaceWith != ~0u) continue;
           u32 r = tryRemoveTrivialPhi(pid);
           if (r != pid) changed = true;
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // Step 5c.5: Call-Free Loop-Invariant Constant Hoisting (LICM + CSE)
+    // Hoists up to 8 unique SOP_CONST_F64 values per call-free natural loop
+    // into its dedicated preheader so hot loops keep constants in FP registers!
+    // ------------------------------------------------------------------
+    std::vector<u32> rpoIdx(nAllBb, ~0u);
+    for (u32 i = 0; i < rpo.size(); ++i) rpoIdx[rpo[i]] = i;
+
+    for (u32 h : rpo) {
+      if (bbs[h].preds.size() != 2) continue;
+      u32 p0 = bbs[h].preds[0], p1 = bbs[h].preds[1];
+      u32 pre = ~0u, back = ~0u;
+      if (rpoIdx[p0] < rpoIdx[h] && rpoIdx[p1] >= rpoIdx[h]) { pre = p0; back = p1; }
+      else if (rpoIdx[p1] < rpoIdx[h] && rpoIdx[p0] >= rpoIdx[h]) { pre = p1; back = p0; }
+      else continue;
+      if (bbs[pre].insts.empty() || bbs[pre].insts.back().op != SOP_BR || bbs[pre].insts.back().imm0 != h) continue;
+
+      // Collect natural loop blocks via reverse DFS from back -> h
+      std::vector<u8> inLoop(nAllBb, 0);
+      std::vector<u32> loopBbs;
+      inLoop[h] = 1;
+      loopBbs.push_back(h);
+      if (!inLoop[back]) {
+        std::vector<u32> work{back};
+        inLoop[back] = 1;
+        while (!work.empty()) {
+          u32 cur = work.back();
+          work.pop_back();
+          loopBbs.push_back(cur);
+          for (u32 pr : bbs[cur].preds) {
+            if (!inLoop[pr]) {
+              inLoop[pr] = 1;
+              work.push_back(pr);
+            }
+          }
+        }
+      }
+      // Verify single-entry (all non-header preds in loop) and call-free
+      bool eligible = true;
+      for (u32 lb : loopBbs) {
+        if (lb != h) {
+          for (u32 pr : bbs[lb].preds) {
+            if (!inLoop[pr]) { eligible = false; break; }
+          }
+        }
+        if (!eligible) break;
+        for (const auto &ins : bbs[lb].insts) {
+          if (ins.op == SOP_CALL) { eligible = false; break; }
+        }
+        if (!eligible) break;
+      }
+      if (!eligible) continue;
+
+      // Hoist & deduplicate up to 8 unique f64 constants to preheader (before SOP_BR)
+      std::unordered_map<u64, u32> hoisted;
+      for (u32 lb : loopBbs) {
+        for (auto &ins : bbs[lb].insts) {
+          if (ins.op != SOP_CONST_F64 || ins.tmpValId == ~0u) continue;
+          u64 key = static_cast<u64>(ins.imm0) | (static_cast<u64>(ins.imm1) << 32);
+          auto it = hoisted.find(key);
+          if (it != hoisted.end()) {
+            tvals[ins.tmpValId].replaceWith = it->second;
+            ins.op = SOP_PHI;
+            ins.aux = MARK_LOCAL_SET; // skipped in Step 5d
+          } else if (hoisted.size() < 6) {
+            u32 hid = addVal(SOP_CONST_F64, 1, false, ins.imm0, ins.imm1, {});
+            TmpInst hInst{SOP_CONST_F64, 1, false, ins.imm0, ins.imm1, {}, hid};
+            bbs[pre].insts.insert(bbs[pre].insts.end() - 1, std::move(hInst));
+            hoisted[key] = hid;
+            tvals[ins.tmpValId].replaceWith = hid;
+            ins.op = SOP_PHI;
+            ins.aux = MARK_LOCAL_SET;
+          }
         }
       }
     }
@@ -1498,6 +1907,14 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
 
   explicit ExoCompiler(ExoIRAdaptor *adaptor) : Base{adaptor} {}
 
+  static constexpr u32 NUM_FIXED_ASSIGNMENTS[Config::NUM_BANKS] = {5, 10};
+
+  bool try_force_fixed_assignment(IRValueRef v) const {
+    const auto &sv = this->adaptor->ir->values[u32(v)];
+    return sv.op == SOP_PHI || (sv.op == SOP_CONST_F64 && sv.aux == 1) ||
+           (sv.op == SOP_ARG && sv.isI64);
+  }
+
   bool cur_func_may_emit_calls() const {
     return this->adaptor->ir->functions[this->adaptor->cur_func].hasCall;
   }
@@ -1551,6 +1968,89 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       else if (v.op == SOP_FSUB) ASM(SSE_SUBSDrr, dr, rr);
       else if (v.op == SOP_FMUL) ASM(SSE_MULSDrr, dr, rr);
       else ASM(SSE_DIVSDrr, dr, rr);
+      res.set_modified();
+      return true;
+    }
+    case SOP_FREM_HW: {
+      // Inline hardware fmod(a, b) (zero C calls on normal finite range!)
+      auto [lvr, lhs] = this->val_ref_single(opAt(0));
+      auto [rvr, rhs] = this->val_ref_single(opAt(1));
+      auto [dvr, res] = this->result_ref_single(IRValueRef(inst));
+      AsmReg lr = lhs.load_to_reg();
+      AsmReg rr = rhs.load_to_reg();
+      AsmReg dr = res.alloc_reg();
+      ScratchReg fQ{this};
+      AsmReg q = fQ.alloc(Config::FP_BANK);
+      ScratchReg g1{this}, g2{this}, gM{this};
+      AsmReg r1 = g1.alloc(Config::GP_BANK);
+      AsmReg r2 = g2.alloc(Config::GP_BANK);
+      AsmReg rM = gM.alloc(Config::GP_BANK);
+
+      auto lblSpecial = this->text_writer.label_create();
+      auto lblNan = this->text_writer.label_create();
+      auto lblDone = this->text_writer.label_create();
+
+      ASM(SSE_MOVSDrr, q, lr);
+      ASM(SSE_DIVSDrr, q, rr);
+      u64 absMsk = 0x7FFFFFFFFFFFFFFFULL;
+      this->materialize_constant(&absMsk, Config::GP_BANK, 8, rM);
+      // Check |b| < +Inf (excludes ±Inf and NaN)
+      ASM(SSE_MOVQ_X2Grr, r1, rr);
+      ASM(AND64rr, r1, rM);
+      u64 infBits = 0x7FF0000000000000ULL;
+      this->materialize_constant(&infBits, Config::GP_BANK, 8, r2);
+      ASM(CMP64rr, r1, r2);
+      this->generate_raw_jump(Jump::jae, lblSpecial);
+      // Check |q| < 2^52 (excludes b==0, a==Inf/NaN, and huge |a/b|)
+      ASM(SSE_MOVQ_X2Grr, r1, q);
+      ASM(AND64rr, r1, rM);
+      u64 big52 = 0x4330000000000000ULL;
+      this->materialize_constant(&big52, Config::GP_BANK, 8, r2);
+      ASM(CMP64rr, r1, r2);
+      this->generate_raw_jump(Jump::jae, lblSpecial);
+
+      // Fast path: dr = a - trunc(a / b) * b
+      ASM(SSE_ROUNDSDrri, q, q, 11);
+      ASM(SSE_MULSDrr, q, rr);
+      ASM(SSE_MOVSDrr, dr, lr);
+      ASM(SSE_SUBSDrr, dr, q);
+      this->generate_raw_jump(Jump::jmp, lblDone);
+
+      this->label_place(lblSpecial);
+      ASM(SSE_MOVQ_X2Grr, r1, rr);
+      ASM(AND64rr, r1, rM);
+      this->materialize_constant(&infBits, Config::GP_BANK, 8, r2);
+      ASM(CMP64rr, r1, r2);
+      auto lblNotInfB = this->text_writer.label_create();
+      this->generate_raw_jump(Jump::jne, lblNotInfB);
+      // b == ±Inf: return a if |a| < +Inf, else NaN
+      ASM(SSE_MOVQ_X2Grr, r1, lr);
+      ASM(AND64rr, r1, rM);
+      ASM(CMP64rr, r1, r2);
+      this->generate_raw_jump(Jump::jae, lblNan);
+      ASM(SSE_MOVSDrr, dr, lr);
+      this->generate_raw_jump(Jump::jmp, lblDone);
+
+      this->label_place(lblNotInfB);
+      // If b is NaN or 0, or a is Inf/NaN -> NaN
+      ASM(CMP64rr, r1, r2);
+      this->generate_raw_jump(Jump::ja, lblNan);
+      ASM(TEST64rr, r1, r1);
+      this->generate_raw_jump(Jump::je, lblNan);
+      ASM(SSE_MOVQ_X2Grr, r1, lr);
+      ASM(AND64rr, r1, rM);
+      ASM(CMP64rr, r1, r2);
+      this->generate_raw_jump(Jump::jae, lblNan);
+      // Finite |a/b| >= 2^52
+      ASM(SSE_ROUNDSDrri, q, q, 11);
+      ASM(SSE_MULSDrr, q, rr);
+      ASM(SSE_MOVSDrr, dr, lr);
+      ASM(SSE_SUBSDrr, dr, q);
+      this->generate_raw_jump(Jump::jmp, lblDone);
+
+      this->label_place(lblNan);
+      matF64(0x7FF8000000000000ULL, dr);
+      this->label_place(lblDone);
       res.set_modified();
       return true;
     }
@@ -1827,7 +2327,7 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       return true;
     }
     case SOP_HYPOT_HW: {
-      // Inline overflow-safe ECMA-262 Math.hypot(a, b) (zero C calls!)
+      // Inline ECMA-262 Math.hypot(a, b): zero-divide fast path for [2^-400, 2^400) + overflow-safe fallback!
       auto [lvr, lhs] = this->val_ref_single(opAt(0));
       auto [rvr, rhs] = this->val_ref_single(opAt(1));
       auto [dvr, res] = this->result_ref_single(IRValueRef(inst));
@@ -1839,11 +2339,13 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       AsmReg ax = fAx.alloc(Config::FP_BANK);
       AsmReg ay = fAy.alloc(Config::FP_BANK);
       AsmReg sc = fSc.alloc(Config::FP_BANK);
-      ScratchReg g1{this}, g2{this}, gM{this};
+      ScratchReg g1{this}, g2{this}, gM{this}, gC{this};
       AsmReg r1 = g1.alloc(Config::GP_BANK);
       AsmReg r2 = g2.alloc(Config::GP_BANK);
       AsmReg rM = gM.alloc(Config::GP_BANK);
+      AsmReg rC = gC.alloc(Config::GP_BANK);
 
+      auto lblSlow = this->text_writer.label_create();
       auto lblInf = this->text_writer.label_create();
       auto lblZero = this->text_writer.label_create();
       auto lblDone = this->text_writer.label_create();
@@ -1858,6 +2360,27 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       ASM(AND64rr, r2, rM);
       ASM(SSE_MOVQ_G2Xrr, ay, r2);
 
+      // Single unsigned range check on max(|a|, |b|) in [2^-400, 2^400):
+      // rules out NaN, Inf, 0, subnormals, and overflow/underflow in one branch!
+      ASM(MOV64rr, rM, r1);
+      ASM(CMP64rr, r2, r1);
+      ASM(CMOVA64rr, rM, r2);
+      u64 loBits = 0x26F0000000000000ULL;   // 2^-400
+      u64 spanBits = 0x3200000000000000ULL; // 2^400 - 2^-400
+      this->materialize_constant(&loBits, Config::GP_BANK, 8, rC);
+      ASM(SUB64rr, rM, rC);
+      this->materialize_constant(&spanBits, Config::GP_BANK, 8, rC);
+      ASM(CMP64rr, rM, rC);
+      this->generate_raw_jump(Jump::jae, lblSlow);
+
+      // Zero-divide fast path: dr = sqrt(ax*ax + ay*ay)
+      ASM(SSE_MULSDrr, ax, ax);
+      ASM(SSE_MULSDrr, ay, ay);
+      ASM(SSE_ADDSDrr, ax, ay);
+      ASM(SSE_SQRTSDrr, dr, ax);
+      this->generate_raw_jump(Jump::jmp, lblDone);
+
+      this->label_place(lblSlow);
       // If either |a| == +Inf or |b| == +Inf -> +Inf (even if the other is NaN!)
       this->materialize_constant(&infBits, Config::GP_BANK, 8, rM);
       ASM(CMP64rr, r1, rM);
@@ -1870,9 +2393,9 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       ASM(SSE_MAXSDrr, sc, ay);
       ASM(SSE_XORPDrr, dr, dr);
       ASM(SSE_UCOMISDrr, sc, dr);
-      this->generate_raw_jump(Jump::je, lblZero); // handles sc == 0 (if NaN, PF=1 -> let div propagate NaN!)
+      this->generate_raw_jump(Jump::je, lblZero);
 
-      // Overflow-safe: r0 = ax/sc, r1 = ay/sc, dr = sc * sqrt(r0*r0 + r1*r1)
+      // Overflow-safe scaled path: r0 = ax/sc, r1 = ay/sc, dr = sc * sqrt(r0*r0 + r1*r1)
       ASM(SSE_DIVSDrr, ax, sc);
       ASM(SSE_DIVSDrr, ay, sc);
       ASM(SSE_MULSDrr, ax, ax);
@@ -1883,7 +2406,6 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       this->generate_raw_jump(Jump::jmp, lblDone);
 
       this->label_place(lblZero);
-      // If PF=1 (NaN), return NaN; else dr is already +0.0!
       this->generate_raw_jump(Jump::jnp, lblDone);
       matF64(0x7FF8000000000000ULL, dr);
       this->generate_raw_jump(Jump::jmp, lblDone);
@@ -1894,9 +2416,9 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       res.set_modified();
       return true;
     }
-    case SOP_ARR_LOAD: {
-      // Bounds-checked load from ctx->scratchBase + baseOff + idx * elemSize
-      // If u32(idx) >= elemLen -> returns NaN safely without touching memory!
+    case SOP_ARR_LOAD:
+    case SOP_ARR_LOAD_INBOUNDS: {
+      // Bounds-checked (or proven-inbounds BCE) load from ctx->scratchBase + baseOff + idx * elemSize
       auto [cvr, cv] = this->val_ref_single(opAt(0));
       auto [ivr, iv] = this->val_ref_single(opAt(1));
       auto [dvr, res] = this->result_ref_single(IRValueRef(inst));
@@ -1909,13 +2431,15 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       AsmReg dr = res.alloc_reg();
 
       ASM(SSE_CVTTSD2SI64rr, idxR, idxF);
-      // Unsigned bounds check: cmp idxR, elemLen; jae .oob
-      u64 len64 = v.imm1;
-      this->materialize_constant(&len64, Config::GP_BANK, 8, tmpR);
-      ASM(CMP64rr, idxR, tmpR);
+      const bool checked = (v.op == SOP_ARR_LOAD);
       auto lblOob = this->text_writer.label_create();
       auto lblDone = this->text_writer.label_create();
-      this->generate_raw_jump(Jump::jae, lblOob);
+      if (checked) {
+        u64 len64 = v.imm1;
+        this->materialize_constant(&len64, Config::GP_BANK, 8, tmpR);
+        ASM(CMP64rr, idxR, tmpR);
+        this->generate_raw_jump(Jump::jae, lblOob);
+      }
 
       // In-bounds load: ptrR = ctx->scratchBase + baseOff
       ASM(MOV64rm, ptrR, FE_MEM(ctxR, 0, FE_NOREG, static_cast<i32>(offsetof(ExoCtx, scratchBase))));
@@ -1936,16 +2460,18 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
         ASM(SSE_MOVSSrm, dr, FE_MEM(ptrR, 4, idxR, 0));
         ASM(SSE_CVTSS2SDrr, dr, dr);
       }
-      this->generate_raw_jump(Jump::jmp, lblDone);
-
-      this->label_place(lblOob);
-      matF64(0x7FF8000000000000ULL, dr); // NaN
-      this->label_place(lblDone);
+      if (checked) {
+        this->generate_raw_jump(Jump::jmp, lblDone);
+        this->label_place(lblOob);
+        matF64(0x7FF8000000000000ULL, dr); // NaN
+        this->label_place(lblDone);
+      }
       res.set_modified();
       return true;
     }
-    case SOP_ARR_STORE: {
-      // Bounds-checked store to ctx->scratchBase + baseOff + idx * elemSize
+    case SOP_ARR_STORE:
+    case SOP_ARR_STORE_INBOUNDS: {
+      // Bounds-checked (or proven-inbounds BCE) store to ctx->scratchBase + baseOff + idx * elemSize
       auto [cvr, cv] = this->val_ref_single(opAt(0));
       auto [ivr, iv] = this->val_ref_single(opAt(1));
       auto [vvr, vv] = this->val_ref_single(opAt(2));
@@ -1958,11 +2484,14 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       AsmReg tmpR = gTmp.alloc(Config::GP_BANK);
 
       ASM(SSE_CVTTSD2SI64rr, idxR, idxF);
-      u64 len64 = v.imm1;
-      this->materialize_constant(&len64, Config::GP_BANK, 8, tmpR);
-      ASM(CMP64rr, idxR, tmpR);
+      const bool checked = (v.op == SOP_ARR_STORE);
       auto lblDone = this->text_writer.label_create();
-      this->generate_raw_jump(Jump::jae, lblDone);
+      if (checked) {
+        u64 len64 = v.imm1;
+        this->materialize_constant(&len64, Config::GP_BANK, 8, tmpR);
+        ASM(CMP64rr, idxR, tmpR);
+        this->generate_raw_jump(Jump::jae, lblDone);
+      }
 
       ASM(MOV64rm, ptrR, FE_MEM(ctxR, 0, FE_NOREG, static_cast<i32>(offsetof(ExoCtx, scratchBase))));
       if (v.imm0 != 0) {
@@ -1984,7 +2513,7 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
         ASM(SSE_CVTSD2SSrr, fr, valF);
         ASM(SSE_MOVSSmr, FE_MEM(ptrR, 4, idxR, 0), fr);
       }
-      this->label_place(lblDone);
+      if (checked) this->label_place(lblDone);
       return true;
     }
     case SOP_SET_TRAP: {
@@ -2017,6 +2546,19 @@ struct ExoCompiler : tpde::x64::CompilerX64<ExoIRAdaptor, ExoCompiler> {
       auto [cvr, cv] = this->val_ref_single(opAt(0));
       AsmReg ctxR = cv.load_to_reg();
       ASM(SUB64mi, FE_MEM(ctxR, 0, FE_NOREG, static_cast<i32>(offsetof(ExoCtx, fuel))), static_cast<i32>(v.aux));
+      this->generate_cond_branch(Jump::jle, IRBlockRef(v.imm0), IRBlockRef(v.imm1));
+      return true;
+    }
+    case SOP_FUEL_DYN_BR: {
+      // Counted-loop fuel pre-debit: sub qword [ctx], i64(trips); jle trapFuelBb!
+      auto [cvr, cv] = this->val_ref_single(opAt(0));
+      auto [tvr, tv] = this->val_ref_single(opAt(1));
+      AsmReg ctxR = cv.load_to_reg();
+      AsmReg tripsF = tv.load_to_reg();
+      ScratchReg g1{this};
+      AsmReg tr = g1.alloc(Config::GP_BANK);
+      ASM(SSE_CVTTSD2SI64rr, tr, tripsF);
+      ASM(SUB64mr, FE_MEM(ctxR, 0, FE_NOREG, static_cast<i32>(offsetof(ExoCtx, fuel))), tr);
       this->generate_cond_branch(Jump::jle, IRBlockRef(v.imm0), IRBlockRef(v.imm1));
       return true;
     }
@@ -2117,6 +2659,14 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
 
   explicit ExoCompiler(ExoIRAdaptor *adaptor) : Base{adaptor} {}
 
+  static constexpr u32 NUM_FIXED_ASSIGNMENTS[Config::NUM_BANKS] = {8, 16};
+
+  bool try_force_fixed_assignment(IRValueRef v) const {
+    const auto &sv = this->adaptor->ir->values[u32(v)];
+    return sv.op == SOP_PHI || (sv.op == SOP_CONST_F64 && sv.aux == 1) ||
+           (sv.op == SOP_ARG && sv.isI64);
+  }
+
   bool cur_func_may_emit_calls() const {
     return this->adaptor->ir->functions[this->adaptor->cur_func].hasCall;
   }
@@ -2169,6 +2719,80 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
       else if (v.op == SOP_FSUB) ASM(FSUBd, dr, lr, rr);
       else if (v.op == SOP_FMUL) ASM(FMULd, dr, lr, rr);
       else ASM(FDIVd, dr, lr, rr);
+      res.set_modified();
+      return true;
+    }
+    case SOP_FREM_HW: {
+      // Inline hardware fmod(a, b) on ARM64 (FDIVd + FRINTZd + fused FMSUBd, zero C calls!)
+      auto [lvr, lhs] = this->val_ref_single(opAt(0));
+      auto [rvr, rhs] = this->val_ref_single(opAt(1));
+      auto [dvr, res] = this->result_ref_single(IRValueRef(inst));
+      AsmReg lr = lhs.load_to_reg();
+      AsmReg rr = rhs.load_to_reg();
+      AsmReg dr = res.alloc_reg();
+      ScratchReg fQ{this};
+      AsmReg q = fQ.alloc(Config::FP_BANK);
+      ScratchReg g1{this}, g2{this}, gM{this};
+      AsmReg r1 = g1.alloc(Config::GP_BANK);
+      AsmReg r2 = g2.alloc(Config::GP_BANK);
+      AsmReg rM = gM.alloc(Config::GP_BANK);
+
+      auto lblSpecial = this->text_writer.label_create();
+      auto lblNan = this->text_writer.label_create();
+      auto lblDone = this->text_writer.label_create();
+
+      ASM(FDIVd, q, lr, rr);
+      u64 absMsk = 0x7FFFFFFFFFFFFFFFULL;
+      u64 infBits = 0x7FF0000000000000ULL;
+      u64 big52 = 0x4330000000000000ULL;
+      this->materialize_constant(&absMsk, Config::GP_BANK, 8, rM);
+      ASM(FMOVxd, r1, rr);
+      ASM(ANDx, r1, r1, rM);
+      this->materialize_constant(&infBits, Config::GP_BANK, 8, r2);
+      ASM(CMPx, r1, r2);
+      this->generate_raw_jump(Jump::Jcs, lblSpecial); // |b| >= +Inf (Inf or NaN)
+      ASM(FMOVxd, r1, q);
+      ASM(ANDx, r1, r1, rM);
+      this->materialize_constant(&big52, Config::GP_BANK, 8, r2);
+      ASM(CMPx, r1, r2);
+      this->generate_raw_jump(Jump::Jcs, lblSpecial); // |q| >= 2^52 (or NaN/Inf)
+
+      // Fast path: dr = lr - trunc(lr / rr) * rr (fused single-rounding FMSUBd!)
+      ASM(FRINTZd, q, q);
+      ASM(FMSUBd, dr, q, rr, lr);
+      this->generate_raw_jump(Jump::jmp, lblDone);
+
+      this->label_place(lblSpecial);
+      ASM(FMOVxd, r1, rr);
+      ASM(ANDx, r1, r1, rM);
+      this->materialize_constant(&infBits, Config::GP_BANK, 8, r2);
+      ASM(CMPx, r1, r2);
+      auto lblNotInfB = this->text_writer.label_create();
+      this->generate_raw_jump(Jump::Jne, lblNotInfB);
+      // b == ±Inf: return a if |a| < +Inf, else NaN
+      ASM(FMOVxd, r1, lr);
+      ASM(ANDx, r1, r1, rM);
+      ASM(CMPx, r1, r2);
+      this->generate_raw_jump(Jump::Jcs, lblNan);
+      ASM(FMOVd, dr, lr);
+      this->generate_raw_jump(Jump::jmp, lblDone);
+
+      this->label_place(lblNotInfB);
+      ASM(CMPx, r1, r2);
+      this->generate_raw_jump(Jump::Jhi, lblNan); // b is NaN
+      ASM(CMPxi, r1, 0);
+      this->generate_raw_jump(Jump::Jeq, lblNan); // b == 0
+      ASM(FMOVxd, r1, lr);
+      ASM(ANDx, r1, r1, rM);
+      ASM(CMPx, r1, r2);
+      this->generate_raw_jump(Jump::Jcs, lblNan); // a is Inf/NaN
+      ASM(FRINTZd, q, q);
+      ASM(FMSUBd, dr, q, rr, lr);
+      this->generate_raw_jump(Jump::jmp, lblDone);
+
+      this->label_place(lblNan);
+      matF64(0x7FF8000000000000ULL, dr);
+      this->label_place(lblDone);
       res.set_modified();
       return true;
     }
@@ -2367,7 +2991,7 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
       return true;
     }
     case SOP_HYPOT_HW: {
-      // Inline overflow-safe ECMA-262 Math.hypot(a, b) on ARM64 (zero C calls!)
+      // Inline ECMA-262 Math.hypot(a, b) on ARM64: zero-divide FMULd+FMADDd+FSQRTd fast path + overflow-safe fallback!
       auto [lvr, lhs] = this->val_ref_single(opAt(0));
       auto [rvr, rhs] = this->val_ref_single(opAt(1));
       auto [dvr, res] = this->result_ref_single(IRValueRef(inst));
@@ -2379,23 +3003,45 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
       AsmReg ax = fAx.alloc(Config::FP_BANK);
       AsmReg ay = fAy.alloc(Config::FP_BANK);
       AsmReg sc = fSc.alloc(Config::FP_BANK);
-      ScratchReg g1{this}, g2{this};
+      ScratchReg g1{this}, g2{this}, gM{this}, gC{this};
       AsmReg r1 = g1.alloc(Config::GP_BANK);
       AsmReg r2 = g2.alloc(Config::GP_BANK);
+      AsmReg rM = gM.alloc(Config::GP_BANK);
+      AsmReg rC = gC.alloc(Config::GP_BANK);
 
+      auto lblSlow = this->text_writer.label_create();
       auto lblInf = this->text_writer.label_create();
       auto lblZero = this->text_writer.label_create();
       auto lblDone = this->text_writer.label_create();
 
       ASM(FABSd, ax, lr);
       ASM(FABSd, ay, rr);
-      u64 infBits = 0x7FF0000000000000ULL;
-      this->materialize_constant(&infBits, Config::GP_BANK, 8, r2);
       ASM(FMOVxd, r1, ax);
+      ASM(FMOVxd, r2, ay);
+
+      // Single unsigned range check on max(|a|, |b|) in [2^-400, 2^400):
       ASM(CMPx, r1, r2);
+      ASM(CSELx, rM, r1, r2, DA_HI);
+      u64 loBits = 0x26F0000000000000ULL;
+      u64 spanBits = 0x3200000000000000ULL;
+      this->materialize_constant(&loBits, Config::GP_BANK, 8, rC);
+      ASM(SUBx, rM, rM, rC);
+      this->materialize_constant(&spanBits, Config::GP_BANK, 8, rC);
+      ASM(CMPx, rM, rC);
+      this->generate_raw_jump(Jump::Jcs, lblSlow); // unsigned >= span
+
+      // Zero-divide 3-instruction fast path: dr = sqrt(ax*ax + ay*ay)
+      ASM(FMULd, ax, ax, ax);
+      ASM(FMADDd, ax, ay, ay, ax);
+      ASM(FSQRTd, dr, ax);
+      this->generate_raw_jump(Jump::jmp, lblDone);
+
+      this->label_place(lblSlow);
+      u64 infBits = 0x7FF0000000000000ULL;
+      this->materialize_constant(&infBits, Config::GP_BANK, 8, rC);
+      ASM(CMPx, r1, rC);
       this->generate_raw_jump(Jump::Jeq, lblInf);
-      ASM(FMOVxd, r1, ay);
-      ASM(CMPx, r1, r2);
+      ASM(CMPx, r2, rC);
       this->generate_raw_jump(Jump::Jeq, lblInf);
 
       ASM(FMAXd, sc, ax, ay);
@@ -2405,8 +3051,7 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
       ASM(FDIVd, ax, ax, sc);
       ASM(FDIVd, ay, ay, sc);
       ASM(FMULd, ax, ax, ax);
-      ASM(FMULd, ay, ay, ay);
-      ASM(FADDd, ax, ax, ay);
+      ASM(FMADDd, ax, ay, ay, ax);
       ASM(FSQRTd, dr, ax);
       ASM(FMULd, dr, dr, sc);
       this->generate_raw_jump(Jump::jmp, lblDone);
@@ -2421,7 +3066,8 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
       res.set_modified();
       return true;
     }
-    case SOP_ARR_LOAD: {
+    case SOP_ARR_LOAD:
+    case SOP_ARR_LOAD_INBOUNDS: {
       auto [cvr, cv] = this->val_ref_single(opAt(0));
       auto [ivr, iv] = this->val_ref_single(opAt(1));
       auto [dvr, res] = this->result_ref_single(IRValueRef(inst));
@@ -2434,12 +3080,15 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
       AsmReg dr = res.alloc_reg();
 
       ASM(FCVTZSxd, idxR, idxF);
-      u64 len64 = v.imm1;
-      this->materialize_constant(&len64, Config::GP_BANK, 8, tmpR);
-      ASM(CMPx, idxR, tmpR);
+      const bool checked = (v.op == SOP_ARR_LOAD);
       auto lblOob = this->text_writer.label_create();
       auto lblDone = this->text_writer.label_create();
-      this->generate_raw_jump(Jump::Jcs, lblOob); // unsigned >=
+      if (checked) {
+        u64 len64 = v.imm1;
+        this->materialize_constant(&len64, Config::GP_BANK, 8, tmpR);
+        ASM(CMPx, idxR, tmpR);
+        this->generate_raw_jump(Jump::Jcs, lblOob); // unsigned >=
+      }
 
       ASM(LDRxu, ptrR, ctxR, static_cast<u32>(offsetof(ExoCtx, scratchBase)));
       if (v.imm0 != 0) {
@@ -2463,14 +3112,17 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
         ASM(LDRsu, dr, ptrR, 0);
         ASM(FCVTds, dr, dr);
       }
-      this->generate_raw_jump(Jump::jmp, lblDone);
-      this->label_place(lblOob);
-      matF64(0x7FF8000000000000ULL, dr);
-      this->label_place(lblDone);
+      if (checked) {
+        this->generate_raw_jump(Jump::jmp, lblDone);
+        this->label_place(lblOob);
+        matF64(0x7FF8000000000000ULL, dr);
+        this->label_place(lblDone);
+      }
       res.set_modified();
       return true;
     }
-    case SOP_ARR_STORE: {
+    case SOP_ARR_STORE:
+    case SOP_ARR_STORE_INBOUNDS: {
       auto [cvr, cv] = this->val_ref_single(opAt(0));
       auto [ivr, iv] = this->val_ref_single(opAt(1));
       auto [vvr, vv] = this->val_ref_single(opAt(2));
@@ -2483,11 +3135,14 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
       AsmReg tmpR = gTmp.alloc(Config::GP_BANK);
 
       ASM(FCVTZSxd, idxR, idxF);
-      u64 len64 = v.imm1;
-      this->materialize_constant(&len64, Config::GP_BANK, 8, tmpR);
-      ASM(CMPx, idxR, tmpR);
+      const bool checked = (v.op == SOP_ARR_STORE);
       auto lblDone = this->text_writer.label_create();
-      this->generate_raw_jump(Jump::Jcs, lblDone);
+      if (checked) {
+        u64 len64 = v.imm1;
+        this->materialize_constant(&len64, Config::GP_BANK, 8, tmpR);
+        ASM(CMPx, idxR, tmpR);
+        this->generate_raw_jump(Jump::Jcs, lblDone);
+      }
 
       ASM(LDRxu, ptrR, ctxR, static_cast<u32>(offsetof(ExoCtx, scratchBase)));
       if (v.imm0 != 0) {
@@ -2513,7 +3168,7 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
         ASM(FCVTsd, fr, valF);
         ASM(STRsu, fr, ptrR, 0);
       }
-      this->label_place(lblDone);
+      if (checked) this->label_place(lblDone);
       return true;
     }
     case SOP_SET_TRAP: {
@@ -2559,6 +3214,22 @@ struct ExoCompiler : tpde::a64::CompilerA64<ExoIRAdaptor, ExoCompiler> {
       ASM(LDRxu, t1, ctxR, static_cast<u32>(offsetof(ExoCtx, fuel)));
       ASM(SUBSxi, t1, t1, static_cast<u32>(v.aux));
       ASM(STRxu, t1, ctxR, static_cast<u32>(offsetof(ExoCtx, fuel)));
+      this->generate_cond_branch(Jump::Jle, IRBlockRef(v.imm0), IRBlockRef(v.imm1));
+      return true;
+    }
+    case SOP_FUEL_DYN_BR: {
+      // Counted-loop fuel pre-debit on ARM64: fcvtzs tr, trips; ldr f, [ctx]; subs f, f, tr; str; b.le trapFuelBb!
+      auto [cvr, cv] = this->val_ref_single(opAt(0));
+      auto [tvr, tv] = this->val_ref_single(opAt(1));
+      AsmReg ctxR = cv.load_to_reg();
+      AsmReg tripsF = tv.load_to_reg();
+      ScratchReg g1{this}, g2{this};
+      AsmReg fR = g1.alloc(Config::GP_BANK);
+      AsmReg tr = g2.alloc(Config::GP_BANK);
+      ASM(FCVTZSxd, tr, tripsF);
+      ASM(LDRxu, fR, ctxR, static_cast<u32>(offsetof(ExoCtx, fuel)));
+      ASM(SUBSx, fR, fR, tr);
+      ASM(STRxu, fR, ctxR, static_cast<u32>(offsetof(ExoCtx, fuel)));
       this->generate_cond_branch(Jump::Jle, IRBlockRef(v.imm0), IRBlockRef(v.imm1));
       return true;
     }
@@ -2735,7 +3406,9 @@ static JitResult compileAndRunExo1(const u8 *bytes, size_t len, int iters, int w
   auto r1 = Clock::now();
 
   out.trapCode = ctx.trapCode;
-  out.fuelUsed = fuelBudget - ctx.fuel;
+  out.fuelUsed = (ctx.trapCode == TRAP_OUT_OF_FUEL)
+                     ? std::min<i64>(fuelBudget, fuelBudget - ctx.fuel)
+                     : (fuelBudget - ctx.fuel);
   out.value = val;
   out.runUs = std::chrono::duration<double, std::micro>(r1 - r0).count() / static_cast<double>(std::max(1, iters));
   out.ok = (ctx.trapCode == TRAP_NONE);
