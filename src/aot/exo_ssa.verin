@@ -90,6 +90,9 @@ interface {
   const SOP_CONDBR_F64: int = 35
   const SOP_CONDBR_FCMP: int = 36
   const SOP_RET: int = 37
+  const SOP_I64_ANDI: int = 38
+  const SOP_I64_REMI: int = 39
+  const SOP_I64_TO_F64: int = 40
 
   /// Flat Data-Oriented SSA module ready for pure-Verin register allocation & native codegen.
   struct ExoSsaMod {
@@ -178,7 +181,7 @@ impl {
   fn opIsI64 {
     return match op {
       0, 1 => aux == 1
-      20, 21, 22, 23, 24, 25 => true
+      20, 21, 22, 23, 24, 25, 38, 39 => true
       _ => false
     }
   }
@@ -495,6 +498,38 @@ impl {
     return vid
   }
 
+  /// Insert a 1-operand non-terminator instruction at the head of block `bb`.
+  fn insertAtHead1(w: FnWork, bb: int, op: int, aux: int, is64: bool, imm0: int, imm1: int, op0: int): int {
+    vid = addVal(w, op, aux, is64, imm0, imm1)
+    ob = w.opPool.len
+    w.opPool.push(op0)
+    idx = w.inOp.len
+    w.inOp.push(op); w.inAux.push(aux); w.inIsI64.push(is64 ? 1 : 0)
+    w.inImm0.push(imm0); w.inImm1.push(imm1); w.inValId.push(vid)
+    w.inOpBegin.push(ob); w.inOpCount.push(1)
+    hd = w.bbInstHead[bb]
+    w.inNext.push(hd); w.inPrev.push(-1)
+    if hd < 0 { w.bbInstTail[bb] = idx } else { w.inPrev[hd] = idx }
+    w.bbInstHead[bb] = idx
+    return vid
+  }
+
+  /// Insert a 1-operand non-terminator instruction immediately AFTER `afterIdx` in block `bb`.
+  fn insertAfterInst1(w: FnWork, bb: int, afterIdx: int, op: int, aux: int, is64: bool, imm0: int, imm1: int, op0: int): int {
+    vid = addVal(w, op, aux, is64, imm0, imm1)
+    ob = w.opPool.len
+    w.opPool.push(op0)
+    idx = w.inOp.len
+    w.inOp.push(op); w.inAux.push(aux); w.inIsI64.push(is64 ? 1 : 0)
+    w.inImm0.push(imm0); w.inImm1.push(imm1); w.inValId.push(vid)
+    w.inOpBegin.push(ob); w.inOpCount.push(1)
+    nx = w.inNext[afterIdx]
+    w.inNext.push(nx); w.inPrev.push(afterIdx)
+    w.inNext[afterIdx] = idx
+    if nx < 0 { w.bbInstTail[bb] = idx } else { w.inPrev[nx] = idx }
+    return vid
+  }
+
   fn emitLocalSetMarker(w: FnWork, bb: int, slot: int, rhs: int) {
     ob = w.opPool.len
     w.opPool.push(rhs)
@@ -749,6 +784,75 @@ impl {
       rawValMap = i32[nInst]
       for i in 0..nInst { rawValMap[i] = zeroConst }
 
+      // Dead ARR_ZERO elision: if bb0 zeroes a static array (off, byteLen) and immediately enters
+      // a BCE-verified full [0..trips) overwrite loop with zero intervening/in-loop array reads or calls,
+      // skip redundant zeroing (staticMem cap is already enforced at compile & startup time).
+      skipZero = u8[nInst]
+      if nOrigBb >= 2 && bbEnd[0] > bbStart[0] && rOp[bbEnd[0] - 1] == 21 {
+        hdrOb = rA[bbEnd[0] - 1]
+        if hdrOb > 0 && hdrOb < nOrigBb && bbEnd[hdrOb] > bbStart[hdrOb] {
+          // Find OP_FUEL_CHECK_DYN(trips) in bb0 and verify no array loads / calls in bb0
+          bb0Safe = true
+          trips = -1
+          for ri0 in bbStart[0]..bbEnd[0] {
+            o0 = rOp[ri0]
+            if o0 == 16 || o0 == 27 || o0 == 24 || o0 == 25 || o0 == 19 || o0 == 26 { bb0Safe = false; break }
+            if o0 == 29 {
+              ti = rA[ri0]
+              if ti >= 0 && ti < nInst && rOp[ti] == 1 {
+                td = f64.fromHalves(rA[ti], rB[ti])
+                if td >= 1.0 && td <= 16777216.0 && (int(td) + 0.0) == td { trips = int(td) }
+              }
+            }
+          }
+          if bb0Safe && trips > 0 {
+            // Verify hdrOb (and any loop sub-blocks that branch back to hdrOb) has no loads, calls, or rets
+            loopSafe = true
+            // Collect loop blocks: hdrOb + any block whose terminator reaches hdrOb directly or 1-hop
+            inInitLoop = u8[nOrigBb]
+            inInitLoop[hdrOb] = 1
+            for pass in 0..2 {
+              for obL in 1..nOrigBb {
+                if inInitLoop[obL] != 0 || bbEnd[obL] <= bbStart[obL] { continue }
+                lt = bbEnd[obL] - 1
+                if rOp[lt] == 21 && rA[lt] >= 0 && rA[lt] < nOrigBb && inInitLoop[rA[lt]] != 0 {
+                  inInitLoop[obL] = 1
+                } else if rOp[lt] == 22 {
+                  bt = rB[lt]; bf = rC[lt]
+                  if (bt >= 0 && bt < nOrigBb && inInitLoop[bt] != 0) ||
+                     (bf >= 0 && bf < nOrigBb && inInitLoop[bf] != 0) {
+                    inInitLoop[obL] = 1
+                  }
+                }
+              }
+            }
+            for obL in 1..nOrigBb {
+              if inInitLoop[obL] == 0 { continue }
+              for riL in bbStart[obL]..bbEnd[obL] {
+                oL = rOp[riL]
+                if oL == 16 || oL == 27 || oL == 24 || oL == 25 || oL == 19 || oL == 26 || oL == 23 {
+                  loopSafe = false; break
+                }
+              }
+              if !loopSafe { break }
+            }
+            if loopSafe {
+              for ri0 in bbStart[0]..bbEnd[0] {
+                if rOp[ri0] != 18 { continue }
+                zOff = rA[ri0]; zBytes = rB[ri0]
+                // Check hdrOb unconditionally executes OP_ARR_STORE_INBOUNDS(off==zOff, count==trips, count*eb==zBytes)
+                for riH in bbStart[hdrOb]..bbEnd[hdrOb] {
+                  if rOp[riH] == 28 && rA[riH] == zOff && rB[riH] == trips {
+                    ebH = rAux[riH] == 1 ? 8 : (rAux[riH] == 3 ? 1 : 4)
+                    if trips * ebH == zBytes { skipZero[ri0] = 1; break }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
       // Step 1: Lower all raw instructions into CFG blocks with safety guards
       for ob in 0..nOrigBb {
         curBb = 5 + ob
@@ -838,10 +942,12 @@ impl {
             }
             18 => {
               if ia < 0 || ib < 0 || (ia + ib) > maxMemBytes { return emptyErr("ARR_ZERO exceeds maxMem") }
-              hasCall = true
-              offV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(ia + 0.0), f64Hi(ia + 0.0))
-              lenV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(ib + 0.0), f64Hi(ib + 0.0))
-              emitInst3(w, curBb, SOP_CALL, 0, fnCount + H_ARR_ZERO, 0, ctxVal, offV, lenV)
+              if skipZero[ri] == 0 {
+                hasCall = true
+                offV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(ia + 0.0), f64Hi(ia + 0.0))
+                lenV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(ib + 0.0), f64Hi(ib + 0.0))
+                emitInst3(w, curBb, SOP_CALL, 0, fnCount + H_ARR_ZERO, 0, ctxVal, offV, lenV)
+              }
             }
             19 => {
               if u16a >= fnCount || ia < 0 || ia + aux > nExtra { return emptyErr("Invalid CALL_FN") }
@@ -1282,6 +1388,7 @@ impl {
 
         // Verify increment chain ivPhi -> ... -> ivEnd (handles 1x/2x/4x unrolling!)
         intDepth = i32[nTv] // -1 = not int, 0 = iv chain, 1..3 = derived integer expr
+        nonNeg = u8[nTv]    // 1 iff provably >= 0 and exact integer
         for k in 0..nTv { intDepth[k] = -1 }
         curV = ivEnd
         chainOk = false
@@ -1293,19 +1400,19 @@ impl {
           o0 = resolveVal(w, w.opPool[cOb]); o1 = resolveVal(w, w.opPool[cOb + 1])
           d1 = asSmallIntConst(w, o1); d0 = asSmallIntConst(w, o0)
           if d1 > 0 && d1 <= 16 {
-            intDepth[curV] = 0
+            intDepth[curV] = 0; nonNeg[curV] = 1
             curV = o0
           } else if d0 > 0 && d0 <= 16 {
-            intDepth[curV] = 0
+            intDepth[curV] = 0; nonNeg[curV] = 1
             curV = o1
           } else {
             break
           }
         }
         if !chainOk { continue }
-        intDepth[ivPhi] = 0
+        intDepth[ivPhi] = 0; nonNeg[ivPhi] = 1
 
-        // Expand intDepth to exact small integer arithmetic trees (depth <= 3, |const| <= 65536)
+        // Expand intDepth to exact small integer arithmetic trees (+, -, *, & mask, non-neg % posConst)
         grew = true
         while grew {
           grew = false
@@ -1313,21 +1420,50 @@ impl {
           while ixG >= 0 {
             vid = w.inValId[ixG]
             iop = w.inOp[ixG]
-            if vid >= 0 && intDepth[vid] < 0 && (iop == SOP_FADD || iop == SOP_FSUB || iop == SOP_FMUL) {
-              gOb = w.inOpBegin[ixG]
-              oa = resolveVal(w, w.opPool[gOb]); ob2 = resolveVal(w, w.opPool[gOb + 1])
-              aInt = oa >= 0 && intDepth[oa] >= 0
-              bInt = ob2 >= 0 && intDepth[ob2] >= 0
-              ca = aInt ? 0 : asSmallIntConst(w, oa)
-              cb = bInt ? 0 : asSmallIntConst(w, ob2)
-              aC = !aInt && ca >= -65536 && ca <= 65536
-              bC = !bInt && cb >= -65536 && cb <= 65536
-              if (aInt || aC) && (bInt || bC) && (aInt || bInt) {
-                da = aInt ? intDepth[oa] : 0
-                db = bInt ? intDepth[ob2] : 0
-                nd = (da > db ? da : db) + 1
-                if nd <= 3 {
-                  intDepth[vid] = nd
+            if vid >= 0 && intDepth[vid] < 0 {
+              if iop == SOP_FADD || iop == SOP_FSUB || iop == SOP_FMUL {
+                gOb = w.inOpBegin[ixG]
+                oa = resolveVal(w, w.opPool[gOb]); ob2 = resolveVal(w, w.opPool[gOb + 1])
+                aInt = oa >= 0 && intDepth[oa] >= 0
+                bInt = ob2 >= 0 && intDepth[ob2] >= 0
+                ca = aInt ? 0 : asSmallIntConst(w, oa)
+                cb = bInt ? 0 : asSmallIntConst(w, ob2)
+                aC = !aInt && ca >= -65536 && ca <= 65536
+                bC = !bInt && cb >= -65536 && cb <= 65536
+                if (aInt || aC) && (bInt || bC) && (aInt || bInt) {
+                  da = aInt ? intDepth[oa] : 0
+                  db = bInt ? intDepth[ob2] : 0
+                  nd = (da > db ? da : db) + 1
+                  if nd <= 3 {
+                    intDepth[vid] = nd
+                    if (iop == SOP_FADD || iop == SOP_FMUL) &&
+                       ((aInt && nonNeg[oa] != 0) || (aC && ca >= 0)) &&
+                       ((bInt && nonNeg[ob2] != 0) || (bC && cb >= 0)) {
+                      nonNeg[vid] = 1
+                    }
+                    grew = true
+                  }
+                }
+              } else if iop == SOP_BIT_BIN && w.inAux[ixG] == 0 && endExcl <= 1048576 {
+                gOb = w.inOpBegin[ixG]
+                oa = resolveVal(w, w.opPool[gOb]); ob2 = resolveVal(w, w.opPool[gOb + 1])
+                aInt = oa >= 0 && intDepth[oa] >= 0 && intDepth[oa] <= 2
+                bInt = ob2 >= 0 && intDepth[ob2] >= 0 && intDepth[ob2] <= 2
+                ca = aInt ? 0 : asSmallIntConst(w, oa)
+                cb = bInt ? 0 : asSmallIntConst(w, ob2)
+                if (aInt && !bInt && cb >= 0 && cb <= 65535) || (bInt && !aInt && ca >= 0 && ca <= 65535) {
+                  nd = (aInt ? intDepth[oa] : intDepth[ob2]) + 1
+                  if nd <= 3 {
+                    intDepth[vid] = nd; nonNeg[vid] = 1
+                    grew = true
+                  }
+                }
+              } else if iop == SOP_FREM_HW && endExcl <= 16777215 {
+                gOb = w.inOpBegin[ixG]
+                oa = resolveVal(w, w.opPool[gOb]); ob2 = resolveVal(w, w.opPool[gOb + 1])
+                cb = asSmallIntConst(w, ob2)
+                if oa >= 0 && intDepth[oa] == 0 && nonNeg[oa] != 0 && cb >= 1 && cb <= 65535 {
+                  intDepth[vid] = 1; nonNeg[vid] = 1
                   grew = true
                 }
               }
@@ -1336,7 +1472,7 @@ impl {
           }
         }
 
-        // Verify ALL uses across entire function are strictly integer-compatible
+        // Verify ALL uses across entire function are integer-compatible or bridgeable inside h via SOP_I64_TO_F64
         allSafe = true
         for rj in 0..nRpo {
           b2 = rpo[rj]
@@ -1373,10 +1509,13 @@ impl {
                   } else if (uOp == SOP_ARR_LOAD || uOp == SOP_ARR_LOAD_INBOUNDS ||
                              uOp == SOP_ARR_STORE || uOp == SOP_ARR_STORE_INBOUNDS) && oi == 1 {
                     okUse = true
-                  } else if (uOp == SOP_ARR_STORE || uOp == SOP_ARR_STORE_INBOUNDS) && oi == 2 &&
-                            (uAux.and(127) == 2 || uAux.and(127) == 3) {
+                  } else if (uOp == SOP_ARR_STORE || uOp == SOP_ARR_STORE_INBOUNDS) && oi == 2 {
                     okUse = true
                   } else if w.inValId[ixU] >= 0 && intDepth[w.inValId[ixU]] >= 0 {
+                    okUse = true
+                  } else if uOp == SOP_FADD || uOp == SOP_FSUB || uOp == SOP_FMUL || uOp == SOP_FDIV ||
+                            uOp == SOP_FREM_HW || uOp == SOP_FNEG || uOp == SOP_FCMP ||
+                            uOp == SOP_MATH1_HW || uOp == SOP_FMINMAX_HW || uOp == SOP_HYPOT_HW {
                     okUse = true
                   }
                   if !okUse { allSafe = false; break }
@@ -1411,8 +1550,17 @@ impl {
           if vid >= 0 && vid < nTv && intDepth[vid] >= 0 {
             rOb = w.inOpBegin[ixR]
             o0 = resolveVal(w, w.opPool[rOb]); o1 = resolveVal(w, w.opPool[rOb + 1])
-            c1 = asSmallIntConst(w, o1); c0 = asSmallIntConst(w, o0)
-            if w.inOp[ixR] == SOP_FADD && o0 >= 0 && intDepth[o0] >= 0 && c1 >= 0 && c1 <= 4095 {
+            c1 = (o1 >= 0 && intDepth[o1] >= 0) ? 0 : asSmallIntConst(w, o1)
+            c0 = (o0 >= 0 && intDepth[o0] >= 0) ? 0 : asSmallIntConst(w, o0)
+            if w.inOp[ixR] == SOP_BIT_BIN {
+              intSrc = (o0 >= 0 && intDepth[o0] >= 0) ? o0 : o1
+              maskC = (o0 >= 0 && intDepth[o0] >= 0) ? c1 : c0
+              w.inOp[ixR] = SOP_I64_ANDI; w.inAux[ixR] = 0; w.inIsI64[ixR] = 1
+              w.inImm0[ixR] = maskC; w.inOpCount[ixR] = 1; w.opPool[rOb] = intSrc
+            } else if w.inOp[ixR] == SOP_FREM_HW {
+              w.inOp[ixR] = SOP_I64_REMI; w.inAux[ixR] = 0; w.inIsI64[ixR] = 1
+              w.inImm0[ixR] = c1; w.inOpCount[ixR] = 1; w.opPool[rOb] = o0
+            } else if w.inOp[ixR] == SOP_FADD && o0 >= 0 && intDepth[o0] >= 0 && c1 >= 0 && c1 <= 4095 {
               w.inOp[ixR] = SOP_I64_ADDI; w.inAux[ixR] = 0; w.inIsI64[ixR] = 1
               w.inImm0[ixR] = c1; w.inOpCount[ixR] = 1; w.opPool[rOb] = o0
             } else if w.inOp[ixR] == SOP_FADD && o1 >= 0 && intDepth[o1] >= 0 && c0 >= 0 && c0 <= 4095 {
@@ -1449,6 +1597,41 @@ impl {
             w.tvImm0[vid] = w.inImm0[ixR]
           }
           ixR = w.inNext[ixR]
+        }
+
+        // Bridge any float consumers in h of promoted i64 values using deduplicated SOP_I64_TO_F64!
+        f64CastOf = i32[nTv]
+        for k in 0..nTv { f64CastOf[k] = -1 }
+        ixB = w.bbInstHead[h]
+        while ixB >= 0 {
+          nxB = w.inNext[ixB]
+          bOp = w.inOp[ixB]; bAux = w.inAux[ixB]; bVid = w.inValId[ixB]
+          if ixB != termIdx && !(bOp == SOP_PHI && bAux >= MARK_LOCAL_GET) && bOp != SOP_I64_TO_F64 &&
+             !(bVid >= 0 && bVid < nTv && intDepth[bVid] >= 0) {
+            bOb = w.inOpBegin[ixB]; bCnt = w.inOpCount[ixB]
+            for oi in 0..bCnt {
+              // Keep integer array index (oi==1) and integer i32/u8 store value (oi==2) as native i64!
+              isIntSlot = ((bOp == SOP_ARR_LOAD || bOp == SOP_ARR_LOAD_INBOUNDS ||
+                            bOp == SOP_ARR_STORE || bOp == SOP_ARR_STORE_INBOUNDS) && oi == 1) ||
+                          ((bOp == SOP_ARR_STORE || bOp == SOP_ARR_STORE_INBOUNDS) && oi == 2 &&
+                           (bAux.and(127) == 2 || bAux.and(127) == 3))
+              if isIntSlot { continue }
+              rv = resolveVal(w, w.opPool[bOb + oi])
+              if rv >= 0 && rv < nTv && intDepth[rv] >= 0 {
+                cv = f64CastOf[rv]
+                if cv < 0 {
+                  if rv == ivPhi || valToIn[rv] < 0 {
+                    cv = insertAtHead1(w, h, SOP_I64_TO_F64, 0, false, 0, 0, rv)
+                  } else {
+                    cv = insertAfterInst1(w, h, valToIn[rv], SOP_I64_TO_F64, 0, false, 0, 0, rv)
+                  }
+                  f64CastOf[rv] = cv
+                }
+                w.opPool[bOb + oi] = cv
+              }
+            }
+          }
+          ixB = nxB
         }
 
         // Rewrite loop terminator to native i64 compare-and-branch!

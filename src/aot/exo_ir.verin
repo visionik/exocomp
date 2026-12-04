@@ -887,14 +887,15 @@ impl {
       s1 = straightLineCost(ast, b)
       s2 = straightLineCost(ast, c)
       if (s1 < 0 || s2 < 0) { return -1 }
-      return 1 + s1 + s2
+      opCost = (k == parser.NK_BINARY && a == lexer.TK_PERCENT) ? 6 : 1
+      return opCost + s1 + s2
     }
     if k == parser.NK_UNARY || k == parser.NK_UPDATE {
       s1 = straightLineCost(ast, b)
       return s1 < 0 ? -1 : (1 + s1)
     }
     if k == parser.NK_CALL {
-      tot = 1
+      tot = 20
       for i in 0..c {
         sc = straightLineCost(ast, ast.children[b + i])
         if (sc < 0) { return -1 }

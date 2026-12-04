@@ -277,6 +277,7 @@ impl {
     //   (a) If v = op(lhs, ...) and lhs dies at defPos[v] (same bank), prefer lhs's reg!
     //   (b) If phi receives backedge val from block >= b, prefer phi's reg when allocating val!
     prefFrom = i32[nVals]
+    prefRet = u8[nVals]
     for i in 0..nVals { prefFrom[i] = -1 }
 
     for bi in 0..nBb {
@@ -285,10 +286,15 @@ impl {
       for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
         lid = iv - argB
         op = m.valOp[iv]
+        if op == 37 && m.valOpCount[iv] >= 1 {
+          rv = m.operands[m.valOpBegin[iv]] - argB
+          if rv >= 0 && rv < nVals { prefRet[rv] = 1 }
+          continue
+        }
         if !exo_ssa.opHasResult(op) || m.valOpCount[iv] < 1 { continue }
-        // Same-bank 2-op / 1-op reuse hint (covers FADD/FSUB/FMUL/FDIV/FNEG/I64_ADDI/I64_ADD/SUB/MUL)
+        // Same-bank 2-op / 1-op reuse hint (covers FADD/FSUB/FMUL/FDIV/FNEG/I64_ADDI/I64_ADD/SUB/MUL/ANDI/REMI)
         isChainOp = match op {
-          3, 4, 5, 6, 8, 22, 23, 24, 25 => true
+          3, 4, 5, 6, 8, 22, 23, 24, 25, 38, 39 => true
           _ => false
         }
         if isChainOp {
@@ -384,8 +390,11 @@ impl {
 
       // Expire finished intervals (regEnd <= st means previous occupant dies at or before st!)
       chosen = -1
+      if prefRet[lid] != 0 && !is64 && !needCsr && fpRegEnd[0] <= st {
+        chosen = 0
+      }
       pref = prefFrom[lid]
-      if pref >= 0 && valReg[pref] >= 0 {
+      if chosen < 0 && pref >= 0 && valReg[pref] >= 0 {
         pr = valReg[pref]
         // Verify pr satisfies needCsr and is free at st!
         prIsCsr = false
