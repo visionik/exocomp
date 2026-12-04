@@ -11,6 +11,48 @@ Named after the small autonomous repair drones in *Star Trek: The Next Generatio
 - **Built for AI Agent Code Mode:** First-class `async`/`await` flat heap state machines, `function*` generators, `Promise.all`/`race`/`allSettled` parallel host tool batching (SPEC 5.3.2), static pre-execution `tools.*` manifest auditing (SPEC 5.2), deterministic fuel & memory caps, SPEC Section 12 SHA-256 tamper-evident `EXOC` binary snapshots, bounded-concurrency `createExocompPool()` SDK worker pool, CORE-style `--stdio` NDJSON bridge (with `op: "profile"` completing 5-surface `profile` parity), a 12-tool `--mcp` JSON-RPC 2.0 server (with `exocomp_profile`, `exocomp://capabilities`, & `exocomp://stats` resources), and a 14-route HTTP JSON server (`exocomp serve`, with OpenAPI 3.1.0 at `GET /openapi.json`, `POST /inspect`, & `POST /profile`).
 - **Bytecode Today, Fast AOT Today:** Unified 3-address Register IR + preserved TypeScript Type Sidecar powers both the Tier 0 Register Bytecode VM (4-way PIC, verified superinstructions) and the Phase 5 Tier 1 AOT compiler (`wasm` 1.0 + 128-bit `v128` SIMD & `llvm` IR targets) — supporting zero-annotation closed-script JS inference, call-site TypedArray param inference, top-level arrow/funcExpr helpers, local `new TypedArray(N)` & dense numeric JS arrays (`[...]` / `new Array(N).fill(v)`), `for..of` SIMD loops, static `.reduce()` / `.indexOf()` / `.includes()` / `.some()` / `.every()` 32B/iter SIMD, numeric object literal SROA + destructuring, exact `Math.round`/`hypot` & `Number.is*`/`Number.*` constants, LLVM transcendental `Math.*` intrinsics, `switch` `br_table`, and 141+ WASM 128-bit SIMD kernels with sound Tier 0 fallback.
 
+## 4-Engine Execution Spectrum (`dyn | wasm | jit | aot`)
+
+All four engines share one Verin frontend (unified JS/TS Pratt parser, compile-time security gate, static `tools.*` manifest, and Type Sidecar):
+
+| Engine | Backend | Cold Start / Compile | Steady-State Speed | Safety Model |
+| --- | --- | --- | --- | --- |
+| **`dyn`** | Verin Bytecode VM (`src/vm.verin`) | `<1 ms` | Full JS/TS, `Proxy`, NFA `RegExp`, `async`/`await`, durable `.exoc` snapshots | `caps: none`, deterministic fuel, `maxMem`, verified bytecode |
+| **`wasm`** | Zero-Import WASM 128-bit SIMD (`src/aot/wasm_aot.verin`) | `~1–4 ms` in-proc | **5×–315× vs V8** on 141+ `v128` SIMD kernels | **Strongest isolation:** separate WASM linear memory + guard pages |
+| **`jit`** | **Zero-LLVM Direct TPDE Core** (`src/aot/exo_ir.verin` + `native/tpde-jit/`) | **`0.02–0.23 ms` JIT**, **`~3–6 ms` OS cold** | **1.4×–6× vs Node/Bun cold**, inline IEEE-754 math + SSE2/NEON SIMD | **Tiny TCB (~237 KB macOS / 2.3 MB Linux):** zero `libLLVM`, zero `dlsym`, baked-in fuel, stack-depth & bounds checks |
+| **`aot`** | Full Optimizing LLVM `-O3` (`src/aot/llvm_aot.verin` → cached `clang -O3`) | `~200 ms` once (cached) | **Peak wall clock** (full AVX2/NEON auto-vec, inlining, unrolling) | Content-addressed `.exocomp-cache/` native artifacts |
+
+### Standalone Native Binary (`exocomp-native`, Zero Node.js, Zero `libLLVM`)
+
+Fuse `dist/libexocomp.a` (`caps: none`, `ambientSyscalls: 0`) + Zero-LLVM TPDE Core into one ~5.6 MB native binary for Linux x86-64 or Apple Silicon macOS (`MAP_JIT` + `x18`):
+
+```bash
+npm run build:jit      # Zero-LLVM TPDE Core (~237 KB macOS ARM64 / 2.3 MB Linux x64)
+npm run build:native   # Single fused native CLI/daemon (`exocomp-native`, ~5.6 MB)
+
+# ~6 ms OS cold start on Linux (~3 ms on Apple Silicon), automatic jit -> dyn fallback:
+./native/tpde-jit/build/exocomp-native run -e 'function fib(n: number): number { return n <= 1 ? n : fib(n-1)+fib(n-2); } return fib(26);'
+./native/tpde-jit/build/exocomp-native check -e 'const r = await tools.fetch("https://x"); return r;'
+./native/tpde-jit/build/exocomp-native --mcp    # Zero-Node MCP JSON-RPC 2.0 server
+./native/tpde-jit/build/exocomp-native --stdio  # Zero-Node NDJSON / framed Code Mode daemon
+```
+
+### Verified End-to-End Cold-Start Benchmarks (vs Node.js V8 & Bun JSC)
+
+**Linux x86-64 — Full OS Cold Start & In-Process Cold 1-Shot (`exocomp-native` vs Node v22.23.5):**
+| Workload | `exocomp-native` OS cold | Node `.ts` OS cold | **OS Speedup** | `exocomp-native` 1-shot *(TS→ans)* | V8 cold 1-shot | **1-Shot Speedup** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fib26` | **`8.47 ms`** | `115.50 ms` | **13.6×** | **`2.83 ms`** | `4.67 ms` | **1.65×** |
+| `softmax4096` | **`6.02 ms`** | `115.75 ms` | **19.2×** | **`0.92 ms`** | `2.50 ms` | **2.70×** |
+| `reduceU8_16K` | **`6.10 ms`** | `118.94 ms` | **19.5×** | **`0.89 ms`** | `3.55 ms` | **4.00×** |
+| `mathHypot4096` | **`5.80 ms`** | `113.61 ms` | **19.6×** | **`0.64 ms`** | `2.30 ms` | **3.57×** |
+| `sroaPhysics100K` | **`6.19 ms`** | `117.34 ms` | **19.0×** | **`1.05 ms`** | `3.45 ms` | **3.28×** |
+
+**Native Apple Silicon macOS (`arm64-apple-darwin`, `237 KB` zero-LLVM `exocomp-jit-core`, `MAP_JIT` + `x18` + NEON SIMD vs Bun `1.3.11` & Node `v26.4.0`):**
+- **OS Cold Start (`fork+exec`):** **`2.26–3.01 ms`** vs Bun `8.05–9.41 ms` (**`3.1×–3.8×` faster than Bun**) vs Node `44.59–45.97 ms` (**`15.3×–20.1×` faster than Node**).
+- **JIT Compile Time (`EXO1` → native ARM64):** **`0.020–0.053 ms`** (`20–53 µs`).
+- **NEON SIMD & Inline Math vs Bun `1.3.11`:** `xorSumU8_16K_SIMD` **`6.06×` faster cold / `1.54×` faster warm**, `dotF64_4096_SIMD` **`3.84×` faster cold**, `reduceU8_16K` **`3.76×` faster cold**, `mathHypot4096` **`2.11×` faster cold** — all with live fuel, recursion-depth, and bounds checks!
+
 ## Architecture at a Glance
 
 ```mermaid

@@ -33,6 +33,9 @@ interface {
   const OP_BR: int = 21
   const OP_CONDBR: int = 22
   const OP_RET: int = 23
+  const OP_DYN_ARR_LOAD: int = 24
+  const OP_DYN_ARR_STORE: int = 25
+  const OP_SIMD_KERNEL: int = 26
 
   /// Compile all eligible functions and optional `__exo_main` in `ast` into hex-encoded `EXO1` binary IR.
   pure fn compileModule(ast: parser.AstPool): str
@@ -185,7 +188,12 @@ impl {
       }
       arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
       idxV = emitExpr(ast, tbl, plan, fnMap, b, fb)
-      return emitOp(fb, OP_ARR_LOAD, arrElemKind(plan.varTypes[arrSl]), 0, plan.varStaticOff[arrSl], plan.varStaticLen[arrSl], idxV)
+      ekM = arrElemKind(plan.varTypes[arrSl])
+      if arrSl < plan.paramCount {
+        offV = emitOp(fb, OP_LOCAL_GET, 0, arrSl, 0, 0, 0)
+        return emitOp(fb, OP_DYN_ARR_LOAD, ekM, 0, offV, 0, idxV)
+      }
+      return emitOp(fb, OP_ARR_LOAD, ekM, 0, plan.varStaticOff[arrSl], plan.varStaticLen[arrSl], idxV)
     }
     if k == parser.NK_UNARY {
       v = emitExpr(ast, tbl, plan, fnMap, b, fb)
@@ -208,11 +216,25 @@ impl {
         arrSl = guard.resolveVarSlot(ast, plan, ast.a[ast.a[b]])
         vt = plan.varTypes[arrSl]
         ek = arrElemKind(vt)
-        offA = plan.varStaticOff[arrSl]
-        lenA = plan.varStaticLen[arrSl]
         idxV = emitExpr(ast, tbl, plan, fnMap, ast.b[b], fb)
         rhs = emitExpr(ast, tbl, plan, fnMap, c, fb)
         res = rhs
+        if arrSl < plan.paramCount {
+          offV = emitOp(fb, OP_LOCAL_GET, 0, arrSl, 0, 0, 0)
+          if a != lexer.TK_ASSIGN {
+            oldV = emitOp(fb, OP_DYN_ARR_LOAD, ek, 0, offV, 0, idxV)
+            aop = a == lexer.TK_PLUSEQ ? OP_FADD : (a == lexer.TK_MINUSEQ ? OP_FSUB : (a == lexer.TK_STAREQ ? OP_FMUL : OP_FDIV))
+            res = emitOp(fb, aop, 0, 0, oldV, rhs, 0)
+          }
+          exIdx = fb.extra.len
+          fb.extra.push(offV)
+          fb.extra.push(idxV)
+          fb.extra.push(res)
+          emitOp(fb, OP_DYN_ARR_STORE, ek, 0, exIdx, 0, 0)
+          return res
+        }
+        offA = plan.varStaticOff[arrSl]
+        lenA = plan.varStaticLen[arrSl]
         if a != lexer.TK_ASSIGN {
           oldV = emitOp(fb, OP_ARR_LOAD, ek, 0, offA, lenA, idxV)
           aop = a == lexer.TK_PLUSEQ ? OP_FADD : (a == lexer.TK_MINUSEQ ? OP_FSUB : (a == lexer.TK_STAREQ ? OP_FMUL : OP_FDIV))
@@ -279,8 +301,24 @@ impl {
         arrSlR = guard.resolveVarSlot(ast, plan, ast.a[ast.a[a]])
         sLenR = plan.varStaticLen[arrSlR]
         offR = plan.varStaticOff[arrSlR]
-        ekR = arrElemKind(plan.varTypes[arrSlR])
+        vtR = plan.varTypes[arrSlR]
+        ekR = arrElemKind(vtR)
         initV = emitExpr(ast, tbl, plan, fnMap, ast.children[b + 1], fb)
+        // Fast 128-bit SIMD reduction kernels for Uint8Array max/sum & Float64Array sum!
+        simdK = 0
+        if sLenR >= 16 {
+          if (vtR == guard.VT_U8_ARR && rOp == guard.RED_MAX) { simdK = 1 }
+          else if (vtR == guard.VT_U8_ARR && rOp == guard.RED_SUM) { simdK = 2 }
+          else if (vtR == guard.VT_F64_ARR && rOp == guard.RED_SUM) { simdK = 3 }
+        }
+        if simdK > 0 {
+          offVR = emitConstF64(fb, offR + 0.0)
+          zOffB = emitConstF64(fb, 0.0)
+          lenVR = emitConstF64(fb, sLenR + 0.0)
+          exS = fb.extra.len
+          fb.extra.push(offVR); fb.extra.push(zOffB); fb.extra.push(lenVR); fb.extra.push(initV)
+          return emitOp(fb, OP_SIMD_KERNEL, simdK, 0, exS, 0, 0)
+        }
         emitOp(fb, OP_LOCAL_SET, 0, accSlR, initV, 0, 0)
         zV = emitConstF64(fb, 0.0)
         emitOp(fb, OP_LOCAL_SET, 0, idxSlR, zV, 0, 0)
@@ -401,11 +439,24 @@ impl {
         m2 = mathOp == guard.MATH_MIN ? 0 : (mathOp == guard.MATH_MAX ? 1 : (mathOp == guard.MATH_ATAN2 ? 3 : 4))
         return emitOp(fb, OP_MATH2, m2, 0, a0, a1, 0)
       }
-      // User function call (all f64 args)
+      // User function call (f64 scalars + TypedArray arena offsets)
       calleeIdx = resolveFnIdx(tbl, ast, fnMap, ast.a[a])
+      rowC = guard.resolveCalleeRow(ast, tbl, ast.a[a])
+      pOffC = rowC >= 0 ? tbl.fnParamOff[rowC] : 0
       argVals = i32[](cap: c)
       for i in 0..c {
-        argVals.push(emitExpr(ast, tbl, plan, fnMap, ast.children[b + i], fb))
+        argN = ast.children[b + i]
+        wantTy = rowC >= 0 ? tbl.fnParamTypes[pOffC + i] : guard.VT_F64
+        if wantTy != guard.VT_F64 {
+          asl = guard.resolveVarSlot(ast, plan, ast.a[argN])
+          if asl < plan.paramCount {
+            argVals.push(emitOp(fb, OP_LOCAL_GET, 0, asl, 0, 0, 0))
+          } else {
+            argVals.push(emitConstF64(fb, plan.varStaticOff[asl] + 0.0))
+          }
+        } else {
+          argVals.push(emitExpr(ast, tbl, plan, fnMap, argN, fb))
+        }
       }
       exOff = fb.extra.len
       for i in 0..c { fb.extra.push(argVals[i]) }
@@ -442,6 +493,166 @@ impl {
       return emitOp(fb, OP_FCMP, cc, 0, lv, rv, 0)
     }
     return emitConstF64(fb, 0.0)
+  }
+
+  fn emitArrOffset(plan: guard.AotFnPlan, arrSl: int, fb: FnBuf): int {
+    if arrSl < plan.paramCount {
+      return emitOp(fb, OP_LOCAL_GET, 0, arrSl, 0, 0, 0)
+    }
+    return emitConstF64(fb, plan.varStaticOff[arrSl] + 0.0)
+  }
+
+  pure fn matchSimpleArrElem(ast: parser.AstPool, plan: guard.AotFnPlan, n: int, idxSl: int): int {
+    if (n == parser.NO_NODE || ast.kind[n] != parser.NK_MEMBER || ast.c[n] != 1) { return -1 }
+    objN = ast.a[n]
+    idxN = ast.b[n]
+    if (objN == parser.NO_NODE || ast.kind[objN] != parser.NK_IDENT) { return -1 }
+    if (idxN == parser.NO_NODE || ast.kind[idxN] != parser.NK_IDENT) { return -1 }
+    if guard.resolveVarSlot(ast, plan, ast.a[idxN]) != idxSl { return -1 }
+    arrSl = guard.resolveVarSlot(ast, plan, ast.a[objN])
+    if (arrSl < 0 || plan.varTypes[arrSl] == guard.VT_F64 || plan.varTypes[arrSl] == guard.VT_OBJ) { return -1 }
+    return arrSl
+  }
+
+  /// Try to lower a canonical counted `for (let i = 0; i < bound; i++)` vector loop into a
+  /// single bounds- & fuel-checked 128-bit SIMD kernel (`OP_SIMD_KERNEL`).
+  fn tryEmitSimdFor(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnMap: i32[], a: int, b: int, c: int, d: int, fb: FnBuf): bool {
+    if (a == parser.NO_NODE || b == parser.NO_NODE || c == parser.NO_NODE || d == parser.NO_NODE) { return false }
+    // Init: `let i = 0` or `i = 0`
+    idxSl = -1
+    initVal = parser.NO_NODE
+    if ast.kind[a] == parser.NK_VAR_DECL && ast.d[a] == parser.NO_NODE {
+      idxSl = guard.resolveVarSlot(ast, plan, ast.b[a])
+      initVal = ast.c[a]
+    } else if ast.kind[a] == parser.NK_ASSIGN && ast.a[a] == lexer.TK_ASSIGN && ast.kind[ast.b[a]] == parser.NK_IDENT {
+      idxSl = guard.resolveVarSlot(ast, plan, ast.a[ast.b[a]])
+      initVal = ast.c[a]
+    }
+    if (idxSl < 0 || initVal == parser.NO_NODE || ast.kind[initVal] != parser.NK_NUM_LIT) { return false }
+    if (ast.numLo[ast.a[initVal]] != 0 || ast.numHi[ast.a[initVal]] != 0) { return false }
+
+    // Cond: `i < bound`
+    if (ast.kind[b] != parser.NK_BINARY || ast.a[b] != lexer.TK_LT) { return false }
+    if (ast.kind[ast.b[b]] != parser.NK_IDENT || guard.resolveVarSlot(ast, plan, ast.a[ast.b[b]]) != idxSl) { return false }
+    boundN = ast.c[b]
+
+    // Update: `i++` or `++i`
+    if (ast.kind[c] != parser.NK_UPDATE || ast.a[c] != lexer.TK_PLUSPLUS) { return false }
+    if (ast.kind[ast.b[c]] != parser.NK_IDENT || guard.resolveVarSlot(ast, plan, ast.a[ast.b[c]]) != idxSl) { return false }
+
+    // Single-statement body (unwrap 1-stmt block)
+    bodyS = d
+    if ast.kind[bodyS] == parser.NK_BLOCK {
+      if ast.b[bodyS] != 1 { return false }
+      bodyS = ast.children[ast.a[bodyS]]
+    }
+    if ast.kind[bodyS] != parser.NK_EXPR_STMT { return false }
+    asgn = ast.a[bodyS]
+    if (asgn == parser.NO_NODE || ast.kind[asgn] != parser.NK_ASSIGN) { return false }
+
+    opA = ast.a[asgn]
+    lhs = ast.b[asgn]
+    rhs = ast.c[asgn]
+
+    // Pattern 5: `buf[i] = buf[i] ^ mask` (Uint8Array 16B/iter XOR)
+    if ast.kind[lhs] == parser.NK_MEMBER && opA == lexer.TK_ASSIGN {
+      arrSl = matchSimpleArrElem(ast, plan, lhs, idxSl)
+      if (arrSl >= 0 && plan.varTypes[arrSl] == guard.VT_U8_ARR && ast.kind[rhs] == parser.NK_BINARY && ast.a[rhs] == lexer.TK_CARET) {
+        maskN = parser.NO_NODE
+        if matchSimpleArrElem(ast, plan, ast.b[rhs], idxSl) == arrSl { maskN = ast.c[rhs] }
+        else if matchSimpleArrElem(ast, plan, ast.c[rhs], idxSl) == arrSl { maskN = ast.b[rhs] }
+        if (maskN != parser.NO_NODE && (ast.kind[maskN] == parser.NK_NUM_LIT || (ast.kind[maskN] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[maskN]) != idxSl))) {
+          offV = emitArrOffset(plan, arrSl, fb)
+          maskV = emitExpr(ast, tbl, plan, fnMap, maskN, fb)
+          boundV = emitExpr(ast, tbl, plan, fnMap, boundN, fb)
+          zV = emitConstF64(fb, 0.0)
+          ex = fb.extra.len
+          fb.extra.push(offV); fb.extra.push(maskV); fb.extra.push(boundV); fb.extra.push(zV)
+          emitOp(fb, OP_SIMD_KERNEL, 5, 0, ex, 0, 0)
+          emitOp(fb, OP_LOCAL_SET, 0, idxSl, boundV, 0, 0)
+          return true
+        }
+      }
+      return false
+    }
+
+    if ast.kind[lhs] != parser.NK_IDENT { return false }
+    accSl = guard.resolveVarSlot(ast, plan, ast.a[lhs])
+    if (accSl < 0 || accSl == idxSl || plan.varTypes[accSl] != guard.VT_F64) { return false }
+
+    // Pattern 1: `m = Math.max(m, u8[i])` -> SIMD_U8_MAX (1)
+    if opA == lexer.TK_ASSIGN && ast.kind[rhs] == parser.NK_CALL && ast.c[rhs] == 2 {
+      if guard.matchMathIntrinsic(ast, ast.a[rhs], 2, plan.varNameIds) == guard.MATH_MAX {
+        cOff = ast.b[rhs]
+        arg0 = ast.children[cOff]
+        arg1 = ast.children[cOff + 1]
+        arrSl = -1
+        if ast.kind[arg0] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[arg0]) == accSl {
+          arrSl = matchSimpleArrElem(ast, plan, arg1, idxSl)
+        } else if ast.kind[arg1] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[arg1]) == accSl {
+          arrSl = matchSimpleArrElem(ast, plan, arg0, idxSl)
+        }
+        if (arrSl >= 0 && plan.varTypes[arrSl] == guard.VT_U8_ARR) {
+          offV = emitArrOffset(plan, arrSl, fb)
+          zB = emitConstF64(fb, 0.0)
+          boundV = emitExpr(ast, tbl, plan, fnMap, boundN, fb)
+          accV = emitOp(fb, OP_LOCAL_GET, 0, accSl, 0, 0, 0)
+          ex = fb.extra.len
+          fb.extra.push(offV); fb.extra.push(zB); fb.extra.push(boundV); fb.extra.push(accV)
+          resV = emitOp(fb, OP_SIMD_KERNEL, 1, 0, ex, 0, 0)
+          emitOp(fb, OP_LOCAL_SET, 0, accSl, resV, 0, 0)
+          emitOp(fb, OP_LOCAL_SET, 0, idxSl, boundV, 0, 0)
+          return true
+        }
+      }
+      return false
+    }
+
+    // Patterns 2/3/4: `s += term` or `s = s + term`
+    term = parser.NO_NODE
+    if opA == lexer.TK_PLUSEQ {
+      term = rhs
+    } else if opA == lexer.TK_ASSIGN && ast.kind[rhs] == parser.NK_BINARY && ast.a[rhs] == lexer.TK_PLUS {
+      if ast.kind[ast.b[rhs]] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[ast.b[rhs]]) == accSl { term = ast.c[rhs] }
+      else if ast.kind[ast.c[rhs]] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[ast.c[rhs]]) == accSl { term = ast.b[rhs] }
+    }
+    if (term == parser.NO_NODE) { return false }
+
+    // Pattern 4: `s += a[i] * b[i]` (Float64Array dot product)
+    if ast.kind[term] == parser.NK_BINARY && ast.a[term] == lexer.TK_STAR {
+      aSl = matchSimpleArrElem(ast, plan, ast.b[term], idxSl)
+      bSl = matchSimpleArrElem(ast, plan, ast.c[term], idxSl)
+      if (aSl >= 0 && bSl >= 0 && plan.varTypes[aSl] == guard.VT_F64_ARR && plan.varTypes[bSl] == guard.VT_F64_ARR) {
+        offA = emitArrOffset(plan, aSl, fb)
+        offB = emitArrOffset(plan, bSl, fb)
+        boundV = emitExpr(ast, tbl, plan, fnMap, boundN, fb)
+        accV = emitOp(fb, OP_LOCAL_GET, 0, accSl, 0, 0, 0)
+        ex = fb.extra.len
+        fb.extra.push(offA); fb.extra.push(offB); fb.extra.push(boundV); fb.extra.push(accV)
+        resV = emitOp(fb, OP_SIMD_KERNEL, 4, 0, ex, 0, 0)
+        emitOp(fb, OP_LOCAL_SET, 0, accSl, resV, 0, 0)
+        emitOp(fb, OP_LOCAL_SET, 0, idxSl, boundV, 0, 0)
+        return true
+      }
+      return false
+    }
+
+    // Patterns 2/3: `s += a[i]` (Uint8Array sum or Float64Array sum)
+    sSl = matchSimpleArrElem(ast, plan, term, idxSl)
+    if sSl >= 0 && (plan.varTypes[sSl] == guard.VT_U8_ARR || plan.varTypes[sSl] == guard.VT_F64_ARR) {
+      skind = plan.varTypes[sSl] == guard.VT_U8_ARR ? 2 : 3
+      offA = emitArrOffset(plan, sSl, fb)
+      zB = emitConstF64(fb, 0.0)
+      boundV = emitExpr(ast, tbl, plan, fnMap, boundN, fb)
+      accV = emitOp(fb, OP_LOCAL_GET, 0, accSl, 0, 0, 0)
+      ex = fb.extra.len
+      fb.extra.push(offA); fb.extra.push(zB); fb.extra.push(boundV); fb.extra.push(accV)
+      resV = emitOp(fb, OP_SIMD_KERNEL, skind, 0, ex, 0, 0)
+      emitOp(fb, OP_LOCAL_SET, 0, accSl, resV, 0, 0)
+      emitOp(fb, OP_LOCAL_SET, 0, idxSl, boundV, 0, 0)
+      return true
+    }
+    return false
   }
 
   fn emitStmt(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnMap: i32[], nodeId: int, fb: FnBuf, brkBb: int, cntBb: int): bool {
@@ -669,6 +880,9 @@ impl {
       return false
     }
     if k == parser.NK_FOR {
+      if tryEmitSimdFor(ast, tbl, plan, fnMap, a, b, c, d, fb) {
+        return false
+      }
       if a != parser.NO_NODE {
         if ast.kind[a] == parser.NK_VAR_DECL { emitStmt(ast, tbl, plan, fnMap, a, fb, brkBb, cntBb) }
         else { emitExpr(ast, tbl, plan, fnMap, a, fb) }
@@ -741,7 +955,7 @@ impl {
   }
 
   pure fn isValRefA(op: int): bool {
-    return op == OP_LOCAL_SET || op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV || op == OP_FREM || op == OP_FNEG || op == OP_FCMP || op == OP_BIT_BIN || op == OP_BIT_NOT || op == OP_LNOT || op == OP_MATH1 || op == OP_MATH2 || op == OP_CONDBR || op == OP_RET
+    return op == OP_LOCAL_SET || op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV || op == OP_FREM || op == OP_FNEG || op == OP_FCMP || op == OP_BIT_BIN || op == OP_BIT_NOT || op == OP_LNOT || op == OP_MATH1 || op == OP_MATH2 || op == OP_CONDBR || op == OP_RET || op == OP_DYN_ARR_LOAD
   }
 
   pure fn isValRefB(op: int): bool {
@@ -749,7 +963,7 @@ impl {
   }
 
   pure fn isValRefC(op: int): bool {
-    return op == OP_ARR_LOAD
+    return op == OP_ARR_LOAD || op == OP_DYN_ARR_LOAD
   }
 
   fn serializeFn(out: u8[], name: str, paramCount: int, fb: FnBuf) {
@@ -847,18 +1061,12 @@ impl {
       fnN = guard.topFnNode(ast, stmt)
       if (fnN == parser.NO_NODE) { continue }
       plan = guard.analyzeNumericFnWithTable(ast, tbl, stmt)
-      hasArrParam = false
-      if plan.eligible {
-        for p in 0..plan.paramCount {
-          if (plan.varTypes[p] != guard.VT_F64) { hasArrParam = true }
-        }
-      }
-      if !plan.eligible || hasArrParam {
+      if !plan.eligible {
         if skipCount > 0 { skippedJson.push(",") }
         skippedJson.push("{\"name\":")
         skippedJson.push(builtins.jsonQuote(plan.fnName))
         skippedJson.push(",\"reason\":")
-        skippedJson.push(builtins.jsonQuote(hasArrParam ? "TypedArray parameter requires wasm/aot target" : plan.reason))
+        skippedJson.push(builtins.jsonQuote(plan.reason))
         skippedJson.push("}")
         skipCount += 1
         continue
