@@ -93,6 +93,7 @@ interface {
   const SOP_I64_ANDI: int = 38
   const SOP_I64_REMI: int = 39
   const SOP_I64_TO_F64: int = 40
+  const SOP_FMADD: int = 41 // aux 0: op0*op1 + op2; aux 1: op2 - op0*op1
 
   /// Flat Data-Oriented SSA module ready for pure-Verin register allocation & native codegen.
   struct ExoSsaMod {
@@ -156,6 +157,8 @@ interface {
 
   /// Decode `EXO1` binary bytes, verify memory cap, and build optimized `ExoSsaMod`.
   pure fn buildFromExo1(data: u8[], maxMemBytes: int): ExoSsaMod
+  /// Decode `EXO1` binary bytes with explicit FP-contraction control (`strictMath = true` disables FMA & coupled-FMA).
+  pure fn buildFromExo1WithOpts(data: u8[], maxMemBytes: int, strictMath: bool): ExoSsaMod
   /// Decode hex-encoded `EXO1` string into `u8[]`.
   pure fn hexToBytes(hex: str): u8[]
   /// Encode `u8[]` bytes into lowercase hex string.
@@ -530,6 +533,16 @@ impl {
     return vid
   }
 
+  /// Unlink a dead non-terminator instruction `idx` from block `bb`.
+  fn unlinkInst(w: FnWork, bb: int, idx: int) {
+    pr = w.inPrev[idx]
+    nx = w.inNext[idx]
+    if pr < 0 { w.bbInstHead[bb] = nx } else { w.inNext[pr] = nx }
+    if nx < 0 { w.bbInstTail[bb] = pr } else { w.inPrev[nx] = pr }
+    w.inPrev[idx] = -1
+    w.inNext[idx] = -1
+  }
+
   fn emitLocalSetMarker(w: FnWork, bb: int, slot: int, rhs: int) {
     ob = w.opPool.len
     w.opPool.push(rhs)
@@ -675,6 +688,10 @@ impl {
   pure fn f64Hi(v: f64): int { return f64.bitsHi(v) }
 
   fn buildFromExo1 {
+    return buildFromExo1WithOpts(data, maxMemBytes, false)
+  }
+
+  fn buildFromExo1WithOpts {
     if data.len < 12 || data[0] != 69 || data[1] != 88 || data[2] != 79 || data[3] != 49 {
       return emptyErr("Invalid EXO1 magic header")
     }
@@ -1639,6 +1656,182 @@ impl {
         w.inAux[termIdx] = 0
         w.opPool[tOb] = ivEnd
         w.opPool[tOb + 1] = endI64
+      }
+
+      // Step 5b: Scalar FMA Contraction + Guarded Coupled-FMA Recurrence Substitution (disabled under --strict-math!)
+      if !strictMath {
+        nTvF = w.tvOp.len
+        useCnt = i32[nTvF]
+        valDefBb = i32[nTvF]
+        valDefIdx = i32[nTvF]
+        for k in 0..nTvF { valDefBb[k] = -1; valDefIdx[k] = -1 }
+
+        for ri in 0..nRpo {
+          b = rpo[ri]
+          pn = w.bbPhiHead[b]
+          while pn >= 0 {
+            pid = w.bpVal[pn]
+            if w.tvReplace[pid] < 0 {
+              pe = w.phiHead[pid]
+              while pe >= 0 {
+                rv = resolveVal(w, w.phiEdgeVal[pe])
+                if rv >= 0 && rv < nTvF { useCnt[rv] += 1 }
+                pe = w.phiEdgeNext[pe]
+              }
+            }
+            pn = w.bpNext[pn]
+          }
+          ix = w.bbInstHead[b]
+          while ix >= 0 {
+            iop = w.inOp[ix]; iaux = w.inAux[ix]
+            if !(iop == SOP_PHI && iaux >= MARK_LOCAL_GET) {
+              vid = w.inValId[ix]
+              if vid >= 0 && vid < nTvF { valDefBb[vid] = b; valDefIdx[vid] = ix }
+              obF = w.inOpBegin[ix]; ocF = w.inOpCount[ix]
+              for k in 0..ocF {
+                rv = resolveVal(w, w.opPool[obF + k])
+                if rv >= 0 && rv < nTvF { useCnt[rv] += 1 }
+              }
+            }
+            ix = w.inNext[ix]
+          }
+        }
+
+        // Pass A: Guarded Coupled-FMA Recurrence Substitution in single-block call-free loops:
+        //   prod = k * x; vxNew = vx + prod; xNew = x + vxNew  (where 1e-6 <= |k| <= 0.5)
+        //   ==>  vxNew = fmadd(k, x, vx); xNew = fmadd(1+k, x, vx)  (2 parallel FMAs, half critical path!)
+        for ri in 0..nRpo {
+          h = rpo[ri]
+          if !((succCount[h] >= 1 && succ0[h] == h) || (succCount[h] >= 2 && succ1[h] == h)) { continue }
+          pre = -1; pCntL = 0
+          for rj in 0..nRpo {
+            pb = rpo[rj]
+            if pb == h { continue }
+            if (succCount[pb] >= 1 && succ0[pb] == h) || (succCount[pb] >= 2 && succ1[pb] == h) {
+              pre = pb; pCntL += 1
+            }
+          }
+          if pCntL != 1 || pre < 0 { continue }
+          hasCallL = false
+          ixC = w.bbInstHead[h]
+          while ixC >= 0 {
+            if w.inOp[ixC] == SOP_CALL { hasCallL = true; break }
+            ixC = w.inNext[ixC]
+          }
+          if hasCallL { continue }
+
+          // Cache hoisted (1.0 + k) constants in preheader
+          c1Lo = i32[8]; c1Hi = i32[8]; c1Vid = i32[8]; c1Cnt = 0
+          emptyOpsF = i32[0]
+
+          ix = w.bbInstHead[h]
+          while ix >= 0 {
+            nx = w.inNext[ix]
+            if w.inOp[ix] == SOP_FADD && w.inOpCount[ix] == 2 {
+              xOb = w.inOpBegin[ix]
+              xa = resolveVal(w, w.opPool[xOb]); xb = resolveVal(w, w.opPool[xOb + 1])
+              // Try both orders: xNew = x + vxNew or vxNew + x
+              matched = false
+              for side in 0..2 {
+                if matched { break }
+                candX = side == 0 ? xa : xb
+                candVxNew = side == 0 ? xb : xa
+                if candVxNew < 0 || candVxNew >= nTvF || valDefBb[candVxNew] != h { continue }
+                vxIdx = valDefIdx[candVxNew]
+                if vxIdx < 0 || w.inOp[vxIdx] != SOP_FADD || w.inOpCount[vxIdx] != 2 { continue }
+                vOb = w.inOpBegin[vxIdx]
+                va = resolveVal(w, w.opPool[vOb]); vb = resolveVal(w, w.opPool[vOb + 1])
+                for vside in 0..2 {
+                  candVx = vside == 0 ? va : vb
+                  candProd = vside == 0 ? vb : va
+                  if candProd < 0 || candProd >= nTvF || valDefBb[candProd] != h || useCnt[candProd] != 1 { continue }
+                  pIdx = valDefIdx[candProd]
+                  if pIdx < 0 || w.inOp[pIdx] != SOP_FMUL || w.inOpCount[pIdx] != 2 { continue }
+                  pOb = w.inOpBegin[pIdx]
+                  pa = resolveVal(w, w.opPool[pOb]); pb = resolveVal(w, w.opPool[pOb + 1])
+                  kVid = -1
+                  if pa == candX && pb >= 0 && pb < nTvF && w.tvOp[pb] == SOP_CONST_F64 { kVid = pb }
+                  else if pb == candX && pa >= 0 && pa < nTvF && w.tvOp[pa] == SOP_CONST_F64 { kVid = pa }
+                  if kVid < 0 { continue }
+                  kd = f64.fromHalves(w.tvImm0[kVid], w.tvImm1[kVid])
+                  akd = kd < 0.0 ? -kd : kd
+                  if !(akd >= 0.000001 && akd <= 0.5) { continue }
+                  // Hoist (1.0 + k) constant into preheader (deduplicated)
+                  c1d = 1.0 + kd
+                  lo1 = f64Lo(c1d); hi1 = f64Hi(c1d)
+                  c1V = -1
+                  for ci in 0..c1Cnt { if c1Lo[ci] == lo1 && c1Hi[ci] == hi1 { c1V = c1Vid[ci]; break } }
+                  if c1V < 0 {
+                    c1V = insertBeforeTerm(w, pre, SOP_CONST_F64, 0, false, lo1, hi1, emptyOpsF)
+                    if c1Cnt < 8 { c1Lo[c1Cnt] = lo1; c1Hi[c1Cnt] = hi1; c1Vid[c1Cnt] = c1V; c1Cnt += 1 }
+                  }
+                  // Rewrite vxIdx: SOP_FMADD(0, kVid, candX, candVx)
+                  nb1 = w.opPool.len
+                  w.opPool.push(kVid); w.opPool.push(candX); w.opPool.push(candVx)
+                  w.inOp[vxIdx] = SOP_FMADD; w.inAux[vxIdx] = 0
+                  w.inOpBegin[vxIdx] = nb1; w.inOpCount[vxIdx] = 3
+                  w.tvOp[candVxNew] = SOP_FMADD; w.tvAux[candVxNew] = 0
+                  // Rewrite ix (xNew): SOP_FMADD(0, c1V, candX, candVx)
+                  nb2 = w.opPool.len
+                  w.opPool.push(c1V); w.opPool.push(candX); w.opPool.push(candVx)
+                  w.inOp[ix] = SOP_FMADD; w.inAux[ix] = 0
+                  w.inOpBegin[ix] = nb2; w.inOpCount[ix] = 3
+                  xNewVid = w.inValId[ix]
+                  if xNewVid >= 0 { w.tvOp[xNewVid] = SOP_FMADD; w.tvAux[xNewVid] = 0 }
+                  // Unlink dead SOP_FMUL
+                  unlinkInst(w, h, pIdx)
+                  valDefIdx[candProd] = -1
+                  useCnt[candProd] = 0
+                  matched = true
+                  break
+                }
+              }
+            }
+            ix = nx
+          }
+        }
+
+        // Pass B: General same-block single-use FMADD (a*b + c) / FMSUB (c - a*b) fusion!
+        for ri in 0..nRpo {
+          b = rpo[ri]
+          ix = w.bbInstHead[b]
+          while ix >= 0 {
+            nx = w.inNext[ix]
+            iop = w.inOp[ix]
+            if (iop == SOP_FADD || iop == SOP_FSUB) && w.inOpCount[ix] == 2 {
+              fOb = w.inOpBegin[ix]
+              oa = resolveVal(w, w.opPool[fOb]); ob2 = resolveVal(w, w.opPool[fOb + 1])
+              mulV = -1; addV = -1; fAux = 0
+              if iop == SOP_FADD {
+                if oa >= 0 && oa < nTvF && valDefBb[oa] == b && useCnt[oa] == 1 && valDefIdx[oa] >= 0 && w.inOp[valDefIdx[oa]] == SOP_FMUL {
+                  mulV = oa; addV = ob2; fAux = 0
+                } else if ob2 >= 0 && ob2 < nTvF && valDefBb[ob2] == b && useCnt[ob2] == 1 && valDefIdx[ob2] >= 0 && w.inOp[valDefIdx[ob2]] == SOP_FMUL {
+                  mulV = ob2; addV = oa; fAux = 0
+                }
+              } else {
+                // c - a*b -> SOP_FMADD(aux=1, a, b, c)
+                if ob2 >= 0 && ob2 < nTvF && valDefBb[ob2] == b && useCnt[ob2] == 1 && valDefIdx[ob2] >= 0 && w.inOp[valDefIdx[ob2]] == SOP_FMUL {
+                  mulV = ob2; addV = oa; fAux = 1
+                }
+              }
+              if mulV >= 0 {
+                mIdx = valDefIdx[mulV]
+                mOb = w.inOpBegin[mIdx]
+                ma = resolveVal(w, w.opPool[mOb]); mb = resolveVal(w, w.opPool[mOb + 1])
+                nb = w.opPool.len
+                w.opPool.push(ma); w.opPool.push(mb); w.opPool.push(addV)
+                w.inOp[ix] = SOP_FMADD; w.inAux[ix] = fAux
+                w.inOpBegin[ix] = nb; w.inOpCount[ix] = 3
+                rVid = w.inValId[ix]
+                if rVid >= 0 { w.tvOp[rVid] = SOP_FMADD; w.tvAux[rVid] = fAux }
+                unlinkInst(w, b, mIdx)
+                valDefIdx[mulV] = -1
+                useCnt[mulV] = 0
+              }
+            }
+            ix = nx
+          }
+        }
       }
 
       // Step 6: Pack reachable RPO blocks & live SSA values into flat ExoSsaMod

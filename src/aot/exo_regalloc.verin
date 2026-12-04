@@ -14,7 +14,7 @@ interface {
   const ARCH_X64_AVX2: int = 4
 
   /// Register & spill assignment plan for one function in an `ExoSsaMod`.
-  struct FnRegPlan {
+  object FnRegPlan {
     readonly arch: int
     readonly fnIdx: int
     readonly argBegin: int
@@ -301,6 +301,12 @@ impl {
           o0 = m.operands[m.valOpBegin[iv]] - argB
           if o0 >= 0 && o0 < nVals && m.valIsI64[argB + o0] == m.valIsI64[iv] && valEnd[o0] <= defPos[lid] {
             prefFrom[lid] = o0
+          }
+        } else if op == 41 && m.valOpCount[iv] >= 3 {
+          // SOP_FMADD(a, b, c): prefer accumulator c's register if c dies here!
+          o2 = m.operands[m.valOpBegin[iv] + 2] - argB
+          if o2 >= 0 && o2 < nVals && m.valIsI64[argB + o2] == m.valIsI64[iv] && valEnd[o2] <= defPos[lid] {
+            prefFrom[lid] = o2
           }
         }
       }

@@ -13,7 +13,7 @@ interface {
   const NO_ENTRY: int = 4294967295 // 0xffffffff
 
   /// Flat SoA slab holding all Map and Set instances for an Isolate.
-  struct CollectionSlab {
+  object CollectionSlab {
     // Map descriptors (indexed by mapHandle)
     mapHead: u32[]    // first entry index or NO_IDX
     mapTail: u32[]    // last entry index or NO_IDX

@@ -120,7 +120,7 @@ interface {
   const TK_YIELD: int = 107
 
   /// Flat SoA token stream produced by lex().
-  struct TokenStream {
+  object TokenStream {
     src: str
     kind: u32[]
     start: u32[]
@@ -459,7 +459,7 @@ impl {
       // Fast compact byte dispatch (compiles to WASM br_table / LLVM switch i32!)
       match c {
         // Whitespace
-        32 | 9 | 11 | 12 | 13 => {
+        32, 9, 11, 12, 13 => {
           i += 1
           continue
         }
@@ -883,7 +883,7 @@ impl {
         }
 
         // String literals: "..." or '...'
-        34 | 39 => {
+        34, 39 => {
           quote = c
           st = i
           stLine = lineNo
@@ -1051,7 +1051,7 @@ impl {
         }
 
         // Identifiers & keywords
-        65..=90 | 97..=122 | 95 | 36 => {
+        65..=90, 97..=122, 95, 36 => {
           st = i
           colNo = i - lineStart + 1
           i += 1

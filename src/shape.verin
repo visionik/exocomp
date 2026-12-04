@@ -11,7 +11,7 @@ interface {
   const NO_EDGE: int = 4294967295 // 0xffffffff
 
   /// Flat SoA Hidden Class transition tree.
-  struct ShapeTable {
+  object ShapeTable {
     parentShape: u32[]
     propKey: u32[]
     slotOffset: u32[]
@@ -42,7 +42,7 @@ interface {
   const PIC_WAYS: int = 4
 
   /// Flat 4-slot Polymorphic Inline Cache (PIC) table for GET_PROP_IC / SET_PROP_IC.
-  struct IcTable {
+  object IcTable {
     keyHandle: u32[]
     picShape: u32[]
     picOffset: u32[]

@@ -78,7 +78,7 @@ interface {
   const MAX_REGS_PER_FN: int = 250
 
   /// Compiled register bytecode module (flat typed slabs, zero pointers).
-  struct BytecodeModule {
+  object BytecodeModule {
     code: u32[]
     codeLine: u32[]
     codeCount: int
@@ -393,7 +393,7 @@ impl {
           3 => { // LOAD_SMI AsBx
             if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
           }
-          4 | 15 | 22 => { // MOV / NEG / NOT
+          4, 15, 22 => { // MOV / NEG / NOT
             if a >= nRegs || b >= nRegs { return failVerify("Register out of bounds", f, pc) }
           }
           23 => { // TYPEOF
@@ -401,18 +401,18 @@ impl {
             if c == 0 && b >= nRegs { return failVerify("Register B out of bounds", f, pc) }
             if c == 1 && b >= globalCount { return failVerify("Global index out of bounds", f, pc) }
           }
-          5 | 6 => { // GET_UPVAL / SET_UPVAL ABx
+          5, 6 => { // GET_UPVAL / SET_UPVAL ABx
             if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
             if bx >= uCnt { return failVerify("Upvalue index out of bounds", f, pc) }
           }
-          7 | 46 | 47 | 57 => { // CLOSE_UPVAL / RETURN / THROW / EXIT_FINALLY
+          7, 46, 47, 57 => { // CLOSE_UPVAL / RETURN / THROW / EXIT_FINALLY
             if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
           }
           8 => { // GET_GLOBAL ABx
             if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
             if bx >= globalCount { return failVerify("Global index out of bounds", f, pc) }
           }
-          9..=14 | 16..=21 | 24..=29 | 39 | 40 | 41 | 45 | 54 => {
+          9..=14, 16..=21, 24..=29, 39, 40, 41, 45, 54 => {
             // 3-register ABC arithmetic / bitwise / compare / elem / del / call_spread / proxy
             if a >= nRegs || b >= nRegs || c >= nRegs {
               return failVerify("Register A/B/C out of bounds", f, pc)
@@ -422,12 +422,12 @@ impl {
             target = pc + 1 + sbx
             if target < 0 || target >= cLen { return failVerify("Jump target out of bounds", f, pc) }
           }
-          31 | 32 | 33 => { // JMP_IF_FALSE / JMP_IF_TRUE / JMP_IF_NULLISH AsBx
+          31, 32, 33 => { // JMP_IF_FALSE / JMP_IF_TRUE / JMP_IF_NULLISH AsBx
             if a >= nRegs { return failVerify("Branch register out of bounds", f, pc) }
             target = pc + 1 + sbx
             if target < 0 || target >= cLen { return failVerify("Branch target out of bounds", f, pc) }
           }
-          34 | 52 => { // NEW_OBJECT / NEW_CLASS ABx
+          34, 52 => { // NEW_OBJECT / NEW_CLASS ABx
             if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
           }
           35 => { // NEW_ARRAY ABC (elems in R[a+1..a+c])
@@ -437,26 +437,26 @@ impl {
             if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
             if bx >= mod.fnCount { return failVerify("Closure fnId out of bounds", f, pc) }
           }
-          37 | 38 | 53 => { // GET_PROP_IC / SET_PROP_IC / SUPER_GET ABC
+          37, 38, 53 => { // GET_PROP_IC / SET_PROP_IC / SUPER_GET ABC
             if a >= nRegs || b >= nRegs { return failVerify("Property IC register out of bounds", f, pc) }
             if c >= mod.icCount { return failVerify("IC slot out of bounds", f, pc) }
           }
-          42 | 44 => { // CALL / CONSTRUCT ABC (fn=R[a], args=R[a+1..a+b])
+          42, 44 => { // CALL / CONSTRUCT ABC (fn=R[a], args=R[a+1..a+b])
             if a >= nRegs || a + b >= nRegs { return failVerify("Call argument register range out of bounds", f, pc) }
           }
           43 => { // CALL_METHOD ABC (fn=R[a], this=R[a+1], args=R[a+2..a+1+b])
             if a >= nRegs || a + 1 + b >= nRegs { return failVerify("Method call register range out of bounds", f, pc) }
           }
-          48 | 49 | 50 => { // AWAIT / YIELD / ITER_INIT
+          48, 49, 50 => { // AWAIT / YIELD / ITER_INIT
             if a >= nRegs || b >= nRegs { return failVerify("Register out of bounds", f, pc) }
           }
           51 => { // ITER_NEXT ABC
             if a >= nRegs || b >= nRegs || c >= nRegs { return failVerify("Iterator register out of bounds", f, pc) }
           }
-          55 | 56 => { // TOOL_CALL / ENTER_FINALLY ABx
+          55, 56 => { // TOOL_CALL / ENTER_FINALLY ABx
             if a >= nRegs { return failVerify("Register A out of bounds", f, pc) }
           }
-          58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 => { // Phase 4 Smi superinstructions
+          58, 59, 60, 61, 62, 63, 64, 65 => { // Phase 4 Smi superinstructions
             if a >= nRegs || b >= nRegs { return failVerify("Superinstruction register out of bounds", f, pc) }
           }
           66 => { // OP_LE_SMI_JMP_FALSE ABC: if !(R[a] <= s8(b)) pc += c

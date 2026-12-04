@@ -400,6 +400,12 @@ impl {
   fn fdivD(a: A64Asm, dd: int, dn: int, dm: int) {
     emitW(a, 0x1E601800.or(dm.and(31).shl(16)).or(dn.and(31).shl(5)).or(dd.and(31)))
   }
+  fn fmaddD(a: A64Asm, dd: int, dn: int, dm: int, da: int) {
+    emitW(a, 0x1F400000.or(dm.and(31).shl(16)).or(da.and(31).shl(10)).or(dn.and(31).shl(5)).or(dd.and(31)))
+  }
+  fn fmsubD(a: A64Asm, dd: int, dn: int, dm: int, da: int) {
+    emitW(a, 0x1F408000.or(dm.and(31).shl(16)).or(da.and(31).shl(10)).or(dn.and(31).shl(5)).or(dd.and(31)))
+  }
   fn fmaxD(a: A64Asm, dd: int, dn: int, dm: int) {
     emitW(a, 0x1E604800.or(dm.and(31).shl(16)).or(dn.and(31).shl(5)).or(dd.and(31)))
   }
@@ -1901,6 +1907,15 @@ impl {
               dr = plan.regOf(iv)
               dst = dr >= 0 ? dr : D29
               scvtfDX(a, dst, ar)
+              if dr < 0 { storeFpVal(a, plan, iv, dst) }
+            }
+            41 => { // SOP_FMADD (aux 0: FMADD a*b + c; aux 1: FMSUB c - a*b!)
+              ar = loadFpVal(a, plan, m.operands[ob], D29)
+              br = loadFpVal(a, plan, m.operands[ob + 1], D30)
+              cr = loadFpVal(a, plan, m.operands[ob + 2], D31)
+              dr = plan.regOf(iv)
+              dst = dr >= 0 ? dr : D29
+              if aux == 0 { fmaddD(a, dst, ar, br, cr) } else { fmsubD(a, dst, ar, br, cr) }
               if dr < 0 { storeFpVal(a, plan, iv, dst) }
             }
             _ => {

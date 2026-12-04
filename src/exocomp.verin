@@ -203,17 +203,32 @@ pure fn aotGuest(src: str, target: str): str {
   if target == "exoj" || target == "exoj-native" {
     return exo_jit.compileModuleExoj(ast, exo_jit.defaultNativeArch(), 8388608)
   }
+  if target == "exoj-strict" || target == "exoj-native-strict" {
+    return exo_jit.compileModuleExojOpts(ast, exo_jit.defaultNativeArch(), 8388608, true)
+  }
   if target == "exoj-x64" || target == "exoj-x64-sse2" {
     return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_X64_SSE2, 8388608)
+  }
+  if target == "exoj-x64-strict" || target == "exoj-x64-sse2-strict" {
+    return exo_jit.compileModuleExojOpts(ast, exo_jit.ARCH_X64_SSE2, 8388608, true)
   }
   if target == "exoj-x64-avx" || target == "exoj-avx" {
     return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_X64_AVX, 8388608)
   }
+  if target == "exoj-x64-avx-strict" || target == "exoj-avx-strict" {
+    return exo_jit.compileModuleExojOpts(ast, exo_jit.ARCH_X64_AVX, 8388608, true)
+  }
   if target == "exoj-x64-avx2" || target == "exoj-avx2" {
     return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_X64_AVX2, 8388608)
   }
+  if target == "exoj-x64-avx2-strict" || target == "exoj-avx2-strict" {
+    return exo_jit.compileModuleExojOpts(ast, exo_jit.ARCH_X64_AVX2, 8388608, true)
+  }
   if target == "exoj-arm64" || target == "exoj-a64" {
     return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_ARM64, 8388608)
+  }
+  if target == "exoj-arm64-strict" || target == "exoj-a64-strict" {
+    return exo_jit.compileModuleExojOpts(ast, exo_jit.ARCH_ARM64, 8388608, true)
   }
   return wasm_aot.compileModule(ast)
 }

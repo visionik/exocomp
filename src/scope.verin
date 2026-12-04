@@ -522,8 +522,8 @@ impl {
           ctx.st[ST_SYMS] = savedSyms
         }
       }
-      3 | 13 | 14 | 30 | 31 | 32 | 33 | 34 | 55 => {}
-      4 | 12 | 15 | 52 => { resolveNode(ctx, a) }
+      3, 13, 14, 30, 31, 32, 33, 34, 55 => {}
+      4, 12, 15, 52 => { resolveNode(ctx, a) }
       5 => { // NK_VAR_DECL
         symK = a == parser.VAR_CONST ? 2 : (a == parser.VAR_LET ? 1 : 0)
         if d != parser.NO_NODE {
@@ -545,7 +545,7 @@ impl {
         resolveNode(ctx, b)
         resolveNode(ctx, c)
       }
-      7 | 8 => { // NK_WHILE / NK_DO_WHILE
+      7, 8 => { // NK_WHILE / NK_DO_WHILE
         resolveNode(ctx, a)
         resolveNode(ctx, b)
       }
@@ -559,7 +559,7 @@ impl {
         ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
         ctx.st[ST_SYMS] = savedSyms
       }
-      10 | 11 => { // NK_FOR_OF / NK_FOR_IN
+      10, 11 => { // NK_FOR_OF / NK_FOR_IN
         resolveNode(ctx, c)
         savedSyms = ctx.st[ST_SYMS]
         ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
@@ -627,7 +627,7 @@ impl {
           resolveNode(ctx, ctx.ast.c[mProp])
         }
       }
-      36 | 39 | 51 => {
+      36, 39, 51 => {
         for i in 0..b { resolveNode(ctx, ctx.ast.children[a + i]) }
       }
       37 => {
@@ -641,11 +641,11 @@ impl {
           }
         }
       }
-      40 | 41 => { resolveNode(ctx, b) }
-      42 | 43 | 45 => { resolveNode(ctx, b); resolveNode(ctx, c) }
+      40, 41 => { resolveNode(ctx, b) }
+      42, 43, 45 => { resolveNode(ctx, b); resolveNode(ctx, c) }
       44 => { resolveNode(ctx, a); resolveNode(ctx, b); resolveNode(ctx, c) }
       46 => { resolveNode(ctx, a); if c == 1 { resolveNode(ctx, b) } }
-      47 | 48 => {
+      47, 48 => {
         resolveNode(ctx, a)
         for i in 0..c { resolveNode(ctx, ctx.ast.children[b + i]) }
       }

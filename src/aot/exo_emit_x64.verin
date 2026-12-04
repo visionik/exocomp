@@ -462,6 +462,14 @@ impl {
       b1(a, 0xF2); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x51, modrm(3, dst, src))
     }
   }
+  fn fpFma231(a: X64Asm, isSub: bool, dst: int, s1: int, s2: int) {
+    // VEX.LIG.66.0F38.W1 B9 (vfmadd231sd: dst = s1*s2 + dst) / BD (vfnmadd231sd: dst = dst - s1*s2)
+    vex3(a, dst, 0, s2, 2, 1, s1, 1); b2(a, isSub ? 0xBD : 0xB9, modrm(3, dst, s2))
+  }
+  fn fpFma213(a: X64Asm, isSub: bool, dst: int, s1: int, s2: int) {
+    // VEX.LIG.66.0F38.W1 A9 (vfmadd213sd: dst = dst*s1 + s2) / AD (vfnmadd213sd: dst = s2 - dst*s1)
+    vex3(a, dst, 0, s2, 2, 1, s1, 1); b2(a, isSub ? 0xAD : 0xA9, modrm(3, dst, s2))
+  }
   fn fpRound(a: X64Asm, dst: int, src: int, mode: int) {
     if a.useAvx {
       vex3(a, dst, 0, src, 3, 0, dst, 1); b3(a, 0x0B, modrm(3, dst, src), mode)
@@ -1978,6 +1986,33 @@ impl {
               dr = plan.regOf(iv)
               dst = dr >= 0 ? dr : X14
               fpCvtsi2sd64(a, dst, ar)
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            41 => { // SOP_FMADD (aux 0: a*b + c; aux 1: c - a*b -> FMA3 on AVX2, fmul+fadd/fsub on SSE2/AVX1!)
+              dr = plan.regOf(iv)
+              dst = dr >= 0 ? dr : X15
+              isSub = aux != 0
+              if a.avxLevel >= 2 {
+                ar = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+                br = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+                cr = loadFpVal(a, plan, csrCnt, m.operands[ob + 2], X15)
+                if dst == cr {
+                  fpFma231(a, isSub, dst, ar, br)
+                } else if dst == ar {
+                  fpFma213(a, isSub, dst, br, cr)
+                } else if dst == br {
+                  fpFma213(a, isSub, dst, ar, cr)
+                } else {
+                  fpMovrr(a, dst, cr)
+                  fpFma231(a, isSub, dst, ar, br)
+                }
+              } else {
+                ar = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+                br = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+                fpBin3(a, 0x59, X13, ar, br)
+                cr = loadFpVal(a, plan, csrCnt, m.operands[ob + 2], X14)
+                fpBin3(a, isSub ? 0x5C : 0x58, dst, cr, X13)
+              }
               if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
             }
             _ => {

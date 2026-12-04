@@ -99,7 +99,7 @@ interface {
   const TY_FUNC: int = 13
 
   /// Flat DOD AST slab + Type Sidecar produced by parse().
-  struct AstPool {
+  object AstPool {
     kind: u32[]
     a: u32[]
     b: u32[]
@@ -771,11 +771,11 @@ impl {
       33 => 4                 // |
       34 => 5                 // ^
       32 => 6                 // &
-      43 | 44 | 45 | 46 => 7  // == != === !==
-      47 | 48 | 49 | 50 | 93 | 94 => 8 // < <= > >= in instanceof
-      36 | 37 | 38 => 9       // << >> >>>
-      24 | 25 => 10           // + -
-      26 | 27 | 28 => 11      // * / %
+      43, 44, 45, 46 => 7  // == != === !==
+      47, 48, 49, 50, 93, 94 => 8 // < <= > >= in instanceof
+      36, 37, 38 => 9       // << >> >>>
+      24, 25 => 10           // + -
+      26, 27, 28 => 11      // * / %
       29 => 12                // ** (right-associative)
       _ => 0
     }

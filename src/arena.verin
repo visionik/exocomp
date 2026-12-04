@@ -74,7 +74,7 @@ interface {
   const ROM_OBJ_ERROR_PROTO: int = 3
 
   /// Bounded per-isolate heap arena with flat typed slabs and mark-sweep GC.
-  struct Arena {
+  object Arena {
     // Memory cap accounting
     memBytes: int
     memPeak: int

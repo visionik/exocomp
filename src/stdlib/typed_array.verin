@@ -20,7 +20,7 @@ interface {
   pure fn elemBytes(kind: int): int
 
   /// Flat byte-buffer slab backing ArrayBuffers and TypedArray/DataView views.
-  struct BufferSlab {
+  object BufferSlab {
     rawBytes: u8[]
     bufOff: u32[]
     bufLen: u32[]

@@ -993,7 +993,7 @@ impl {
           if base != dst { emitABC(ctx, bytecode.OP_MOV, dst, base, 0, ln) }
         }
       }
-      49 | 50 => { // NK_FUNC_EXPR / NK_ARROW_FN
+      49, 50 => { // NK_FUNC_EXPR / NK_ARROW_FN
         fid = ctx.sc.nodeFnId[nodeId]
         emitABx(ctx, bytecode.OP_NEW_CLOSURE, dst, fid, ln)
       }
@@ -1372,7 +1372,7 @@ impl {
           emitStmt(ctx, ctx.ast.children[a + i])
         }
       }
-      3 | 19 => {} // NK_EMPTY / NK_FUNC_DECL (already hoisted)
+      3, 19 => {} // NK_EMPTY / NK_FUNC_DECL (already hoisted)
       4 => { // NK_EXPR_STMT
         emitExprVoid(ctx, a)
       }
@@ -1522,7 +1522,7 @@ impl {
         ctx.st[ST_LOOP_DEPTH] = ld
         ctx.st[ST_REG_TOP] = savedTop
       }
-      10 | 11 => { // NK_FOR_OF / NK_FOR_IN
+      10, 11 => { // NK_FOR_OF / NK_FOR_IN
         isForIn = k == parser.NK_FOR_IN
         iterSrcR = allocReg(ctx)
         iterR = allocReg(ctx)

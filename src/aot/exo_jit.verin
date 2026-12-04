@@ -23,7 +23,7 @@ interface {
   const ARCH_X64_AVX2: int = 4
 
   /// Light-OOP compiled `EXOJ` native binary container.
-  struct ExojModule {
+  object ExojModule {
     readonly ok: bool
     readonly err: str
     readonly arch: int
@@ -45,8 +45,12 @@ interface {
   pure fn fnv1aHash(buf: u8[], start: int, end: int): int
   /// Compile AST directly into an `ExojModule` native binary container for `arch`.
   pure fn compileModuleExojRaw(ast: parser.AstPool, arch: int, maxMemBytes: int): ExojModule
+  /// Compile AST into an `ExojModule` with explicit strict IEEE-754 math control.
+  pure fn compileModuleExojRawOpts(ast: parser.AstPool, arch: int, maxMemBytes: int, strictMath: bool): ExojModule
   /// Compile AST into a compact JSON envelope containing hex-encoded `EXOJ` machine code.
   pure fn compileModuleExoj(ast: parser.AstPool, arch: int, maxMemBytes: int): str
+  /// Compile AST into a compact JSON envelope with explicit strict IEEE-754 math control.
+  pure fn compileModuleExojOpts(ast: parser.AstPool, arch: int, maxMemBytes: int, strictMath: bool): str
 }
 
 impl {
@@ -128,6 +132,10 @@ impl {
   }
 
   fn compileModuleExojRaw {
+    return compileModuleExojRawOpts(ast, arch, maxMemBytes, false)
+  }
+
+  fn compileModuleExojRawOpts {
     raw = exo_ir.compileModuleRaw(ast)
     if !raw.hasMain || raw.bin.len == 0 {
       return ExojModule {
@@ -135,7 +143,7 @@ impl {
         codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[]
       }
     }
-    ssa = exo_ssa.buildFromExo1(raw.bin, maxMemBytes)
+    ssa = exo_ssa.buildFromExo1WithOpts(raw.bin, maxMemBytes, strictMath)
     if !ssa.ok {
       return ExojModule {
         ok: false, err: ssa.err, arch: arch, entryOffset: 0,
@@ -179,7 +187,11 @@ impl {
   }
 
   fn compileModuleExoj {
-    mod = compileModuleExojRaw(ast, arch, maxMemBytes)
+    return compileModuleExojOpts(ast, arch, maxMemBytes, false)
+  }
+
+  fn compileModuleExojOpts {
+    mod = compileModuleExojRawOpts(ast, arch, maxMemBytes, strictMath)
     if !mod.ok {
       return "{\"ok\":false,\"error\":" + builtins.jsonQuote(mod.err) + "}"
     }

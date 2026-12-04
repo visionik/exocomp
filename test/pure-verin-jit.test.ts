@@ -266,6 +266,18 @@ test("Standalone Pure-C11 `native/jit/exocomp-native` (zero C++, zero TPDE): aut
   const rSec = JSON.parse(secOut);
   assert.equal(rSec.status, "rejected");
   assert.equal(rSec.kind, "ForbiddenConstruct");
+
+  // --strict-math disables FMA contraction & coupled-FMA substitution for strict per-op IEEE-754 rounding
+  const physCode = WORKLOADS.find((w) => w.name === "sroaPhysics100K")!.code;
+  const rFma = JSON.parse(execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", physCode, "--mode", "jit-avx2"], { encoding: "utf8" }));
+  const rStrict = JSON.parse(execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", physCode, "--mode", "jit-avx2", "--strict-math"], { encoding: "utf8" }));
+  assert.equal(rFma.status, "completed");
+  assert.equal(rStrict.status, "completed");
+  assert.equal(rFma.fuelUsed, 100001);
+  assert.equal(rStrict.fuelUsed, 100001);
+  assert.ok(approxEqual(rFma.value, runV8(physCode), 1e-11));
+  assert.ok(approxEqual(rStrict.value, runV8(physCode), 1e-12));
+  assert.notEqual(rFma.mappedBytes, rStrict.mappedBytes, "--strict-math should emit distinct non-FMA code");
 });
 
 test("Pure-Verin JIT Compound State Machine (`exo_jit_pipeline.verin`): verified 10-state lifecycle & safety invariants", () => {

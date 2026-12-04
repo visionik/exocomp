@@ -91,12 +91,15 @@ static char *read_file_text(const char *path, size_t *outLen) {
 }
 
 static int run_eval(VerinMachine *m, const char *src, size_t srcLen,
-                    const char *mode, int iters, int warmup,
+                    const char *mode, bool strictMath, int iters, int warmup,
                     int64_t fuel, uint32_t maxMem, uint32_t maxDepth) {
   VerinRtHeader *hdr = (VerinRtHeader *)m;
 
   if (strcmp(mode, "dyn") != 0) {
-    const char *tgt = pick_exoj_target(mode);
+    char tgtBuf[64];
+    const char *baseTgt = pick_exoj_target(mode);
+    snprintf(tgtBuf, sizeof(tgtBuf), "%s%s", baseTgt, strictMath ? "-strict" : "");
+    const char *tgt = tgtBuf;
     verin_rt_reset_step(hdr);
     double t0 = now_sec();
     VerinVal vSrc = verin_str_lit(hdr, src, (uint32_t)srcLen);
@@ -171,6 +174,7 @@ int main(int argc, char **argv) {
   const char *mode = "auto";
   const char *inlineCode = NULL;
   const char *filePath = NULL;
+  bool strictMath = false;
   int iters = 1;
   int warmup = 0;
   int64_t fuel = 100000000LL;
@@ -184,6 +188,7 @@ int main(int argc, char **argv) {
   }
   for (; i < argc; ++i) {
     if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
+    else if (strcmp(argv[i], "--strict-math") == 0) strictMath = true;
     else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) inlineCode = argv[++i];
     else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) { iters = atoi(argv[++i]); if (iters < 1) iters = 1; }
     else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) { warmup = atoi(argv[++i]); if (warmup < 0) warmup = 0; }
@@ -207,7 +212,7 @@ int main(int argc, char **argv) {
     }
     src = ownedSrc;
   } else {
-    fputs("Usage: exocomp-native [eval|check|inspect] <file.ts|-e 'code'> [--mode auto|dyn|jit|jit-sse2|jit-avx]\n", stderr);
+    fputs("Usage: exocomp-native [eval|check|inspect] <file.ts|-e 'code'> [--mode auto|dyn|jit|jit-sse2|jit-avx|jit-avx2] [--strict-math]\n", stderr);
     return 2;
   }
 
@@ -231,7 +236,7 @@ int main(int argc, char **argv) {
     fputc('\n', stdout);
     verin_rt_reset_step(hdr);
   } else {
-    rc = run_eval(m, src, srcLen, mode, iters, warmup, fuel, maxMem, maxDepth);
+    rc = run_eval(m, src, srcLen, mode, strictMath, iters, warmup, fuel, maxMem, maxDepth);
   }
 
   exocomp_machine_free(m);
