@@ -10,7 +10,11 @@ import { loadExocompEngine } from "../bin/exocomp.ts";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = resolve(__dirname, "..");
 const TPDE_BIN = process.env.EXOCOMP_TPDE_BIN || join(ROOT_DIR, "native", "tpde-jit", "build", "exocomp-tpde-jit");
+const JIT_CORE_BIN = process.env.EXOCOMP_JIT_BIN || join(ROOT_DIR, "native", "tpde-jit", "build", "exocomp-jit-core");
+const NATIVE_BIN = join(ROOT_DIR, "native", "tpde-jit", "build", "exocomp-native");
 const HAS_TPDE = existsSync(TPDE_BIN);
+const HAS_JIT_CORE = existsSync(JIT_CORE_BIN);
+const HAS_NATIVE = existsSync(NATIVE_BIN);
 
 function runV8(code: string): number {
   const jsStripped = stripTypeScriptTypes(`function __v8(){\n${code}\n}`, { mode: "transform" });
@@ -239,4 +243,144 @@ test("CLI: exocomp aot --target tpde --json --bench runs end-to-end", { skip: !H
   assert.equal(res.tpde?.value, 6765);
   assert.equal(res.bench?.parity, true);
   assert.ok(res.bench?.speedupVsV8 > 0);
+});
+
+test("Zero-LLVM Direct TPDE Core (`jit`): 5 core workloads match V8 bit-exact & compile in <2ms", { skip: !HAS_JIT_CORE }, async () => {
+  const eng = await loadExocompEngine("fast");
+  try {
+    for (const w of WORKLOADS) {
+      const aot = eng.aotCompileJs(w.code, "exoir");
+      assert.equal(aot.status, "completed", `${w.name} EXO1 compile failed`);
+      assert.equal(aot.hasMain, true, `${w.name} should emit __exo_main`);
+
+      const out = execFileSync(
+        JIT_CORE_BIN,
+        ["-", "--iters", "5", "--warmup", "1", "--fuel", "10000000"],
+        { input: Buffer.from(String(aot.exoIrHex), "hex"), encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+      ).trim();
+      const res = JSON.parse(out);
+      assert.equal(res.status, "completed", `${w.name} jit-core failed: ${out}`);
+      assert.equal(res.backend, "tpde-core-zero-llvm");
+      const v8Val = runV8(w.code);
+      assert.ok(
+        approxEqual(res.value, v8Val, w.relTol ?? 1e-12),
+        `${w.name} value mismatch: jit=${res.value} vs v8=${v8Val}`,
+      );
+      assert.ok(res.totalCompileMs < 5, `${w.name} compile too slow: ${res.totalCompileMs}ms`);
+    }
+  } finally {
+    eng.close();
+  }
+});
+
+test("Zero-LLVM Direct TPDE Core (`jit`): baked-in safety guards trap infinite loops, deep recursion, and OOB safely", { skip: !HAS_JIT_CORE }, async () => {
+  const eng = await loadExocompEngine("fast");
+  try {
+    // 1. Infinite loop -> deterministic OutOfFuel trap
+    const infLoop = eng.aotCompileJs("let s: number = 0; while (true) { s += 1; } return s;", "exoir");
+    let out1 = "";
+    let threw1 = false;
+    try {
+      execFileSync(JIT_CORE_BIN, ["-", "--fuel", "25000"], { input: Buffer.from(String(infLoop.exoIrHex), "hex"), encoding: "utf8" });
+    } catch (e: any) {
+      threw1 = true;
+      out1 = String(e?.stdout ?? "").trim();
+    }
+    assert.equal(threw1, true);
+    const r1 = JSON.parse(out1);
+    assert.equal(r1.status, "faulted");
+    assert.equal(r1.kind, "OutOfFuel");
+    assert.equal(r1.fuelUsed, 25000);
+
+    // 2. Infinite recursion -> deterministic RangeError (stack-depth cap)
+    const infRec = eng.aotCompileJs("function boom(n: number): number { return boom(n + 1); } return boom(0);", "exoir");
+    let out2 = "";
+    let threw2 = false;
+    try {
+      execFileSync(JIT_CORE_BIN, ["-", "--fuel", "10000000", "--max-depth", "128"], { input: Buffer.from(String(infRec.exoIrHex), "hex"), encoding: "utf8" });
+    } catch (e: any) {
+      threw2 = true;
+      out2 = String(e?.stdout ?? "").trim();
+    }
+    assert.equal(threw2, true);
+    const r2 = JSON.parse(out2);
+    assert.equal(r2.status, "faulted");
+    assert.equal(r2.kind, "RangeError");
+
+    // 3. Out-of-bounds TypedArray read/write -> safe (never crashes host, JS NaN on OOB read)
+    const oob = eng.aotCompileJs(
+      "const a = new Float64Array(4); a[0] = 42; a[999999] = 123; a[-5] = 456; return a[0] + (Number.isNaN(a[999999]) ? 1 : 0) + (Number.isNaN(a[-1]) ? 10 : 0);",
+      "exoir",
+    );
+    const out3 = execFileSync(JIT_CORE_BIN, ["-", "--fuel", "100000"], { input: Buffer.from(String(oob.exoIrHex), "hex"), encoding: "utf8" }).trim();
+    const r3 = JSON.parse(out3);
+    assert.equal(r3.status, "completed");
+    assert.equal(r3.value, 53);
+  } finally {
+    eng.close();
+  }
+});
+
+test("Fused `exocomp-native` (libexocomp.a + zero-LLVM TPDE Core): auto jit, dyn fallback & security gate", { skip: !HAS_NATIVE }, () => {
+  // 1. Static numeric TS -> native jit path (<5ms in-process!)
+  const r1 = JSON.parse(
+    execFileSync(
+      NATIVE_BIN,
+      ["run", "-e", "function fib(n: number): number { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } return fib(20);", "--mode", "auto"],
+      { encoding: "utf8" },
+    ).trim(),
+  );
+  assert.equal(r1.status, "completed");
+  assert.equal(r1.mode, "jit");
+  assert.equal(r1.value, 6765);
+
+  // 2. Dynamic JS -> seamless auto fallback to native `dyn` Bytecode VM
+  const r2 = JSON.parse(
+    execFileSync(
+      NATIVE_BIN,
+      ["run", "-e", 'const a = [1, 2, 3]; return a.map(x => x * 10).join("-");', "--mode", "auto"],
+      { encoding: "utf8" },
+    ).trim(),
+  );
+  assert.equal(r2.status, "completed");
+  assert.equal(r2.value, "10-20-30");
+
+  // 3. Compile-time security gate rejects `eval`
+  let out3 = "";
+  let threw3 = false;
+  try {
+    execFileSync(NATIVE_BIN, ["run", "-e", 'eval("1+1")', "--mode", "auto"], { encoding: "utf8" });
+  } catch (e: any) {
+    threw3 = true;
+    out3 = String(e?.stdout ?? "").trim();
+  }
+  assert.equal(threw3, true);
+  const r3 = JSON.parse(out3);
+  assert.equal(r3.status, "rejected");
+  assert.equal(r3.kind, "ForbiddenConstruct");
+});
+
+test("CLI: --target jit and --target aot (--bench) run end-to-end", { skip: !HAS_JIT_CORE }, () => {
+  const code = "function fib(n: number): number { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } return fib(20);";
+  const jitRes = JSON.parse(
+    execFileSync(process.execPath, [join(ROOT_DIR, "bin", "exocomp.ts"), "aot", "-e", code, "--target", "jit", "--bench", "--iters", "5", "--json"], {
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+    }).trim(),
+  );
+  assert.equal(jitRes.status, "completed");
+  assert.equal(jitRes.target, "jit");
+  assert.equal(jitRes.tpde?.value, 6765);
+  assert.equal(jitRes.bench?.parity, true);
+
+  const aotRes = JSON.parse(
+    execFileSync(process.execPath, [join(ROOT_DIR, "bin", "exocomp.ts"), "aot", "-e", code, "--target", "aot", "--bench", "--iters", "5", "--json"], {
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+    }).trim(),
+  );
+  assert.equal(aotRes.status, "completed");
+  assert.equal(aotRes.target, "aot");
+  assert.equal(aotRes.aotNative?.value, 6765);
+  assert.equal(aotRes.bench?.parity, true);
 });

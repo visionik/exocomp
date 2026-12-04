@@ -1,41 +1,42 @@
-# Exocomp TPDE-LLVM In-Memory Native JIT (`native/tpde-jit`)
+# Exocomp Native JIT & Standalone Runtime (`native/tpde-jit`)
 
-Optional host-side native JIT backend that consumes the **exact same LLVM IR (`.ll`)** emitted by Exocomp's Phase 5 AOT compiler (`src/aot/llvm_aot.verin`) and compiles + executes it in-process in **~0.06–0.25 ms** using [TPDE-LLVM](https://github.com/tpde2/tpde).
+Exocomp's 4-engine execution spectrum shares one Verin frontend (`caps: none`):
+- **`dyn`** — Full dynamic JS/TS Bytecode VM (`Proxy`, NFA `RegExp`, `async`/`await`, durable `.exoc` snapshots)
+- **`wasm`** — Zero-import portable WebAssembly 128-bit SIMD sandbox (strongest linear-memory isolation)
+- **`jit`** — **Zero-LLVM Direct TPDE Core JIT** (`EXO1` binary IR → Braun SSA → x86-64 / ARM64 machine code in ~`0.05–0.17 ms`, with baked-in fuel, stack-depth, and bounds guards)
+- **`aot`** — Full optimizing LLVM `-O3` AOT (`--target aot --run/--bench`, content-addressed cache in `.exocomp-cache/`)
 
-Core Exocomp (`libexocomp.a`, `exocomp.wasm`) stays 100% `caps: none` (`ambientSyscalls = 0`). TPDE is strictly an opt-in host-side accelerator.
+Core Exocomp (`libexocomp.a`, `exocomp.wasm`) stays 100% `caps: none` (`ambientSyscalls = 0`).
 
-## Supported Platforms
-- **Linux x86-64 (`x86_64-unknown-linux-gnu`)** — upstream TPDE `ElfMapper` (`mmap` RW → RX).
-- **Native macOS Apple Silicon (`arm64-apple-darwin`)** — minimal in-memory patch (`tpde-darwin-arm64.patch`) on TPDE's `ElfMapper` + `CompilerA64`:
-  - Reserves Apple platform register `x18` (`AsmReg::R18`).
-  - Accepts `triple.isOSDarwin()` in `LLVMCompilerArm64`.
-  - Uses `mmap(..., PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0)` with `pthread_jit_write_protect_np(0/1)` around code emission, relocation patching, and 16-byte AArch64 PLT veneer emission (`ldr x16, pc+8; br x16; .quad addr`), followed by `sys_icache_invalidate`.
-  - No Mach-O object emission or system linker required.
+## Binaries Built Here
 
-## Security & Safety Hardening
-- **Zero `dlsym` exposure:** Symbol resolution uses a strict 20-entry allowlist (`exp`, `exp2`, `log`, `log2`, `log10`, `sin`, `cos`, `tan`, `tanh`, `atan2`, `pow`, `floor`, `ceil`, `trunc`, `round`, `fmod`, `memset`, `memcpy`, `exo_tpde_fmin_ieee`, `exo_tpde_fmax_ieee`). Any external call outside this allowlist fails at compile time.
-- **Bounded scratch arena (`--max-mem`, default 8 MiB):** Stack array `alloca [N x T]` larger than 4 KiB are automatically lowered into a bounded, 16-byte-aligned scratch buffer (preventing macOS Apple Silicon's 16 KiB `___chkstk_darwin` guard-page SIGSEGV and enforcing memory limits).
-- **IEEE-754-2019 exact min/max:** `@llvm.minimum.f64` / `@llvm.maximum.f64` are lowered to exact IEEE-754-2019 helpers (preserving NaN propagation and `-0.0` / `+0.0` ordering).
+| Binary | Build Script | Deps | Size | Role |
+| --- | --- | --- | ---: | --- |
+| `exocomp-jit-core` | `npm run build:jit` (`build-core.sh`) | **Zero LLVM**, libc/libm only | ~`221 KB` (macOS ARM64) / ~`2.2 MB` (Linux x64) | Standalone Zero-LLVM `EXO1` → native JIT |
+| `exocomp-native` | `npm run build:native` (`build-native.sh`) | **Zero Node, Zero LLVM**, fuses `libexocomp.a` + TPDE Core | ~`5.5 MB` | Single native CLI/daemon (`auto\|dyn\|jit`, **~6 ms OS cold start**, **<1 ms in-process cold 1-shot**) |
+| `exocomp-tpde-jit` | `npm run build:tpde` (`build.sh`) | LLVM 22 (`libLLVM`) | ~`6.8 MB` | Optional LLVM IR (`.ll`) → TPDE-LLVM runner (`--target tpde`) |
 
-## Build
-
-Requires LLVM 22 development headers (`llvm-22-dev` on Ubuntu/Debian or `brew install llvm@22` on macOS) and Python 3.10+.
-
-```bash
-npm run build:tpde
-```
-
-This clones `.cache/tpde`, applies `tpde-darwin-arm64.patch`, builds `tpde-encodegen`, and links `native/tpde-jit/build/exocomp-tpde-jit` (~6.8 MB, no CMake required).
+## Baked-In Safety (`exocomp-jit-core` & `exocomp-native`)
+- **Zero `libLLVM` C++ parser attack surface** (~5K-LOC TPDE core only).
+- **Zero `dlsym` exposure:** integer-indexed 21-entry math/memory helper table (`exo_h_*`).
+- **Deterministic fuel checks** on every call prologue and loop backedge (`OutOfFuel` trap).
+- **Hard recursion depth guard** on every call prologue (`RangeError` trap, `--max-depth`).
+- **Explicit unsigned bounds checks** on every TypedArray load/store inside a bounded `--max-mem` scratch arena (zero raw host pointers in `EXO1` IR).
+- **Native Apple Silicon macOS (`arm64-apple-darwin`)** via `tpde-darwin-arm64.patch`: reserves `x18`, uses `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` + 16-byte AArch64 PLT veneers (no Mach-O linker required).
 
 ## Usage
 
-Via the Exocomp CLI:
 ```bash
-node bin/exocomp.ts aot -e 'function fib(n: number): number { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } return fib(26);' --target tpde --bench
-```
+# Build zero-LLVM JIT core (~2s, no LLVM needed!)
+npm run build:jit
 
-Direct persistent `--stdio` session (sub-millisecond per-module JIT):
-```
-RUN <entry> <iters> <warmup> <mem2reg:0|1> <irByteLen>\n<llvm-ir-bytes>
-QUIT
+# Build single fused native binary (libexocomp.a + zero-LLVM TPDE Core)
+npm run build:native
+
+# Run directly with ~6ms OS cold start (auto routes static TS -> jit, dynamic JS -> dyn)
+./native/tpde-jit/build/exocomp-native run -e 'function fib(n: number): number { return n <= 1 ? n : fib(n-1) + fib(n-2); } return fib(26);'
+
+# Compare via CLI across all backends
+node bin/exocomp.ts aot -e 'function fib(n: number): number { return n <= 1 ? n : fib(n-1) + fib(n-2); } return fib(26);' --target jit --bench
+node bin/exocomp.ts aot -e 'function fib(n: number): number { return n <= 1 ? n : fib(n-1) + fib(n-2); } return fib(26);' --target aot --bench
 ```
