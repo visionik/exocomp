@@ -19,6 +19,7 @@
     "test:corpus": "node --test test/corpus.test.ts",
     "bench": "node experiments/bench.ts",
     "build:dist": "node scripts/build-dist.ts",
+    "build:tpde": "bash native/tpde-jit/build.sh",
     "exocomp:doctor": "node bin/exocomp.ts doctor",
     "exocomp:examples": "node examples/agent-code-mode.ts && node examples/simd-vector-search.ts",
     "accretive:check": "node /home/visionik/projects/deftco/accretive/dist/cli.js check ./experiments/accretive.ts --src ./src --base main",

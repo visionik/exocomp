@@ -213,13 +213,26 @@ impl {
       return res
     }
     if k == parser.NK_COND {
+      tmpP = reg(nextId(st))
+      sb.push("  "); sb.push(tmpP); sb.push(" = alloca double\n")
       condV = emitExpr(ast, tbl, plan, a, sb, st, usedMath)
       cBit = reg(nextId(st))
       sb.push("  "); sb.push(cBit); sb.push(" = fcmp one double "); sb.push(condV); sb.push(", 0.000000e+00\n")
+      lblT = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblE = "L" + builtins.formatNum(nextId(st) + 0.0)
+      lblD = "L" + builtins.formatNum(nextId(st) + 0.0)
+      sb.push("  br i1 "); sb.push(cBit); sb.push(", label %"); sb.push(lblT); sb.push(", label %"); sb.push(lblE); sb.push("\n")
+      sb.push(lblT); sb.push(":\n")
       tV = emitExpr(ast, tbl, plan, b, sb, st, usedMath)
+      sb.push("  store double "); sb.push(tV); sb.push(", ptr "); sb.push(tmpP); sb.push("\n")
+      sb.push("  br label %"); sb.push(lblD); sb.push("\n")
+      sb.push(lblE); sb.push(":\n")
       eV = emitExpr(ast, tbl, plan, c, sb, st, usedMath)
+      sb.push("  store double "); sb.push(eV); sb.push(", ptr "); sb.push(tmpP); sb.push("\n")
+      sb.push("  br label %"); sb.push(lblD); sb.push("\n")
+      sb.push(lblD); sb.push(":\n")
       res = reg(nextId(st))
-      sb.push("  "); sb.push(res); sb.push(" = select i1 "); sb.push(cBit); sb.push(", double "); sb.push(tV); sb.push(", double "); sb.push(eV); sb.push("\n")
+      sb.push("  "); sb.push(res); sb.push(" = load double, ptr "); sb.push(tmpP); sb.push("\n")
       return res
     }
     if (k == parser.NK_LOGICAL) {

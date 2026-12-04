@@ -221,7 +221,7 @@ Options:
   --force             Overwrite existing starter files on 'init'
   --filter <substr>   Run only matching filenames in 'test'
   --fail-fast         Stop on first failure in 'test'
-  --target wasm|llvm  AOT output target for 'aot' command (default: wasm)
+  --target wasm|llvm|tpde  AOT output target for 'aot' command (default: wasm)
   --bench             Run Tier 0 VM vs Tier 1 WASM AOT vs V8 speedup benchmark on 'aot'
   --results <json>    JSON array of host tool results for 'snapshot' / 'resume'
   --port <n>          HTTP port for 'serve' (default: 8787; 0 for ephemeral)
@@ -1453,11 +1453,13 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
           ? readFileSync(resolve(args[1]), "utf8")
           : null;
     if (code == null) {
-      console.error("Error: missing file or -e '<code>'. Usage: exocomp aot <file.ts|-e 'code'> [--target wasm|llvm] [--out path]");
+      console.error("Error: missing file or -e '<code>'. Usage: exocomp aot <file.ts|-e 'code'> [--target wasm|llvm|tpde] [--out path]");
       process.exit(2);
     }
     const tgtIdx = args.indexOf("--target");
-    const target: "wasm" | "llvm" = tgtIdx >= 0 && args[tgtIdx + 1] === "llvm" ? "llvm" : "wasm";
+    const rawTarget = tgtIdx >= 0 ? args[tgtIdx + 1] : "wasm";
+    const target: "wasm" | "llvm" | "tpde" =
+      rawTarget === "llvm" ? "llvm" : rawTarget === "tpde" ? "tpde" : "wasm";
     const outIdx = args.indexOf("--out");
     const outPath = outIdx >= 0 && outIdx + 1 < args.length ? resolve(args[outIdx + 1]) : null;
     const doBench = args.includes("--bench");
@@ -1465,7 +1467,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
 
     const eng = await loadExocompEngine(mode);
     const t0 = performance.now();
-    const res = eng.aotCompileJs(code, target);
+    const res = eng.aotCompileJs(code, target === "tpde" ? "llvm" : target);
     const dt = performance.now() - t0;
 
     if (res.status === "completed" && outPath) {
@@ -1476,8 +1478,96 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       }
     }
 
+    let tpdeReport: any = undefined;
     let benchReport: any = undefined;
-    if (doBench && res.status === "completed" && target === "wasm" && res.hasMain && typeof res.wasmHex === "string") {
+    if (target === "tpde" && res.status === "completed") {
+      if (!res.hasMain) {
+        eng.close();
+        const errPayload = {
+          status: "rejected",
+          kind: "TpdeNoEntry",
+          message: "No __exo_main entry emitted for TPDE JIT execution",
+          hint: "Ensure the script has top-level numeric code or exported functions eligible for Phase 5 AOT.",
+          elapsedMs: Number(dt.toFixed(3)),
+        };
+        if (jsonOut) console.log(JSON.stringify(errPayload));
+        else console.error(`Error: ${errPayload.message} (${errPayload.hint})`);
+        process.exit(1);
+      }
+      const tpdeBin = process.env.EXOCOMP_TPDE_BIN || join(ROOT_DIR, "native", "tpde-jit", "build", "exocomp-tpde-jit");
+      if (!existsSync(tpdeBin)) {
+        eng.close();
+        const errPayload = {
+          status: "faulted",
+          kind: "TpdeNotBuilt",
+          message: `TPDE JIT host binary not found at ${tpdeBin}`,
+          hint: "Build it once with: npm run build:tpde",
+          elapsedMs: Number(dt.toFixed(3)),
+        };
+        if (jsonOut) console.log(JSON.stringify(errPayload));
+        else console.error(`Error: ${errPayload.message}\nHint: ${errPayload.hint}`);
+        process.exit(1);
+      }
+      const tpdeIters = doBench ? benchIters : parseFlagNum(args, "--iters", 1);
+      const tpdeWarmup = doBench ? Math.min(5, Math.max(1, Math.floor(tpdeIters / 4))) : 0;
+      const tpdeMem = Math.max(maxMem, 1024 * 1024);
+      let rawOut = "";
+      try {
+        rawOut = execFileSync(
+          tpdeBin,
+          ["-", "--entry", "exo_aot___exo_main", "--iters", String(tpdeIters), "--warmup", String(tpdeWarmup), "--max-mem", String(tpdeMem)],
+          { input: String(res.llvmIr ?? ""), encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+        ).trim();
+      } catch (err: any) {
+        rawOut = String(err?.stdout ?? "").trim();
+        if (!rawOut) {
+          eng.close();
+          const errPayload = {
+            status: "faulted",
+            kind: "TpdeExecError",
+            message: String(err?.stderr || err?.message || err),
+            elapsedMs: Number(dt.toFixed(3)),
+          };
+          if (jsonOut) console.log(JSON.stringify(errPayload));
+          else console.error(`TPDE error: ${errPayload.message}`);
+          process.exit(1);
+        }
+      }
+      tpdeReport = JSON.parse(rawOut);
+      if (tpdeReport.status !== "completed") {
+        eng.close();
+        const errPayload = {
+          status: "faulted",
+          kind: "TpdeCompileError",
+          stage: tpdeReport.stage,
+          message: tpdeReport.error || "TPDE JIT compilation failed",
+          tpde: tpdeReport,
+          elapsedMs: Number(dt.toFixed(3)),
+        };
+        if (jsonOut) console.log(JSON.stringify(errPayload));
+        else console.error(`TPDE ${tpdeReport.stage ?? "error"}: ${errPayload.message}`);
+        process.exit(1);
+      }
+      if (doBench) {
+        const jsStripped = stripTypeScriptTypes(`function __v8(){\n${code}\n}`, { mode: "transform" });
+        const v8Fn = new Function(`${jsStripped}\nreturn __v8;`)() as () => unknown;
+        const v8Val = v8Fn();
+        for (let i = 0; i < 10; i++) v8Fn();
+        const v8Reps = Math.max(benchIters, 20);
+        const tV80 = performance.now();
+        for (let i = 0; i < v8Reps; i++) v8Fn();
+        const v8Us = ((performance.now() - tV80) * 1000) / v8Reps;
+        const tpdeUs = Number(tpdeReport.runUs ?? 0);
+        benchReport = {
+          value: tpdeReport.value,
+          parity: v8Val === tpdeReport.value || (typeof v8Val === "number" && typeof tpdeReport.value === "number" && Math.abs(v8Val - tpdeReport.value) <= 1e-12 * Math.max(1, Math.abs(v8Val))),
+          tpdeCompileMs: tpdeReport.tpdeCompileMs,
+          tpdeRunUs: tpdeUs,
+          v8Us: Number(v8Us.toFixed(3)),
+          speedupVsV8: Number((v8Us / Math.max(tpdeUs, 0.001)).toFixed(2)),
+        };
+      }
+    } else if (doBench && res.status === "completed" && target === "wasm" && res.hasMain && typeof res.wasmHex === "string") {
       const wasmBuf = Buffer.from(res.wasmHex, "hex");
       const { instance } = await WebAssembly.instantiate(wasmBuf);
       const mainFn = (instance.exports as Record<string, () => number>).__exo_main;
@@ -1520,18 +1610,38 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     eng.close();
 
     if (jsonOut) {
-      console.log(JSON.stringify({ ...res, elapsedMs: Number(dt.toFixed(3)), outPath, ...(benchReport ? { bench: benchReport } : {}) }));
+      console.log(
+        JSON.stringify({
+          ...res,
+          target,
+          elapsedMs: Number(dt.toFixed(3)),
+          outPath,
+          ...(tpdeReport ? { tpde: tpdeReport } : {}),
+          ...(benchReport ? { bench: benchReport } : {}),
+        }),
+      );
     } else if (res.status === "completed") {
       const expNames = (res.exported ?? []).map((e: any) => (e.simd ? `${e.name}[SIMD]` : e.name)).join(", ") || "none";
       const skipCount = (res.skipped ?? []).length;
-      const sizeStr = target === "wasm" ? `${res.wasmBytes}B .wasm` : `${String(res.llvmIr ?? "").length}B .ll`;
-      console.log(
-        `AOT (${target}) · ${sizeStr} · exported=[${expNames}] · main=${res.hasMain ? "yes" : "no"} · fallback=${skipCount} · ${dt.toFixed(2)}ms${outPath ? ` · wrote ${outPath}` : ""}`,
-      );
-      if (benchReport) {
+      if (target === "tpde" && tpdeReport) {
         console.log(
-          `  BENCH: value=${benchReport.value} · parity=${benchReport.parity ? "OK" : "DIFF"} · Tier0=${benchReport.tier0Ms}ms · Tier1=${benchReport.tier1Ms}ms (${benchReport.speedupVsTier0}x vs Tier0) · V8=${benchReport.v8Ms}ms (${benchReport.speedupVsV8}x vs V8)`,
+          `AOT (tpde) · ${tpdeReport.arch}/${tpdeReport.os} · value=${tpdeReport.value} · tpdeCompile=${tpdeReport.tpdeCompileMs}ms (total=${tpdeReport.totalCompileMs}ms) · run=${tpdeReport.runUs}us · mapped=${tpdeReport.mappedBytes}B · scratch=${tpdeReport.scratchBytesUsed}B${outPath ? ` · wrote ${outPath}` : ""}`,
         );
+        if (benchReport) {
+          console.log(
+            `  BENCH: value=${benchReport.value} · parity=${benchReport.parity ? "OK" : "DIFF"} · TPDE=${benchReport.tpdeRunUs}us · V8=${benchReport.v8Us}us (${benchReport.speedupVsV8}x vs V8)`,
+          );
+        }
+      } else {
+        const sizeStr = target === "wasm" ? `${res.wasmBytes}B .wasm` : `${String(res.llvmIr ?? "").length}B .ll`;
+        console.log(
+          `AOT (${target}) · ${sizeStr} · exported=[${expNames}] · main=${res.hasMain ? "yes" : "no"} · fallback=${skipCount} · ${dt.toFixed(2)}ms${outPath ? ` · wrote ${outPath}` : ""}`,
+        );
+        if (benchReport) {
+          console.log(
+            `  BENCH: value=${benchReport.value} · parity=${benchReport.parity ? "OK" : "DIFF"} · Tier0=${benchReport.tier0Ms}ms · Tier1=${benchReport.tier1Ms}ms (${benchReport.speedupVsTier0}x vs Tier0) · V8=${benchReport.v8Ms}ms (${benchReport.speedupVsV8}x vs V8)`,
+          );
+        }
       }
       for (const s of res.skipped ?? []) {
         console.log(`  fallback ${s.name}: ${s.reason}`);
@@ -2798,7 +2908,7 @@ _exocomp_completions() {
       return 0
       ;;
     --target)
-      COMPREPLY=( $(compgen -W "wasm llvm" -- "\${cur}") )
+      COMPREPLY=( $(compgen -W "wasm llvm tpde" -- "\${cur}") )
       return 0
       ;;
   esac
@@ -2843,7 +2953,7 @@ _exocomp() {
     '--force[Overwrite existing starter files]'
     '--filter[Run only matching filenames in test]:pattern:'
     '--fail-fast[Stop on first failure in test]'
-    '--target[AOT output target]:target:(wasm llvm)'
+    '--target[AOT output target]:target:(wasm llvm tpde)'
     '--bench[Run Tier 0 vs Tier 1 AOT benchmark]'
     '--results[JSON array of host tool results]:json:'
     '--port[HTTP port for serve]:port:'
@@ -2879,7 +2989,7 @@ compdef _exocomp exocomp`);
         ...subcommands.map((c) => `complete -c exocomp -n "__fish_use_subcommand" -a "${c}"`),
         `complete -c exocomp -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"`,
         `complete -c exocomp -l engine -xa "fast safe"`,
-        `complete -c exocomp -l target -xa "wasm llvm"`,
+        `complete -c exocomp -l target -xa "wasm llvm tpde"`,
         `complete -c exocomp -l fuel -r -d "Deterministic fuel budget"`,
         `complete -c exocomp -l max-mem -r -d "Hard isolate memory cap in bytes"`,
         `complete -c exocomp -l iters -r -d "Benchmark iterations"`,

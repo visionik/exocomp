@@ -1,0 +1,148 @@
+diff --git a/tpde-llvm/src/arm64/LLVMCompilerArm64.cpp b/tpde-llvm/src/arm64/LLVMCompilerArm64.cpp
+index 20e0cc2..610f2ac 100644
+--- a/tpde-llvm/src/arm64/LLVMCompilerArm64.cpp
++++ b/tpde-llvm/src/arm64/LLVMCompilerArm64.cpp
+@@ -619,7 +619,7 @@ bool LLVMCompilerArm64::handle_intrin(const llvm::IntrinsicInst *inst) {
+ }
+ 
+ std::unique_ptr<LLVMCompiler> create_compiler(const llvm::Triple &triple) {
+-  if (!triple.isOSBinFormatELF()) {
++  if (!triple.isOSBinFormatELF() && !triple.isOSDarwin()) {
+     return nullptr;
+   }
+ 
+diff --git a/tpde/include/tpde/arm64/CompilerA64.hpp b/tpde/include/tpde/arm64/CompilerA64.hpp
+index 1b8ff10..81e57ed 100644
+--- a/tpde/include/tpde/arm64/CompilerA64.hpp
++++ b/tpde/include/tpde/arm64/CompilerA64.hpp
+@@ -162,9 +162,15 @@ constexpr static u64 create_bitmask(const std::array<AsmReg, N> regs) {
+ class CCAssignerAAPCS : public CCAssigner {
+   static constexpr CCInfo Info{
+       // we reserve SP,FP,R16 and R17 for our special use cases
++      // On Apple Silicon (Darwin ARM64), x18 is the reserved platform register.
+       .allocatable_regs =
+           0xFFFF'FFFF'FFFF'FFFF &
+-          ~create_bitmask({AsmReg::SP, AsmReg::FP, AsmReg::R16, AsmReg::R17}),
++          ~create_bitmask({
++              AsmReg::SP, AsmReg::FP, AsmReg::R16, AsmReg::R17
++#if defined(__APPLE__)
++              , AsmReg::R18
++#endif
++          }),
+       // callee-saved registers
+       .callee_saved_regs = create_bitmask({
+           AsmReg::R19,
+diff --git a/tpde/src/ElfMapper.cpp b/tpde/src/ElfMapper.cpp
+index e12f794..b8963d2 100644
+--- a/tpde/src/ElfMapper.cpp
++++ b/tpde/src/ElfMapper.cpp
+@@ -13,11 +13,16 @@
+ #include "tpde/util/SmallVector.hpp"
+ #include "tpde/util/misc.hpp"
+ 
+-#if defined(__unix__)
++#if defined(__unix__) || defined(__APPLE__)
+   #include <disarm64.h>
+   #include <fadec-enc2.h>
+   #include <sys/mman.h>
++  #if defined(__APPLE__)
++    #include <libkern/OSCacheControl.h>
++    #include <pthread.h>
++  #endif
+ 
++  #if !defined(__APPLE__)
+ extern "C" void __register_frame(void *);
+ extern "C" void __deregister_frame(void *);
+ 
+@@ -27,23 +32,32 @@ extern "C" void __unw_add_dynamic_eh_frame_section(uintptr_t)
+     __attribute__((weak));
+ extern "C" void __unw_remove_dynamic_eh_frame_section(uintptr_t)
+     __attribute__((weak));
++  #endif
+ 
+ namespace tpde::elf {
+ 
+ static void register_frame_wrapper(void *fdes) {
++  #if !defined(__APPLE__)
+   if (__unw_add_dynamic_eh_frame_section) {
+     __unw_add_dynamic_eh_frame_section(reinterpret_cast<uintptr_t>(fdes));
+   } else {
+     __register_frame(fdes);
+   }
++  #else
++  (void)fdes;
++  #endif
+ }
+ 
+ static void deregister_frame_wrapper(void *fdes) {
++  #if !defined(__APPLE__)
+   if (__unw_add_dynamic_eh_frame_section) {
+     __unw_remove_dynamic_eh_frame_section(reinterpret_cast<uintptr_t>(fdes));
+   } else {
+     __deregister_frame(fdes);
+   }
++  #else
++  (void)fdes;
++  #endif
+ }
+ 
+ enum class Arch {
+@@ -166,18 +180,30 @@ bool ElfMapper::map(AssemblerElf &assembler, SymbolResolver resolver) {
+   perm_boundaries.emplace_back(base_off, 0);
+ 
+   // Allocate memory
+-  mapped_size = base_off;
++  mapped_size = util::align_up(base_off, page_size);
++  #if defined(__APPLE__)
++  void *mmap_res = ::mmap(nullptr,
++                          mapped_size,
++                          PROT_READ | PROT_WRITE | PROT_EXEC,
++                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT,
++                          -1,
++                          0);
++  #else
+   void *mmap_res = ::mmap(nullptr,
+                           mapped_size,
+                           PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS,
+                           -1,
+                           0);
++  #endif
+   if (mmap_res == MAP_FAILED || !mmap_res) {
+     mapped_addr = nullptr;
+     return false;
+   }
+   mapped_addr = static_cast<u8 *>(mmap_res);
++  #if defined(__APPLE__)
++  ::pthread_jit_write_protect_np(0);
++  #endif
+ 
+   bool success = true;
+ 
+@@ -395,10 +421,18 @@ bool ElfMapper::map(AssemblerElf &assembler, SymbolResolver resolver) {
+   }
+ 
+   if (!success) {
++  #if defined(__APPLE__)
++    ::pthread_jit_write_protect_np(1);
++  #endif
+     reset();
+     return false;
+   }
+ 
++  #if defined(__APPLE__)
++  // Apple Silicon hardware W^X (APRR/SPRR) + instruction cache invalidation
++  ::pthread_jit_write_protect_np(1);
++  ::sys_icache_invalidate(mapped_addr, mapped_size);
++  #else
+   // Adjust permissions
+   assert(perm_boundaries.size() > 1);
+   for (size_t i = 0; i < perm_boundaries.size() - 1; ++i) {
+@@ -420,6 +454,7 @@ bool ElfMapper::map(AssemblerElf &assembler, SymbolResolver resolver) {
+       assembler.get_default_section(SectionKind::EHFrame));
+   registered_frame_off = eh_frame.addr;
+   register_frame_wrapper(mapped_addr + registered_frame_off);
++  #endif
+ 
+   return true;
+ }
