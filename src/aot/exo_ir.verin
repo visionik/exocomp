@@ -54,17 +54,22 @@ impl {
     instB: i32[]
     instC: i32[]
     extra: i32[]
-    // st[0] = curBb, st[1] = bbCount, st[2] = nextSlot, st[3] = bceIdxSl (-1 none), st[4] = bceMaxLen
+    // st[0] = curBb, st[1] = bbCount, st[2] = nextSlot, st[3] = bceIdxSl (-1 none), st[4] = bceMaxLen,
+    // st[5] = curFnIdx (-1 main), st[6] = selfInlineExpr (-1 none), st[7] = selfInlineDepth, st[8] = selfParamSlot (-1 none)
     st: i32[]
   }
 
   fn newFnBuf(initSlots: int): FnBuf {
-    st = i32[5]
+    st = i32[9]
     st[0] = 0
     st[1] = 1
     st[2] = initSlots
     st[3] = -1
     st[4] = 0
+    st[5] = -1
+    st[6] = -1
+    st[7] = 0
+    st[8] = -1
     return FnBuf {
       instBb: i32[](cap: 64),
       instOp: u8[](cap: 64),
@@ -169,7 +174,8 @@ impl {
     if k == parser.NK_IDENT {
       sl = guard.resolveVarSlot(ast, plan, a)
       if sl >= 0 {
-        return emitOp(fb, OP_LOCAL_GET, 0, sl, 0, 0, 0)
+        useSl = (sl == 0 && fb.st[8] >= 0) ? fb.st[8] : sl
+        return emitOp(fb, OP_LOCAL_GET, 0, useSl, 0, 0, 0)
       }
       ci = guard.resolveModConst(ast, tbl, a)
       if ci >= 0 {
@@ -476,6 +482,19 @@ impl {
         } else {
           argVals.push(emitExpr(ast, tbl, plan, fnMap, argN, fb))
         }
+      }
+      // 1-level recursive self-inlining for small 1-param pure ternary recursive functions (e.g. fib)!
+      if calleeIdx >= 0 && calleeIdx == fb.st[5] && c == 1 && fb.st[6] >= 0 && fb.st[7] < 1 {
+        argSlot = newSlot(fb)
+        emitOp(fb, OP_LOCAL_SET, 0, argSlot, argVals[0], 0, 0)
+        prevD = fb.st[7]
+        prevP = fb.st[8]
+        fb.st[7] = prevD + 1
+        fb.st[8] = argSlot
+        inlRes = emitExpr(ast, tbl, plan, fnMap, fb.st[6], fb)
+        fb.st[7] = prevD
+        fb.st[8] = prevP
+        return inlRes
       }
       exOff = fb.extra.len
       for i in 0..c { fb.extra.push(argVals[i]) }
@@ -826,6 +845,147 @@ impl {
     return true
   }
 
+  /// Return AST node count if `nodeId` is a pure straight-line statement/expression (no branches/loops/short-circuit), else -1.
+  pure fn straightLineCost(ast: parser.AstPool, nodeId: int): int {
+    if (nodeId == parser.NO_NODE) { return 0 }
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]; b = ast.b[nodeId]; c = ast.c[nodeId]
+    if k == parser.NK_IF || k == parser.NK_COND || k == parser.NK_LOGICAL || k == parser.NK_SWITCH ||
+       k == parser.NK_WHILE || k == parser.NK_DO_WHILE || k == parser.NK_FOR || k == parser.NK_FOR_OF {
+      return -1
+    }
+    if k == parser.NK_BLOCK {
+      tot = 0
+      for i in 0..b {
+        sc = straightLineCost(ast, ast.children[a + i])
+        if (sc < 0) { return -1 }
+        tot += sc
+        if (tot > 80) { return 81 }
+      }
+      return tot
+    }
+    if k == parser.NK_EXPR_STMT { return straightLineCost(ast, a) }
+    if k == parser.NK_VAR_DECL {
+      if (ast.d[nodeId] != parser.NO_NODE) { return -1 }
+      sc = straightLineCost(ast, c)
+      return sc < 0 ? -1 : (sc + 1)
+    }
+    if k == parser.NK_ASSIGN || k == parser.NK_BINARY {
+      if k == parser.NK_BINARY && (a == lexer.TK_AMPAMP || a == lexer.TK_PIPEPIPE) { return -1 }
+      s1 = straightLineCost(ast, b)
+      s2 = straightLineCost(ast, c)
+      if (s1 < 0 || s2 < 0) { return -1 }
+      return 1 + s1 + s2
+    }
+    if k == parser.NK_UNARY || k == parser.NK_UPDATE {
+      s1 = straightLineCost(ast, b)
+      return s1 < 0 ? -1 : (1 + s1)
+    }
+    if k == parser.NK_CALL {
+      tot = 1
+      for i in 0..c {
+        sc = straightLineCost(ast, ast.children[b + i])
+        if (sc < 0) { return -1 }
+        tot += sc
+      }
+      return tot
+    }
+    if k == parser.NK_MEMBER {
+      s1 = straightLineCost(ast, b)
+      return s1 < 0 ? -1 : (1 + s1)
+    }
+    return 1
+  }
+
+  /// Return true if `nodeId` references local variable slot `targetSl`.
+  pure fn usesVarSlot(ast: parser.AstPool, plan: guard.AotFnPlan, nodeId: int, targetSl: int): bool {
+    if (nodeId == parser.NO_NODE) { return false }
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]; b = ast.b[nodeId]; c = ast.c[nodeId]
+    if k == parser.NK_IDENT {
+      return guard.resolveVarSlot(ast, plan, a) == targetSl
+    }
+    if k == parser.NK_BLOCK {
+      for i in 0..b {
+        if usesVarSlot(ast, plan, ast.children[a + i], targetSl) { return true }
+      }
+      return false
+    }
+    if k == parser.NK_EXPR_STMT { return usesVarSlot(ast, plan, a, targetSl) }
+    if k == parser.NK_VAR_DECL { return usesVarSlot(ast, plan, c, targetSl) }
+    if k == parser.NK_ASSIGN || k == parser.NK_BINARY {
+      return usesVarSlot(ast, plan, b, targetSl) || usesVarSlot(ast, plan, c, targetSl)
+    }
+    if k == parser.NK_UNARY || k == parser.NK_UPDATE { return usesVarSlot(ast, plan, b, targetSl) }
+    if k == parser.NK_MEMBER { return usesVarSlot(ast, plan, a, targetSl) || usesVarSlot(ast, plan, b, targetSl) }
+    if k == parser.NK_CALL {
+      for i in 0..c {
+        if usesVarSlot(ast, plan, ast.children[b + i], targetSl) { return true }
+      }
+      return false
+    }
+    return false
+  }
+
+  /// Count AST nodes and verify purity/call presence for 1-level recursive self-inlining.
+  /// Returns -1 if side-effectful/unsupported; otherwise returns nodeCount + (hasCall ? 1000 : 0).
+  pure fn checkSelfInlineExpr(ast: parser.AstPool, tbl: guard.AotModTable, fnMap: i32[], selfIdx: int, nodeId: int): int {
+    if (nodeId == parser.NO_NODE) { return 0 }
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]; b = ast.b[nodeId]; c = ast.c[nodeId]
+    if k == parser.NK_NUM_LIT || k == parser.NK_BOOL_LIT || k == parser.NK_IDENT { return 1 }
+    if k == parser.NK_UNARY {
+      r = checkSelfInlineExpr(ast, tbl, fnMap, selfIdx, b)
+      return r < 0 ? -1 : (r + 1)
+    }
+    if k == parser.NK_BINARY {
+      r1 = checkSelfInlineExpr(ast, tbl, fnMap, selfIdx, b)
+      r2 = checkSelfInlineExpr(ast, tbl, fnMap, selfIdx, c)
+      if (r1 < 0 || r2 < 0) { return -1 }
+      hc = (r1 >= 1000 || r2 >= 1000) ? 1000 : 0
+      return ((r1 % 1000) + (r2 % 1000) + 1) + hc
+    }
+    if k == parser.NK_COND {
+      r0 = checkSelfInlineExpr(ast, tbl, fnMap, selfIdx, a)
+      r1 = checkSelfInlineExpr(ast, tbl, fnMap, selfIdx, b)
+      r2 = checkSelfInlineExpr(ast, tbl, fnMap, selfIdx, c)
+      if (r0 < 0 || r1 < 0 || r2 < 0) { return -1 }
+      hc = (r0 >= 1000 || r1 >= 1000 || r2 >= 1000) ? 1000 : 0
+      return ((r0 % 1000) + (r1 % 1000) + (r2 % 1000) + 1) + hc
+    }
+    if k == parser.NK_CALL {
+      if (c != 1 || ast.kind[a] != parser.NK_IDENT) { return -1 }
+      row = guard.resolveCalleeRow(ast, tbl, ast.a[a])
+      if (row < 0 || row >= fnMap.len || fnMap[row] != selfIdx) { return -1 }
+      ra = checkSelfInlineExpr(ast, tbl, fnMap, selfIdx, ast.children[b])
+      if (ra < 0 || ra >= 1000) { return -1 }
+      return (ra + 1) + 1000
+    }
+    return -1
+  }
+
+  /// Return the NK_COND node id if `bNode` is a small 1-param pure self-recursive ternary with a call-free base case, else -1.
+  pure fn matchSelfInlineTernary(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnMap: i32[], fi: int, bNode: int, isExprBody: bool): int {
+    if (plan.paramCount != 1 || plan.varTypes[0] != guard.VT_F64) { return -1 }
+    exprN = parser.NO_NODE
+    if isExprBody {
+      exprN = bNode
+    } else if ast.kind[bNode] == parser.NK_BLOCK && ast.b[bNode] == 1 {
+      s0 = ast.children[ast.a[bNode]]
+      if ast.kind[s0] == parser.NK_RETURN { exprN = ast.a[s0] }
+    }
+    if (exprN == parser.NO_NODE || ast.kind[exprN] != parser.NK_COND) { return -1 }
+    r0 = checkSelfInlineExpr(ast, tbl, fnMap, fi, ast.a[exprN])
+    r1 = checkSelfInlineExpr(ast, tbl, fnMap, fi, ast.b[exprN])
+    r2 = checkSelfInlineExpr(ast, tbl, fnMap, fi, ast.c[exprN])
+    if (r0 < 0 || r1 < 0 || r2 < 0 || r0 >= 1000) { return -1 }
+    // Exactly one branch must be a call-free base case and the other must make a self-call
+    hasBaseAndRec = (r1 < 1000 && r2 >= 1000) || (r2 < 1000 && r1 >= 1000)
+    tot = (r0 % 1000) + (r1 % 1000) + (r2 % 1000) + 1
+    if (!hasBaseAndRec || tot > 24) { return -1 }
+    return exprN
+  }
+
   /// Extract exact non-negative integer literal from a node, or -1 if not a small integer literal.
   pure fn tryConstNonNegInt(ast: parser.AstPool, plan: guard.AotFnPlan, n: int): int {
     if (n == parser.NO_NODE) { return -1 }
@@ -1071,9 +1231,10 @@ impl {
       if tryEmitSimdFor(ast, tbl, plan, fnMap, a, b, c, d, fb) {
         return false
       }
-      // Detect clean counted loop `for (let i = start; i < end | i <= end; i++)` for fuel pre-debit, BCE & bottom-tested CFG!
+      // Detect clean counted loop `for (let i = start; i < end | i <= end; i++)` for fuel pre-debit, BCE, unrolling & bottom-tested CFG!
       preDebited = false
       countedTrips = 0
+      countedIdx = -1
       prevBceIdx = fb.st[3]
       prevBceLen = fb.st[4]
       if a != parser.NO_NODE && b != parser.NO_NODE && c != parser.NO_NODE && d != parser.NO_NODE {
@@ -1097,6 +1258,7 @@ impl {
           if endInt >= 0 {
             exclEnd = ast.a[b] == lexer.TK_LE ? (endInt + 1) : endInt
             countedTrips = exclEnd > startInt ? (exclEnd - startInt) : 0
+            countedIdx = idxC
             if countedTrips > 0 {
               tripV = emitConstF64(fb, countedTrips + 0.0)
               emitOp(fb, OP_FUEL_CHECK_DYN, 0, 0, tripV, 0, 0)
@@ -1115,12 +1277,30 @@ impl {
       }
       if preDebited {
         if countedTrips > 0 {
-          // Bottom-tested single-block loop: 1 conditional backedge per iter, ZERO unconditional jumps!
+          // Bottom-tested single-block loop with 2x/4x unrolling for straight-line bodies!
+          slCost = straightLineCost(ast, d)
+          uf = 1
+          if slCost > 0 && slCost <= 36 && countedTrips >= 8 && (countedTrips % 4) == 0 {
+            uf = 4
+          } else if slCost > 0 && slCost <= 64 && countedTrips >= 4 && (countedTrips % 2) == 0 {
+            uf = 2
+          }
+          idxUsed = countedIdx >= 0 ? usesVarSlot(ast, plan, d, countedIdx) : true
           bbB = newBb(fb); bbX = newBb(fb)
           emitOp(fb, OP_BR, 0, 0, bbB, 0, 0)
           fb.st[0] = bbB
-          emitStmt(ast, tbl, plan, fnMap, d, fb, bbX, bbB)
-          emitExpr(ast, tbl, plan, fnMap, c, fb)
+          if uf > 1 && !idxUsed && countedIdx >= 0 {
+            for u in 0..uf { emitStmt(ast, tbl, plan, fnMap, d, fb, bbX, bbB) }
+            oldI = emitOp(fb, OP_LOCAL_GET, 0, countedIdx, 0, 0, 0)
+            stepI = emitConstF64(fb, uf + 0.0)
+            nxtI = emitOp(fb, OP_FADD, 0, 0, oldI, stepI, 0)
+            emitOp(fb, OP_LOCAL_SET, 0, countedIdx, nxtI, 0, 0)
+          } else {
+            for u in 0..uf {
+              emitStmt(ast, tbl, plan, fnMap, d, fb, bbX, bbB)
+              emitExpr(ast, tbl, plan, fnMap, c, fb)
+            }
+          }
           cv = emitExpr(ast, tbl, plan, fnMap, b, fb)
           emitOp(fb, OP_CONDBR, 0, 0, cv, bbB, bbX)
           fb.st[0] = bbX
@@ -1347,7 +1527,10 @@ impl {
       plan = guard.analyzeNumericFnWithTable(ast, tbl, stmt)
       fb = newFnBuf(plan.localCount)
       bNode = guard.fnBodyNode(ast, fnN)
-      if guard.fnIsExprBody(ast, fnN) {
+      isExprB = guard.fnIsExprBody(ast, fnN)
+      fb.st[5] = fi
+      fb.st[6] = matchSelfInlineTernary(ast, tbl, plan, fnMap, fi, bNode, isExprB)
+      if isExprB {
         rv = emitExpr(ast, tbl, plan, fnMap, bNode, fb)
         emitOp(fb, OP_RET, 0, 0, rv, 0, 0)
       } else if !emitStmt(ast, tbl, plan, fnMap, bNode, fb, -1, -1) {

@@ -145,20 +145,20 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
 
 ### Zero-LLVM Direct TPDE Core JIT (`jit`) vs Bun `1.3.11` & Node `v26.4.0`
 
-Zero `libLLVM`, zero `dlsym` (`253 KB` ARM64 macOS / `2.3 MB` x86-64 Linux standalone binary, **`0.06–0.28 ms` compile time**), with baked-in deterministic fuel metering, recursion depth caps, and proven-safe arena bounds checking:
+Zero `libLLVM`, zero `dlsym` (`269 KB` ARM64 macOS / `2.3 MB` x86-64 Linux standalone binary, **`0.07–0.32 ms` compile time**), with baked-in deterministic fuel metering, recursion depth caps, and proven-safe arena bounds checking:
 
 | Workload (Apple Silicon ARM64, Warm) | Exocomp `jit` | Bun `1.3.11` | vs Bun | Node `v26.4.0` | vs Node | Compile |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mathHypot4096` (inline `FREM` + zero-div `hypot`) | **`9.0 µs`** | `22.7 µs` | **`2.52×`** | `31.3 µs` | **`3.48×`** | `0.07 ms` |
-| `dotF64_4096_SIMD` (TypedArray param + NEON) | **`5.1 µs`** | `10.0 µs` | **`1.98×`** | `8.2 µs` | **`1.63×`** | `0.07 ms` |
-| `softmax4096` (NEON `<1 ULP` `exp` + `log`) | **`13.4 µs`** | `23.1 µs` | **`1.72×`** | `26.1 µs` | **`1.95×`** | `0.07 ms` |
-| `xorSumU8_16K_SIMD` (BCE + 16B/iter NEON) | **`11.2 µs`** | `14.0 µs` | **`1.26×`** | `15.7 µs` | **`1.40×`** | `0.06 ms` |
-| `reduceU8_16K` (BCE + 16B/iter NEON `max`) | **`11.2 µs`** | `13.9 µs` | **`1.24×`** | `10.8 µs` | `0.96×` | `0.06 ms` |
-| `sroaPhysics100K` (pre-debited counted loop) | **`185.8 µs`** | `174.5 µs` | `0.94×` | `175.1 µs` | `0.94×` | `0.06 ms` |
-| `fib26` (fuel + stack-depth metered recursion) | **`589.1 µs`** | `460.4 µs` | `0.78×` | `1,039.6 µs` | **`1.76×`** | `0.13 ms` |
+| `reduceU8_16K` (hoisted base + `i64` IV + NEON `max`) | **`5.0 µs`** | `14.0 µs` | **`2.82×`** | `10.9 µs` | **`2.19×`** | `0.07 ms` |
+| `xorSumU8_16K_SIMD` (4× unrolled `i64` + NEON) | **`5.1 µs`** | `13.8 µs` | **`2.73×`** | `15.3 µs` | **`3.01×`** | `0.08 ms` |
+| `mathHypot4096` (inline `FREM` + zero-div `hypot`) | **`8.8 µs`** | `21.7 µs` | **`2.46×`** | `31.4 µs` | **`3.56×`** | `0.08 ms` |
+| `dotF64_4096_SIMD` (TypedArray param + NEON) | **`4.8 µs`** | `10.1 µs` | **`2.12×`** | `8.7 µs` | **`1.82×`** | `0.09 ms` |
+| `softmax4096` (NEON `<1 ULP` `exp` + `log`) | **`12.6 µs`** | `23.1 µs` | **`1.83×`** | `25.9 µs` | **`2.06×`** | `0.07 ms` |
+| `fib26` (1-level self-inlined + `remDepth` + fuel) | **`320.7 µs`** | `453.7 µs` | **`1.41×`** | `1,008.6 µs` | **`3.15×`** | `0.08 ms` |
+| `sroaPhysics100K` (4× unrolled `i64` counted loop) | **`175.2 µs`** | `174.5 µs` | **`1.00×`** | `175.4 µs` | **`1.00×`** | `0.08 ms` |
 | **Cold OS Process Start** (median of 5, 4 workloads) | **`1.70–2.31 ms`** | `8.04–8.81 ms` | **`3.8×–4.7×`** | `26.1–26.9 ms` | **`11.6×–15.3×`** | included |
 
-On Linux x86-64, Exocomp `jit` similarly beats Node V8 on 6 of 7 workloads (`dotF64_4096_SIMD` **`2.61×`**, `mathHypot4096` **`2.49×`**, `fib26` **`2.11×`**, `softmax4096` **`1.87×`**, `xorSumU8_16K_SIMD` **`1.61×`**, `reduceU8_16K` **`1.26×`**, `sroaPhysics100K` `0.82×`).
+On Linux x86-64, Exocomp `jit` similarly beats Node V8 on 6 of 7 workloads (`xorSumU8_16K_SIMD` **`10.71×`**, `reduceU8_16K` **`7.16×`**, `fib26` **`3.44×`**, `dotF64_4096_SIMD` **`3.36×`**, `softmax4096` **`2.79×`**, `mathHypot4096` **`2.19×`**, `sroaPhysics100K` `0.87×`).
 
 ## TypeScript Embedding SDK
 
