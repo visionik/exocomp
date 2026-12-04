@@ -157,6 +157,18 @@ impl {
     a.fixPos.push(pos); a.fixLbl.push(lbl); a.fixKind.push(FIX_BCC19)
   }
 
+  fn cbnzWLbl(a: A64Asm, wt: int, lbl: int) {
+    pos = a.code.len
+    emitW(a, 0x35000000.or(wt.and(31)))
+    a.fixPos.push(pos); a.fixLbl.push(lbl); a.fixKind.push(FIX_BCC19)
+  }
+
+  fn cbzWLbl(a: A64Asm, wt: int, lbl: int) {
+    pos = a.code.len
+    emitW(a, 0x34000000.or(wt.and(31)))
+    a.fixPos.push(pos); a.fixLbl.push(lbl); a.fixKind.push(FIX_BCC19)
+  }
+
   fn blUserFn(a: A64Asm, fnIdx: int) {
     pos = a.code.len
     emitW(a, 0x94000000)
@@ -1050,6 +1062,41 @@ impl {
       fpLrOff = fpOff + fpBytes
       frameSize = fpLrOff + 16
 
+      // Frameless leaf-entry fast path (shrink-wrapping): handle fuel check + base-case return with 0 stack touches!
+      lg = exo_ssa.detectLeafGuard(m, fi)
+      if lg.valid {
+        lblSlow = newLabel(a)
+        lblOofLeaf = newLabel(a)
+        ldrXu(a, T1, X0, OFF_FUEL)
+        subsXi(a, T1, T1, lg.fuelCost)
+        strXu(a, T1, X0, OFF_FUEL)
+        bccLbl(a, COND_LE, lblOofLeaf)
+        fpLoadConst(a, D30, lg.cmpLo, lg.cmpHi)
+        fcmpD(a, lg.paramIdx, D30)
+        ccBase = match lg.cmpOp {
+          0 => COND_EQ
+          1 => COND_NE
+          2 => COND_MI
+          3 => COND_LS
+          4 => COND_GT
+          _ => COND_GE
+        }
+        ccSlow = lg.slowOnTrue ? ccBase : ccBase.xor(1)
+        bccLbl(a, ccSlow, lblSlow)
+        if lg.retKind == 0 {
+          if lg.retParamIdx != 0 { fmovD(a, 0, lg.retParamIdx) }
+        } else {
+          fpLoadConst(a, 0, lg.retLo, lg.retHi)
+        }
+        ret(a)
+        bindLabel(a, lblOofLeaf)
+        movImm32(a, T0, 1)
+        strWu(a, T0, X0, OFF_TRAP)
+        fmovDX(a, 0, XZR)
+        ret(a)
+        bindLabel(a, lblSlow)
+      }
+
       // Function Prologue
       if frameSize <= 4095 {
         subXi(a, SP, SP, frameSize)
@@ -1116,10 +1163,23 @@ impl {
         }
       }
 
+      // Jump to slowBb if frameless leaf guard bypassed b0 & entryBb and slowBb is not first emitted block
+      if lg.valid {
+        firstSlow = -1
+        for bi0 in 0..nBb {
+          b0c = bbB + bi0
+          if b0c != bbB && b0c != lg.entryBb && !(lg.leafDead && b0c == lg.leafBb) { firstSlow = b0c; break }
+        }
+        if firstSlow != lg.slowBb { bLbl(a, bbLbls[lg.slowBb - bbB]) }
+      }
+
       // Emit each RPO basic block
       for bi in 0..nBb {
         b = bbB + bi
-        nextBb = (bi + 1 < nBb) ? (bbB + bi + 1) : -1
+        if lg.valid && (b == bbB || b == lg.entryBb || (lg.leafDead && b == lg.leafBb)) { continue }
+        nbi = bi + 1
+        while nbi < nBb && lg.valid && (bbB + nbi == bbB || bbB + nbi == lg.entryBb || (lg.leafDead && bbB + nbi == lg.leafBb)) { nbi += 1 }
+        nextBb = (nbi < nBb) ? (bbB + nbi) : -1
         bindLabel(a, bbLbls[bi])
 
         for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
@@ -1632,15 +1692,33 @@ impl {
               strXu(a, T1, ctxR, OFF_FUEL)
               emitCondBr(a, m, plan, b, nextBb, COND_LE, imm0, imm1, bbLbls, bbB)
             }
-            33 => { // SOP_CHECK_TRAP_BR
+            33 => { // SOP_CHECK_TRAP_BR (single-instruction CBNZ/CBZ when no PHI moves!)
               ctxR = loadGpVal(a, plan, m.operands[ob], T0)
               ldrWu(a, T1, ctxR, OFF_TRAP)
-              cmpWi(a, T1, 0)
-              emitCondBr(a, m, plan, b, nextBb, COND_NE, imm0, imm1, bbLbls, bbB)
+              if !edgeHasPhiMoves(m, plan, b, imm0) && !edgeHasPhiMoves(m, plan, b, imm1) {
+                if imm1 == nextBb {
+                  cbnzWLbl(a, T1, bbLbls[imm0 - bbB])
+                } else if imm0 == nextBb {
+                  cbzWLbl(a, T1, bbLbls[imm1 - bbB])
+                } else {
+                  cbnzWLbl(a, T1, bbLbls[imm0 - bbB])
+                  bLbl(a, bbLbls[imm1 - bbB])
+                }
+              } else {
+                cmpWi(a, T1, 0)
+                emitCondBr(a, m, plan, b, nextBb, COND_NE, imm0, imm1, bbLbls, bbB)
+              }
             }
             34 => { // SOP_BR
               emitPhiEdgeMoves(a, m, plan, b, imm0)
-              if imm0 != nextBb { bLbl(a, bbLbls[imm0 - bbB]) }
+              skipBr = imm0 == nextBb
+              if !skipBr && nextBb >= 0 && nextBb + 1 == imm0 && (m.bbInstEnd[nextBb] - m.bbInstBegin[nextBb] == 1) {
+                nIv = m.bbInstBegin[nextBb]
+                if m.valOp[nIv] == 34 && m.valImm0[nIv] == imm0 && !edgeHasPhiMoves(m, plan, nextBb, imm0) {
+                  skipBr = true
+                }
+              }
+              if !skipBr { bLbl(a, bbLbls[imm0 - bbB]) }
             }
             35 => { // SOP_CONDBR_F64 (truthy iff ordered & != 0.0 -> V==0 && Z==0)
               cr = loadFpVal(a, plan, m.operands[ob], D29)

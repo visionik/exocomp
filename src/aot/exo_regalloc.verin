@@ -91,6 +91,15 @@ impl {
     nVals = endVal - argB
     if nVals < 1 { nVals = 1 }
 
+    // Detect frameless leaf-entry fast path so dead entry/leaf blocks don't artificially extend param liveness
+    lg = exo_ssa.detectLeafGuard(m, fi)
+    skipBb = u8[nBb]
+    if lg.valid {
+      skipBb[0] = 1
+      if lg.entryBb >= bbB && lg.entryBb < bbE { skipBb[lg.entryBb - bbB] = 1 }
+      if lg.leafDead && lg.leafBb >= bbB && lg.leafBb < bbE { skipBb[lg.leafBb - bbB] = 1 }
+    }
+
     // 1. Linearize block positions (step by 2 so def/use ordering is clean)
     bbStartPos = i32[nBb]
     bbEndPos = i32[nBb]
@@ -105,6 +114,7 @@ impl {
 
     callPositions = i32[](cap: 8)
     for bi in 0..nBb {
+      if skipBb[bi] != 0 { continue }
       b = bbB + bi
       bbStartPos[bi] = pos
       for pv in m.bbPhiBegin[b]..m.bbPhiEnd[b] {
@@ -135,6 +145,7 @@ impl {
 
     // Precompute block-local def/use sets
     for bi in 0..nBb {
+      if skipBb[bi] != 0 { continue }
       b = bbB + bi
       base = bi * words
       for pv in m.bbPhiBegin[b]..m.bbPhiEnd[b] {
@@ -163,6 +174,7 @@ impl {
       iterGuard += 1
       bi = nBb - 1
       while bi >= 0 {
+        if skipBb[bi] != 0 { bi -= 1; continue }
         b = bbB + bi
         base = bi * words
         // liveOut[b] = union of (liveIn[s] - phiDefs[s]) + phiUses(s, b)
@@ -217,6 +229,7 @@ impl {
     }
 
     for bi in 0..nBb {
+      if skipBb[bi] != 0 { continue }
       b = bbB + bi
       bSt = bbStartPos[bi]
       bEn = bbEndPos[bi]
@@ -267,6 +280,7 @@ impl {
     for i in 0..nVals { prefFrom[i] = -1 }
 
     for bi in 0..nBb {
+      if skipBb[bi] != 0 { continue }
       b = bbB + bi
       for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
         lid = iv - argB

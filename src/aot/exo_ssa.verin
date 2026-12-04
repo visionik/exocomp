@@ -129,6 +129,28 @@ interface {
   /// Return true if SSA op is a two-way conditional branch.
   pure fn opIsTwoWayBr(op: int): bool
 
+  /// Frameless leaf-entry fast-path descriptor for recursive functions with a base case.
+  struct LeafGuard {
+    valid: bool
+    paramIdx: int
+    cmpOp: int
+    cmpLo: int
+    cmpHi: int
+    slowOnTrue: bool
+    retKind: int
+    retParamIdx: int
+    retLo: int
+    retHi: int
+    entryBb: int
+    leafBb: int
+    leafDead: bool
+    slowBb: int
+    fuelCost: int
+  }
+
+  /// Detect a base-case early return suitable for frameless shrink-wrapped entry.
+  pure fn detectLeafGuard(m: ExoSsaMod, fi: int): LeafGuard
+
   /// Decode `EXO1` binary bytes, verify memory cap, and build optimized `ExoSsaMod`.
   pure fn buildFromExo1(data: u8[], maxMemBytes: int): ExoSsaMod
   /// Decode hex-encoded `EXO1` string into `u8[]`.
@@ -834,18 +856,29 @@ impl {
               cargs[0] = ctxVal
               for ai in 0..aux { cargs[1 + ai] = rawValMap[rExtra[ia + ai]] }
               rawValMap[ri] = emitInstOps(w, curBb, SOP_CALL, 0, u16a, 0, cargs)
-              // Elide redundant SOP_CHECK_TRAP_BR if rest of raw block is pure arith -> OP_RET
+              // Elide redundant SOP_CHECK_TRAP_BR if rest of raw block is pure arith -> OP_RET (following up to 4 OP_BR hops)
               tailPureRet = false
-              rk = ri + 1
-              while rk < en {
-                rop = rOp[rk]
-                isPure = match rop {
-                  23 => { tailPureRet = true; false }
-                  1, 2, 3, 4, 5, 6, 7, 9 => true
-                  _ => false
+              scanOb = ob
+              scanStart = ri + 1
+              for hop in 0..5 {
+                scanEnd = bbEnd[scanOb]
+                nextHop = -1
+                hopPure = true
+                for rk in scanStart..scanEnd {
+                  rop = rOp[rk]
+                  if rop == 23 {
+                    tailPureRet = true; hopPure = false; break
+                  } else if rop == 21 {
+                    tOb = rA[rk]
+                    if tOb >= 0 && tOb < nOrigBb && bbEnd[tOb] > bbStart[tOb] { nextHop = tOb }
+                    hopPure = false; break
+                  } else if !(rop == 1 || rop == 2 || rop == 3 || rop == 4 || rop == 5 || rop == 6 || rop == 7 || rop == 9) {
+                    hopPure = false; break
+                  }
                 }
-                if !isPure { break }
-                rk += 1
+                if tailPureRet || nextHop < 0 { break }
+                scanOb = nextHop
+                scanStart = bbStart[scanOb]
               }
               if !tailPureRet {
                 contBb = addBlock(w)
@@ -1552,6 +1585,191 @@ impl {
     }
 
     return mod
+  }
+
+  pure fn noLeafGuard(): LeafGuard {
+    return LeafGuard {
+      valid: false, paramIdx: 0, cmpOp: 0, cmpLo: 0, cmpHi: 0,
+      slowOnTrue: false, retKind: 0, retParamIdx: 0, retLo: 0, retHi: 0,
+      entryBb: -1, leafBb: -1, leafDead: false, slowBb: -1, fuelCost: 1,
+    }
+  }
+
+  /// Resolve a PHI inside `bb` along incoming edge `predBb` (returns `vid` unchanged if not a PHI in `bb`).
+  pure fn resolvePhiInBlock(m: ExoSsaMod, bb: int, predBb: int, vid: int): int {
+    if vid >= m.bbPhiBegin[bb] && vid < m.bbPhiEnd[bb] && m.valOp[vid] == SOP_PHI {
+      ob = m.valOpBegin[vid]
+      oc = m.valOpCount[vid]
+      for k in 0..oc {
+        if m.operands[ob + oc + k] == predBb { return m.operands[ob + k] }
+      }
+      return -1
+    }
+    return vid
+  }
+
+  /// Check if `candBb` (entered from `entryBb`) returns a param or f64 const directly or via 1-hop SOP_BR -> SOP_RET.
+  /// Returns `retKind` (0 = param, 1 = const) packed via out-style LeafGuard (`valid == true` if matched).
+  pure fn matchLeafRetBlock(m: ExoSsaMod, candBb: int, entryBb: int): LeafGuard {
+    st = m.bbInstBegin[candBb]; en = m.bbInstEnd[candBb]
+    if en <= st { return noLeafGuard() }
+    for iv in st..(en - 1) {
+      if m.valOp[iv] != SOP_CONST_F64 { return noLeafGuard() }
+    }
+    term = en - 1
+    top = m.valOp[term]
+    rv = -1
+    if top == SOP_RET {
+      rv = resolvePhiInBlock(m, candBb, entryBb, m.operands[m.valOpBegin[term]])
+    } else if top == SOP_BR {
+      retBb = m.valImm0[term]
+      rst = m.bbInstBegin[retBb]; ren = m.bbInstEnd[retBb]
+      if ren <= rst || m.valOp[ren - 1] != SOP_RET { return noLeafGuard() }
+      for iv in rst..(ren - 1) {
+        if m.valOp[iv] != SOP_CONST_F64 { return noLeafGuard() }
+      }
+      rv0 = m.operands[m.valOpBegin[ren - 1]]
+      rv1 = resolvePhiInBlock(m, retBb, candBb, rv0)
+      if rv1 < 0 { return noLeafGuard() }
+      rv = resolvePhiInBlock(m, candBb, entryBb, rv1)
+    } else {
+      return noLeafGuard()
+    }
+    if rv < 0 { return noLeafGuard() }
+    if m.valOp[rv] == SOP_ARG && m.valImm0[rv] >= 1 {
+      return LeafGuard {
+        valid: true, paramIdx: 0, cmpOp: 0, cmpLo: 0, cmpHi: 0,
+        slowOnTrue: false, retKind: 0, retParamIdx: m.valImm0[rv] - 1, retLo: 0, retHi: 0,
+        entryBb: entryBb, leafBb: candBb, leafDead: false, slowBb: -1, fuelCost: 1,
+      }
+    }
+    if m.valOp[rv] == SOP_CONST_F64 {
+      return LeafGuard {
+        valid: true, paramIdx: 0, cmpOp: 0, cmpLo: 0, cmpHi: 0,
+        slowOnTrue: false, retKind: 1, retParamIdx: 0, retLo: m.valImm0[rv], retHi: m.valImm1[rv],
+        entryBb: entryBb, leafBb: candBb, leafDead: false, slowBb: -1, fuelCost: 1,
+      }
+    }
+    return noLeafGuard()
+  }
+
+  fn detectLeafGuard {
+    if !m.ok || fi < 0 || fi >= m.fnCount { return noLeafGuard() }
+    if m.fnHasCall[fi] == 0 || m.fnParamCount[fi] < 1 || m.fnParamCount[fi] > 8 { return noLeafGuard() }
+    bbB = m.fnBlockBegin[fi]; bbE = m.fnBlockEnd[fi]
+    if bbE - bbB < 3 { return noLeafGuard() }
+    argB = m.fnArgBegin[fi]
+    b0 = bbB
+    if m.bbPhiBegin[b0] != m.bbPhiEnd[b0] { return noLeafGuard() }
+    b0St = m.bbInstBegin[b0]; b0En = m.bbInstEnd[b0]
+    if b0En <= b0St { return noLeafGuard() }
+    for iv in b0St..(b0En - 1) {
+      if m.valOp[iv] != SOP_CONST_F64 { return noLeafGuard() }
+    }
+    t0 = b0En - 1
+    if m.valOp[t0] != SOP_FUEL_BR || m.operands[m.valOpBegin[t0]] != argB { return noLeafGuard() }
+    fuelCost = m.valAux[t0]
+    if fuelCost <= 0 || fuelCost > 255 { return noLeafGuard() }
+    oofBb = m.valImm0[t0]
+    entryBb = m.valImm1[t0]
+    if entryBb <= b0 || entryBb >= bbE || oofBb < bbB || oofBb >= bbE { return noLeafGuard() }
+
+    // Verify oofBb is the standard TRAP_OUT_OF_FUEL -> return 0.0 block
+    oofSt = m.bbInstBegin[oofBb]; oofEn = m.bbInstEnd[oofBb]
+    if oofEn - oofSt < 2 || m.valOp[oofSt] != SOP_SET_TRAP || m.valImm0[oofSt] != TRAP_OUT_OF_FUEL {
+      return noLeafGuard()
+    }
+
+    // Verify b0 has 0 preds and entryBb has only b0 as pred
+    for b in bbB..bbE {
+      for s in m.bbSuccBegin[b]..m.bbSuccEnd[b] {
+        succ = m.operands[s]
+        if succ == b0 { return noLeafGuard() }
+        if succ == entryBb && b != b0 { return noLeafGuard() }
+      }
+    }
+
+    // Check entryBb: no PHIs, only SOP_CONST_F64 before SOP_CONDBR_FCMP
+    if m.bbPhiBegin[entryBb] != m.bbPhiEnd[entryBb] { return noLeafGuard() }
+    eSt = m.bbInstBegin[entryBb]; eEn = m.bbInstEnd[entryBb]
+    if eEn <= eSt { return noLeafGuard() }
+    for iv in eSt..(eEn - 1) {
+      if m.valOp[iv] != SOP_CONST_F64 { return noLeafGuard() }
+    }
+    te = eEn - 1
+    if m.valOp[te] != SOP_CONDBR_FCMP { return noLeafGuard() }
+    cmpOp = m.valAux[te]
+    if cmpOp < 0 || cmpOp > 5 { return noLeafGuard() }
+    lhs = m.operands[m.valOpBegin[te]]
+    rhs = m.operands[m.valOpBegin[te] + 1]
+    paramIdx = -1
+    cmpLo = 0; cmpHi = 0
+    if m.valOp[lhs] == SOP_ARG && m.valImm0[lhs] >= 1 && m.valOp[rhs] == SOP_CONST_F64 {
+      paramIdx = m.valImm0[lhs] - 1
+      cmpLo = m.valImm0[rhs]; cmpHi = m.valImm1[rhs]
+    } else if m.valOp[rhs] == SOP_ARG && m.valImm0[rhs] >= 1 && m.valOp[lhs] == SOP_CONST_F64 {
+      paramIdx = m.valImm0[rhs] - 1
+      cmpLo = m.valImm0[lhs]; cmpHi = m.valImm1[lhs]
+      cmpOp = match cmpOp { 2 => 4, 4 => 2, 3 => 5, 5 => 3, _ => cmpOp }
+    } else {
+      return noLeafGuard()
+    }
+    if paramIdx < 0 || paramIdx >= m.fnParamCount[fi] { return noLeafGuard() }
+
+    trueBb = m.valImm0[te]; falseBb = m.valImm1[te]
+    if trueBb == falseBb || trueBb == b0 || falseBb == b0 || trueBb == entryBb || falseBb == entryBb {
+      return noLeafGuard()
+    }
+
+    lgT = matchLeafRetBlock(m, trueBb, entryBb)
+    lgF = matchLeafRetBlock(m, falseBb, entryBb)
+    leafBb = -1; slowBb = -1; slowOnTrue = false
+    retKind = 0; retParamIdx = 0; retLo = 0; retHi = 0
+    if lgT.valid && !lgF.valid {
+      leafBb = trueBb; slowBb = falseBb; slowOnTrue = false
+      retKind = lgT.retKind; retParamIdx = lgT.retParamIdx; retLo = lgT.retLo; retHi = lgT.retHi
+    } else if lgF.valid && !lgT.valid {
+      leafBb = falseBb; slowBb = trueBb; slowOnTrue = true
+      retKind = lgF.retKind; retParamIdx = lgF.retParamIdx; retLo = lgF.retLo; retHi = lgF.retHi
+    } else {
+      return noLeafGuard()
+    }
+    if m.bbPhiBegin[slowBb] != m.bbPhiEnd[slowBb] { return noLeafGuard() }
+
+    // Ensure no value defined in b0 or entryBb escapes into any slow-path block
+    for b in bbB..bbE {
+      if b == b0 || b == entryBb || b == leafBb { continue }
+      for pv in m.bbPhiBegin[b]..m.bbPhiEnd[b] {
+        ob = m.valOpBegin[pv]; oc = m.valOpCount[pv]
+        for k in 0..oc {
+          u = m.operands[ob + k]
+          if (u >= b0St && u < b0En) || (u >= eSt && u < eEn) { return noLeafGuard() }
+        }
+      }
+      for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
+        ob = m.valOpBegin[iv]; oc = m.valOpCount[iv]
+        for k in 0..oc {
+          u = m.operands[ob + k]
+          if (u >= b0St && u < b0En) || (u >= eSt && u < eEn) { return noLeafGuard() }
+        }
+      }
+    }
+
+    // Check if leafBb is exclusively entered from entryBb (so dead in slow path!)
+    leafDead = true
+    for b in bbB..bbE {
+      if b == entryBb { continue }
+      for s in m.bbSuccBegin[b]..m.bbSuccEnd[b] {
+        if m.operands[s] == leafBb { leafDead = false; break }
+      }
+      if !leafDead { break }
+    }
+
+    return LeafGuard {
+      valid: true, paramIdx: paramIdx, cmpOp: cmpOp, cmpLo: cmpLo, cmpHi: cmpHi,
+      slowOnTrue: slowOnTrue, retKind: retKind, retParamIdx: retParamIdx, retLo: retLo, retHi: retHi,
+      entryBb: entryBb, leafBb: leafBb, leafDead: leafDead, slowBb: slowBb, fuelCost: fuelCost,
+    }
   }
 
   fn serializeExo2 {

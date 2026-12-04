@@ -1210,6 +1210,56 @@ impl {
       subBytes = spillBytes
       if ((csrCnt * 8 + subBytes).and(15)) != 0 { subBytes += 8 }
 
+      // Frameless leaf-entry fast path (shrink-wrapping): handle fuel check + base-case return with 0 stack touches!
+      lg = exo_ssa.detectLeafGuard(m, fi)
+      if lg.valid {
+        lblSlow = newLabel(a)
+        lblOofLeaf = newLabel(a)
+        sub64mi(a, RDI, OFF_FUEL, lg.fuelCost)
+        jccLbl(a, CC_LE, lblOofLeaf)
+        fpLoadConst(a, X13, lg.cmpLo, lg.cmpHi)
+        if !lg.slowOnTrue {
+          // Branch to lblSlow when !(param cmpOp const) (including NaN for ==, <, <=, >, >=)
+          match lg.cmpOp {
+            0 => { fpUcomisd(a, lg.paramIdx, X13); jccLbl(a, CC_P, lblSlow); jccLbl(a, CC_NE, lblSlow) }
+            1 => {
+              lblLeaf = newLabel(a)
+              fpUcomisd(a, lg.paramIdx, X13); jccLbl(a, CC_P, lblLeaf); jccLbl(a, CC_E, lblSlow)
+              bindLabel(a, lblLeaf)
+            }
+            2 => { fpUcomisd(a, X13, lg.paramIdx); jccLbl(a, CC_BE, lblSlow) }
+            3 => { fpUcomisd(a, X13, lg.paramIdx); jccLbl(a, CC_B, lblSlow) }
+            4 => { fpUcomisd(a, lg.paramIdx, X13); jccLbl(a, CC_BE, lblSlow) }
+            _ => { fpUcomisd(a, lg.paramIdx, X13); jccLbl(a, CC_B, lblSlow) }
+          }
+        } else {
+          // Branch to lblSlow when (param cmpOp const)
+          match lg.cmpOp {
+            0 => {
+              lblLeaf = newLabel(a)
+              fpUcomisd(a, lg.paramIdx, X13); jccLbl(a, CC_P, lblLeaf); jccLbl(a, CC_E, lblSlow)
+              bindLabel(a, lblLeaf)
+            }
+            1 => { fpUcomisd(a, lg.paramIdx, X13); jccLbl(a, CC_P, lblSlow); jccLbl(a, CC_NE, lblSlow) }
+            2 => { fpUcomisd(a, X13, lg.paramIdx); jccLbl(a, CC_A, lblSlow) }
+            3 => { fpUcomisd(a, X13, lg.paramIdx); jccLbl(a, CC_AE, lblSlow) }
+            4 => { fpUcomisd(a, lg.paramIdx, X13); jccLbl(a, CC_A, lblSlow) }
+            _ => { fpUcomisd(a, lg.paramIdx, X13); jccLbl(a, CC_AE, lblSlow) }
+          }
+        }
+        if lg.retKind == 0 {
+          if lg.retParamIdx != 0 { fpMovrr(a, 0, lg.retParamIdx) }
+        } else {
+          fpLoadConst(a, 0, lg.retLo, lg.retHi)
+        }
+        b1(a, 0xC3) // ret
+        bindLabel(a, lblOofLeaf)
+        mov32mi(a, RDI, OFF_TRAP, 1)
+        fpZero(a, 0)
+        b1(a, 0xC3) // ret
+        bindLabel(a, lblSlow)
+      }
+
       // Function Prologue
       pushR(a, RBP)
       mov64rr(a, RBP, RSP)
@@ -1258,10 +1308,23 @@ impl {
         }
       }
 
+      // Jump to slowBb if frameless leaf guard bypassed b0 & entryBb and slowBb is not first emitted block
+      if lg.valid {
+        firstSlow = -1
+        for bi0 in 0..nBb {
+          b0c = bbB + bi0
+          if b0c != bbB && b0c != lg.entryBb && !(lg.leafDead && b0c == lg.leafBb) { firstSlow = b0c; break }
+        }
+        if firstSlow != lg.slowBb { jmpLbl(a, bbLbls[lg.slowBb - bbB]) }
+      }
+
       // Emit each RPO basic block
       for bi in 0..nBb {
         b = bbB + bi
-        nextBb = (bi + 1 < nBb) ? (bbB + bi + 1) : -1
+        if lg.valid && (b == bbB || b == lg.entryBb || (lg.leafDead && b == lg.leafBb)) { continue }
+        nbi = bi + 1
+        while nbi < nBb && lg.valid && (bbB + nbi == bbB || bbB + nbi == lg.entryBb || (lg.leafDead && bbB + nbi == lg.leafBb)) { nbi += 1 }
+        nextBb = (nbi < nBb) ? (bbB + nbi) : -1
         bindLabel(a, bbLbls[bi])
 
         for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
@@ -1759,7 +1822,14 @@ impl {
             }
             34 => { // SOP_BR
               emitPhiEdgeMoves(a, m, plan, csrCnt, b, imm0)
-              if imm0 != nextBb { jmpLbl(a, bbLbls[imm0 - bbB]) }
+              skipBr = imm0 == nextBb
+              if !skipBr && nextBb >= 0 && nextBb + 1 == imm0 && (m.bbInstEnd[nextBb] - m.bbInstBegin[nextBb] == 1) {
+                nIv = m.bbInstBegin[nextBb]
+                if m.valOp[nIv] == 34 && m.valImm0[nIv] == imm0 && !edgeNeedsPhiMoves(m, plan, nextBb, imm0) {
+                  skipBr = true
+                }
+              }
+              if !skipBr { jmpLbl(a, bbLbls[imm0 - bbB]) }
             }
             35 => { // SOP_CONDBR_F64 (truthy iff ordered & != 0.0 -> ZF==0)
               cr = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
