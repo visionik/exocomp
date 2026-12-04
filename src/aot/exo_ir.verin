@@ -1,0 +1,944 @@
+/// Exocomp Compact Binary IR (`EXO1`) Emitter for Zero-LLVM Direct TPDE JIT (`--target jit`).
+/// Emits flat 16-byte fixed instructions with zero raw pointers, explicit bounds-checked arena
+/// accesses, integer-indexed math intrinsics, and loop-backedge fuel checks.
+unit exo_ir
+
+use ../lexer
+use ../parser
+use ../builtins
+use ./guard
+
+interface {
+  // EXO1 opcodes (16-byte fixed instruction records)
+  const OP_CONST_F64: int = 1
+  const OP_LOCAL_GET: int = 2
+  const OP_LOCAL_SET: int = 3
+  const OP_FADD: int = 4
+  const OP_FSUB: int = 5
+  const OP_FMUL: int = 6
+  const OP_FDIV: int = 7
+  const OP_FREM: int = 8
+  const OP_FNEG: int = 9
+  const OP_FCMP: int = 10
+  const OP_BIT_BIN: int = 11
+  const OP_BIT_NOT: int = 12
+  const OP_LNOT: int = 13
+  const OP_MATH1: int = 14
+  const OP_MATH2: int = 15
+  const OP_ARR_LOAD: int = 16
+  const OP_ARR_STORE: int = 17
+  const OP_ARR_ZERO: int = 18
+  const OP_CALL_FN: int = 19
+  const OP_FUEL_CHECK: int = 20
+  const OP_BR: int = 21
+  const OP_CONDBR: int = 22
+  const OP_RET: int = 23
+
+  /// Compile all eligible functions and optional `__exo_main` in `ast` into hex-encoded `EXO1` binary IR.
+  pure fn compileModule(ast: parser.AstPool): str
+}
+
+impl {
+  struct FnBuf {
+    instBb: i32[]
+    instOp: u8[]
+    instAux: u8[]
+    instU16: i32[]
+    instA: i32[]
+    instB: i32[]
+    instC: i32[]
+    extra: i32[]
+    // st[0] = curBb, st[1] = bbCount, st[2] = nextSlot
+    st: i32[]
+  }
+
+  fn newFnBuf(initSlots: int): FnBuf {
+    st = i32[3]
+    st[0] = 0
+    st[1] = 1
+    st[2] = initSlots
+    return FnBuf {
+      instBb: i32[](cap: 64),
+      instOp: u8[](cap: 64),
+      instAux: u8[](cap: 64),
+      instU16: i32[](cap: 64),
+      instA: i32[](cap: 64),
+      instB: i32[](cap: 64),
+      instC: i32[](cap: 64),
+      extra: i32[](cap: 32),
+      st: st,
+    }
+  }
+
+  pure fn newBb(fb: FnBuf): int {
+    id = fb.st[1]
+    fb.st[1] = id + 1
+    return id
+  }
+
+  pure fn newSlot(fb: FnBuf): int {
+    sl = fb.st[2]
+    fb.st[2] = sl + 1
+    return sl
+  }
+
+  fn emitOp(fb: FnBuf, op: int, aux: int, u16a: int, a: int, b: int, c: int): int {
+    idx = fb.instOp.len
+    fb.instBb.push(fb.st[0])
+    fb.instOp.push(op)
+    fb.instAux.push(aux)
+    fb.instU16.push(u16a)
+    fb.instA.push(a)
+    fb.instB.push(b)
+    fb.instC.push(c)
+    return idx
+  }
+
+  fn emitConst(fb: FnBuf, lo: int, hi: int): int {
+    return emitOp(fb, OP_CONST_F64, 0, 0, lo, hi, 0)
+  }
+
+  fn emitConstF64(fb: FnBuf, v: f64): int {
+    return emitOp(fb, OP_CONST_F64, 0, 0, f64.bitsLo(v), f64.bitsHi(v), 0)
+  }
+
+  pure fn arrElemKind(vt: int): int {
+    if vt == guard.VT_F64_ARR { return 1 }
+    if vt == guard.VT_I32_ARR { return 2 }
+    if vt == guard.VT_U8_ARR { return 3 }
+    return 4
+  }
+
+  pure fn arrElemBytes(vt: int): int {
+    if vt == guard.VT_F64_ARR { return 8 }
+    if vt == guard.VT_U8_ARR { return 1 }
+    return 4
+  }
+
+  pure fn math1Code(mathOp: int): int {
+    if mathOp == guard.MATH_ABS { return 0 }
+    if mathOp == guard.MATH_SQRT { return 1 }
+    if mathOp == guard.MATH_FLOOR { return 2 }
+    if mathOp == guard.MATH_CEIL { return 3 }
+    if mathOp == guard.MATH_TRUNC { return 4 }
+    if mathOp == guard.MATH_ROUND { return 5 }
+    if mathOp == guard.MATH_SIGN { return 6 }
+    if mathOp == guard.MATH_CLZ32 { return 7 }
+    if mathOp == guard.MATH_FROUND { return 8 }
+    if mathOp == guard.MATH_EXP { return 9 }
+    if mathOp == guard.MATH_LOG { return 11 }
+    if mathOp == guard.MATH_LOG2 { return 12 }
+    if mathOp == guard.MATH_LOG10 { return 13 }
+    if mathOp == guard.MATH_SIN { return 14 }
+    if mathOp == guard.MATH_COS { return 15 }
+    if mathOp == guard.MATH_TAN { return 16 }
+    if mathOp == guard.MATH_TANH { return 17 }
+    if mathOp == guard.NUM_IS_NAN { return 18 }
+    if mathOp == guard.NUM_IS_FINITE { return 19 }
+    if mathOp == guard.NUM_IS_INTEGER { return 20 }
+    if mathOp == guard.NUM_IS_SAFE_INT { return 21 }
+    return -1
+  }
+
+  fn resolveFnIdx(tbl: guard.AotModTable, ast: parser.AstPool, fnMap: i32[], nameId: int): int {
+    row = guard.resolveCalleeRow(ast, tbl, nameId)
+    if (row < 0 || row >= fnMap.len) { return -1 }
+    return fnMap[row]
+  }
+
+  fn emitExpr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnMap: i32[], nodeId: int, fb: FnBuf): int {
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]
+    b = ast.b[nodeId]
+    c = ast.c[nodeId]
+
+    if k == parser.NK_NUM_LIT {
+      return emitConst(fb, ast.numLo[a], ast.numHi[a])
+    }
+    if k == parser.NK_BOOL_LIT {
+      return emitConstF64(fb, a == 1 ? 1.0 : 0.0)
+    }
+    if k == parser.NK_IDENT {
+      sl = guard.resolveVarSlot(ast, plan, a)
+      if sl >= 0 {
+        return emitOp(fb, OP_LOCAL_GET, 0, sl, 0, 0, 0)
+      }
+      ci = guard.resolveModConst(ast, tbl, a)
+      if ci >= 0 {
+        return emitConst(fb, tbl.constLo[ci], tbl.constHi[ci])
+      }
+      gc = guard.matchGlobalNumConst(ast, a)
+      return emitConst(fb, 0, gc == 1 ? 2146435072 : 2146959360)
+    }
+    if k == parser.NK_MEMBER {
+      mc = guard.matchMathConst(ast, nodeId, plan.varNameIds)
+      if mc != guard.MC_NONE {
+        return emitConst(fb, guard.mathConstLo(mc), guard.mathConstHi(mc))
+      }
+      slLen = guard.matchStaticArrLen(ast, plan, nodeId)
+      if slLen >= 0 {
+        return emitConstF64(fb, slLen + 0.0)
+      }
+      fSl = guard.resolveObjField(ast, plan, nodeId)
+      if fSl >= 0 {
+        return emitOp(fb, OP_LOCAL_GET, 0, fSl, 0, 0, 0)
+      }
+      arrSl = guard.resolveVarSlot(ast, plan, ast.a[a])
+      idxV = emitExpr(ast, tbl, plan, fnMap, b, fb)
+      return emitOp(fb, OP_ARR_LOAD, arrElemKind(plan.varTypes[arrSl]), 0, plan.varStaticOff[arrSl], plan.varStaticLen[arrSl], idxV)
+    }
+    if k == parser.NK_UNARY {
+      v = emitExpr(ast, tbl, plan, fnMap, b, fb)
+      if a == lexer.TK_MINUS { return emitOp(fb, OP_FNEG, 0, 0, v, 0, 0) }
+      if a == lexer.TK_TILDE { return emitOp(fb, OP_BIT_NOT, 0, 0, v, 0, 0) }
+      if a == lexer.TK_BANG { return emitOp(fb, OP_LNOT, 0, 0, v, 0, 0) }
+      return v
+    }
+    if k == parser.NK_UPDATE {
+      sl = ast.kind[b] == parser.NK_MEMBER ? guard.resolveObjField(ast, plan, b) : guard.resolveVarSlot(ast, plan, ast.a[b])
+      oldV = emitOp(fb, OP_LOCAL_GET, 0, sl, 0, 0, 0)
+      oneV = emitConstF64(fb, 1.0)
+      newV = emitOp(fb, a == lexer.TK_PLUSPLUS ? OP_FADD : OP_FSUB, 0, 0, oldV, oneV, 0)
+      emitOp(fb, OP_LOCAL_SET, 0, sl, newV, 0, 0)
+      return c == 1 ? newV : oldV
+    }
+    if k == parser.NK_ASSIGN {
+      objFSl = ast.kind[b] == parser.NK_MEMBER ? guard.resolveObjField(ast, plan, b) : -1
+      if ast.kind[b] == parser.NK_MEMBER && objFSl < 0 {
+        arrSl = guard.resolveVarSlot(ast, plan, ast.a[ast.a[b]])
+        vt = plan.varTypes[arrSl]
+        ek = arrElemKind(vt)
+        offA = plan.varStaticOff[arrSl]
+        lenA = plan.varStaticLen[arrSl]
+        idxV = emitExpr(ast, tbl, plan, fnMap, ast.b[b], fb)
+        rhs = emitExpr(ast, tbl, plan, fnMap, c, fb)
+        res = rhs
+        if a != lexer.TK_ASSIGN {
+          oldV = emitOp(fb, OP_ARR_LOAD, ek, 0, offA, lenA, idxV)
+          aop = a == lexer.TK_PLUSEQ ? OP_FADD : (a == lexer.TK_MINUSEQ ? OP_FSUB : (a == lexer.TK_STAREQ ? OP_FMUL : OP_FDIV))
+          res = emitOp(fb, aop, 0, 0, oldV, rhs, 0)
+        }
+        exIdx = fb.extra.len
+        fb.extra.push(idxV)
+        fb.extra.push(res)
+        emitOp(fb, OP_ARR_STORE, ek, 0, offA, lenA, exIdx)
+        return res
+      }
+      sl = objFSl >= 0 ? objFSl : guard.resolveVarSlot(ast, plan, ast.a[b])
+      rhs = emitExpr(ast, tbl, plan, fnMap, c, fb)
+      res = rhs
+      if a != lexer.TK_ASSIGN {
+        oldV = emitOp(fb, OP_LOCAL_GET, 0, sl, 0, 0, 0)
+        aop = a == lexer.TK_PLUSEQ ? OP_FADD : (a == lexer.TK_MINUSEQ ? OP_FSUB : (a == lexer.TK_STAREQ ? OP_FMUL : OP_FDIV))
+        res = emitOp(fb, aop, 0, 0, oldV, rhs, 0)
+      }
+      emitOp(fb, OP_LOCAL_SET, 0, sl, res, 0, 0)
+      return res
+    }
+    if k == parser.NK_COND {
+      tmpSl = newSlot(fb)
+      condV = emitExpr(ast, tbl, plan, fnMap, a, fb)
+      bbT = newBb(fb)
+      bbE = newBb(fb)
+      bbD = newBb(fb)
+      emitOp(fb, OP_CONDBR, 0, 0, condV, bbT, bbE)
+      fb.st[0] = bbT
+      tV = emitExpr(ast, tbl, plan, fnMap, b, fb)
+      emitOp(fb, OP_LOCAL_SET, 0, tmpSl, tV, 0, 0)
+      emitOp(fb, OP_BR, 0, 0, bbD, 0, 0)
+      fb.st[0] = bbE
+      eV = emitExpr(ast, tbl, plan, fnMap, c, fb)
+      emitOp(fb, OP_LOCAL_SET, 0, tmpSl, eV, 0, 0)
+      emitOp(fb, OP_BR, 0, 0, bbD, 0, 0)
+      fb.st[0] = bbD
+      return emitOp(fb, OP_LOCAL_GET, 0, tmpSl, 0, 0, 0)
+    }
+    if k == parser.NK_LOGICAL {
+      tmpSl = newSlot(fb)
+      lv = emitExpr(ast, tbl, plan, fnMap, b, fb)
+      emitOp(fb, OP_LOCAL_SET, 0, tmpSl, lv, 0, 0)
+      bbR = newBb(fb)
+      bbD = newBb(fb)
+      if a == lexer.TK_AND {
+        emitOp(fb, OP_CONDBR, 0, 0, lv, bbR, bbD)
+      } else {
+        emitOp(fb, OP_CONDBR, 0, 0, lv, bbD, bbR)
+      }
+      fb.st[0] = bbR
+      rv = emitExpr(ast, tbl, plan, fnMap, c, fb)
+      emitOp(fb, OP_LOCAL_SET, 0, tmpSl, rv, 0, 0)
+      emitOp(fb, OP_BR, 0, 0, bbD, 0, 0)
+      fb.st[0] = bbD
+      return emitOp(fb, OP_LOCAL_GET, 0, tmpSl, 0, 0, 0)
+    }
+    if k == parser.NK_CALL {
+      rOp = guard.matchArrayReduce(ast, nodeId, plan.varNameIds, plan.varStaticLen)
+      if rOp != guard.RED_NONE {
+        accSlR = guard.resolveReduceAccSlot(plan, nodeId)
+        idxSlR = guard.resolveReduceIdxSlot(plan, nodeId)
+        arrSlR = guard.resolveVarSlot(ast, plan, ast.a[ast.a[a]])
+        sLenR = plan.varStaticLen[arrSlR]
+        offR = plan.varStaticOff[arrSlR]
+        ekR = arrElemKind(plan.varTypes[arrSlR])
+        initV = emitExpr(ast, tbl, plan, fnMap, ast.children[b + 1], fb)
+        emitOp(fb, OP_LOCAL_SET, 0, accSlR, initV, 0, 0)
+        zV = emitConstF64(fb, 0.0)
+        emitOp(fb, OP_LOCAL_SET, 0, idxSlR, zV, 0, 0)
+        bbC = newBb(fb)
+        bbB = newBb(fb)
+        bbE = newBb(fb)
+        emitOp(fb, OP_BR, 0, 0, bbC, 0, 0)
+        fb.st[0] = bbC
+        ivR = emitOp(fb, OP_LOCAL_GET, 0, idxSlR, 0, 0, 0)
+        lenVR = emitConstF64(fb, sLenR + 0.0)
+        cmpR = emitOp(fb, OP_FCMP, 2, 0, ivR, lenVR, 0)
+        emitOp(fb, OP_CONDBR, 0, 0, cmpR, bbB, bbE)
+        fb.st[0] = bbB
+        emitOp(fb, OP_FUEL_CHECK, 0, 0, 1, 0, 0)
+        elV = emitOp(fb, OP_ARR_LOAD, ekR, 0, offR, sLenR, ivR)
+        curAcc = emitOp(fb, OP_LOCAL_GET, 0, accSlR, 0, 0, 0)
+        nxtAcc = curAcc
+        if rOp == guard.RED_SUM {
+          nxtAcc = emitOp(fb, OP_FADD, 0, 0, curAcc, elV, 0)
+        } else if rOp == guard.RED_SUMSQ {
+          sqV = emitOp(fb, OP_FMUL, 0, 0, elV, elV, 0)
+          nxtAcc = emitOp(fb, OP_FADD, 0, 0, curAcc, sqV, 0)
+        } else if rOp == guard.RED_MAX {
+          nxtAcc = emitOp(fb, OP_MATH2, 1, 0, curAcc, elV, 0)
+        } else if rOp == guard.RED_MIN {
+          nxtAcc = emitOp(fb, OP_MATH2, 0, 0, curAcc, elV, 0)
+        } else {
+          nxtAcc = emitOp(fb, OP_FMUL, 0, 0, curAcc, elV, 0)
+        }
+        emitOp(fb, OP_LOCAL_SET, 0, accSlR, nxtAcc, 0, 0)
+        oneR = emitConstF64(fb, 1.0)
+        nxtI = emitOp(fb, OP_FADD, 0, 0, ivR, oneR, 0)
+        emitOp(fb, OP_LOCAL_SET, 0, idxSlR, nxtI, 0, 0)
+        emitOp(fb, OP_BR, 0, 0, bbC, 0, 0)
+        fb.st[0] = bbE
+        return emitOp(fb, OP_LOCAL_GET, 0, accSlR, 0, 0, 0)
+      }
+      qOp = guard.matchArrayQuery(ast, nodeId, plan.varNameIds, plan.varStaticLen)
+      if qOp != guard.QRY_NONE {
+        resSlQ = guard.resolveReduceAccSlot(plan, nodeId)
+        idxSlQ = guard.resolveReduceIdxSlot(plan, nodeId)
+        arrSlQ = guard.resolveVarSlot(ast, plan, ast.a[ast.a[a]])
+        sLenQ = plan.varStaticLen[arrSlQ]
+        offQ = plan.varStaticOff[arrSlQ]
+        ekQ = arrElemKind(plan.varTypes[arrSlQ])
+        cmpOpQ = guard.queryPredOp(ast, nodeId)
+        rhsV = emitExpr(ast, tbl, plan, fnMap, guard.queryPredRhs(ast, nodeId), fb)
+        defV = emitConstF64(fb, qOp == guard.QRY_INDEX_OF ? -1.0 : (qOp == guard.QRY_EVERY ? 1.0 : 0.0))
+        emitOp(fb, OP_LOCAL_SET, 0, resSlQ, defV, 0, 0)
+        zQ = emitConstF64(fb, 0.0)
+        emitOp(fb, OP_LOCAL_SET, 0, idxSlQ, zQ, 0, 0)
+        qCond = newBb(fb)
+        qBody = newBb(fb)
+        qHit = newBb(fb)
+        qNext = newBb(fb)
+        qEnd = newBb(fb)
+        emitOp(fb, OP_BR, 0, 0, qCond, 0, 0)
+        fb.st[0] = qCond
+        ivQ = emitOp(fb, OP_LOCAL_GET, 0, idxSlQ, 0, 0, 0)
+        lenVQ = emitConstF64(fb, sLenQ + 0.0)
+        ltQ = emitOp(fb, OP_FCMP, 2, 0, ivQ, lenVQ, 0)
+        emitOp(fb, OP_CONDBR, 0, 0, ltQ, qBody, qEnd)
+        fb.st[0] = qBody
+        emitOp(fb, OP_FUEL_CHECK, 0, 0, 1, 0, 0)
+        elQ = emitOp(fb, OP_ARR_LOAD, ekQ, 0, offQ, sLenQ, ivQ)
+        condQ = elQ
+        if qOp == guard.QRY_INCLUDES {
+          eqQ = emitOp(fb, OP_FCMP, 0, 0, elQ, rhsV, 0)
+          nanE = emitOp(fb, OP_MATH1, 18, 0, elQ, 0, 0)
+          nanR = emitOp(fb, OP_MATH1, 18, 0, rhsV, 0, 0)
+          bothNan = emitOp(fb, OP_FMUL, 0, 0, nanE, nanR, 0)
+          condQ = emitOp(fb, OP_FADD, 0, 0, eqQ, bothNan, 0)
+        } else {
+          ccQ = cmpOpQ == lexer.TK_EQEQ ? 0 : (cmpOpQ == lexer.TK_NEQEQ ? 1 : (cmpOpQ == lexer.TK_LT ? 2 : (cmpOpQ == lexer.TK_LE ? 3 : (cmpOpQ == lexer.TK_GT ? 4 : 5))))
+          condQ = emitOp(fb, OP_FCMP, ccQ, 0, elQ, rhsV, 0)
+        }
+        if qOp == guard.QRY_EVERY {
+          emitOp(fb, OP_CONDBR, 0, 0, condQ, qNext, qHit)
+        } else {
+          emitOp(fb, OP_CONDBR, 0, 0, condQ, qHit, qNext)
+        }
+        fb.st[0] = qHit
+        hitV = qOp == guard.QRY_INDEX_OF ? ivQ : emitConstF64(fb, qOp == guard.QRY_EVERY ? 0.0 : 1.0)
+        emitOp(fb, OP_LOCAL_SET, 0, resSlQ, hitV, 0, 0)
+        emitOp(fb, OP_BR, 0, 0, qEnd, 0, 0)
+        fb.st[0] = qNext
+        oneQ = emitConstF64(fb, 1.0)
+        nxtQ = emitOp(fb, OP_FADD, 0, 0, ivQ, oneQ, 0)
+        emitOp(fb, OP_LOCAL_SET, 0, idxSlQ, nxtQ, 0, 0)
+        emitOp(fb, OP_BR, 0, 0, qCond, 0, 0)
+        fb.st[0] = qEnd
+        return emitOp(fb, OP_LOCAL_GET, 0, resSlQ, 0, 0, 0)
+      }
+      mathOp = guard.matchMathIntrinsic(ast, a, c, plan.varNameIds)
+      if mathOp != guard.MATH_NONE {
+        a0 = emitExpr(ast, tbl, plan, fnMap, ast.children[b], fb)
+        m1 = math1Code(mathOp)
+        if m1 >= 0 {
+          return emitOp(fb, OP_MATH1, m1, 0, a0, 0, 0)
+        }
+        if mathOp == guard.MATH_IMUL {
+          a1 = emitExpr(ast, tbl, plan, fnMap, ast.children[b + 1], fb)
+          return emitOp(fb, OP_BIT_BIN, 6, 0, a0, a1, 0)
+        }
+        if mathOp == guard.MATH_POW {
+          pExp = guard.matchExactIntPowExp(ast, ast.children[b + 1])
+          if pExp == 0 { return emitConstF64(fb, 1.0) }
+          if pExp == 1 { return a0 }
+          if pExp == 2 { return emitOp(fb, OP_FMUL, 0, 0, a0, a0, 0) }
+          if pExp == -1 {
+            oneP = emitConstF64(fb, 1.0)
+            return emitOp(fb, OP_FDIV, 0, 0, oneP, a0, 0)
+          }
+          a1 = emitExpr(ast, tbl, plan, fnMap, ast.children[b + 1], fb)
+          return emitOp(fb, OP_MATH2, 2, 0, a0, a1, 0)
+        }
+        a1 = emitExpr(ast, tbl, plan, fnMap, ast.children[b + 1], fb)
+        m2 = mathOp == guard.MATH_MIN ? 0 : (mathOp == guard.MATH_MAX ? 1 : (mathOp == guard.MATH_ATAN2 ? 3 : 4))
+        return emitOp(fb, OP_MATH2, m2, 0, a0, a1, 0)
+      }
+      // User function call (all f64 args)
+      calleeIdx = resolveFnIdx(tbl, ast, fnMap, ast.a[a])
+      argVals = i32[](cap: c)
+      for i in 0..c {
+        argVals.push(emitExpr(ast, tbl, plan, fnMap, ast.children[b + i], fb))
+      }
+      exOff = fb.extra.len
+      for i in 0..c { fb.extra.push(argVals[i]) }
+      return emitOp(fb, OP_CALL_FN, c, calleeIdx, exOff, 0, 0)
+    }
+    if k == parser.NK_BINARY {
+      if a == lexer.TK_STARSTAR {
+        lvP = emitExpr(ast, tbl, plan, fnMap, b, fb)
+        pExp = guard.matchExactIntPowExp(ast, c)
+        if pExp == 0 { return emitConstF64(fb, 1.0) }
+        if pExp == 1 { return lvP }
+        if pExp == 2 { return emitOp(fb, OP_FMUL, 0, 0, lvP, lvP, 0) }
+        if pExp == -1 {
+          oneP = emitConstF64(fb, 1.0)
+          return emitOp(fb, OP_FDIV, 0, 0, oneP, lvP, 0)
+        }
+        rvP = emitExpr(ast, tbl, plan, fnMap, c, fb)
+        return emitOp(fb, OP_MATH2, 2, 0, lvP, rvP, 0)
+      }
+      lv = emitExpr(ast, tbl, plan, fnMap, b, fb)
+      rv = emitExpr(ast, tbl, plan, fnMap, c, fb)
+      if a == lexer.TK_PLUS { return emitOp(fb, OP_FADD, 0, 0, lv, rv, 0) }
+      if a == lexer.TK_MINUS { return emitOp(fb, OP_FSUB, 0, 0, lv, rv, 0) }
+      if a == lexer.TK_STAR { return emitOp(fb, OP_FMUL, 0, 0, lv, rv, 0) }
+      if a == lexer.TK_SLASH { return emitOp(fb, OP_FDIV, 0, 0, lv, rv, 0) }
+      if a == lexer.TK_PERCENT { return emitOp(fb, OP_FREM, 0, 0, lv, rv, 0) }
+      if a == lexer.TK_AMP { return emitOp(fb, OP_BIT_BIN, 0, 0, lv, rv, 0) }
+      if a == lexer.TK_PIPE { return emitOp(fb, OP_BIT_BIN, 1, 0, lv, rv, 0) }
+      if a == lexer.TK_CARET { return emitOp(fb, OP_BIT_BIN, 2, 0, lv, rv, 0) }
+      if a == lexer.TK_SHL { return emitOp(fb, OP_BIT_BIN, 3, 0, lv, rv, 0) }
+      if a == lexer.TK_SHR { return emitOp(fb, OP_BIT_BIN, 4, 0, lv, rv, 0) }
+      if a == lexer.TK_USHR { return emitOp(fb, OP_BIT_BIN, 5, 0, lv, rv, 0) }
+      cc = a == lexer.TK_EQEQ ? 0 : (a == lexer.TK_NEQEQ ? 1 : (a == lexer.TK_LT ? 2 : (a == lexer.TK_LE ? 3 : (a == lexer.TK_GT ? 4 : 5))))
+      return emitOp(fb, OP_FCMP, cc, 0, lv, rv, 0)
+    }
+    return emitConstF64(fb, 0.0)
+  }
+
+  fn emitStmt(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnMap: i32[], nodeId: int, fb: FnBuf, brkBb: int, cntBb: int): bool {
+    if nodeId == parser.NO_NODE { return false }
+    k = ast.kind[nodeId]
+    a = ast.a[nodeId]
+    b = ast.b[nodeId]
+    c = ast.c[nodeId]
+    d = ast.d[nodeId]
+
+    if k == parser.NK_BLOCK {
+      for i in 0..b {
+        if emitStmt(ast, tbl, plan, fnMap, ast.children[a + i], fb, brkBb, cntBb) { return true }
+      }
+      return false
+    }
+    if k == parser.NK_BREAK {
+      emitOp(fb, OP_BR, 0, 0, brkBb, 0, 0)
+      return true
+    }
+    if k == parser.NK_CONTINUE {
+      emitOp(fb, OP_BR, 0, 0, cntBb, 0, 0)
+      return true
+    }
+    if k == parser.NK_VAR_DECL {
+      if d != parser.NO_NODE {
+        dk = ast.kind[d]
+        if dk == parser.NK_OBJECT_PAT {
+          objSl = guard.resolveVarSlot(ast, plan, ast.a[c])
+          pOffD = ast.a[d]; pLenD = ast.b[d]
+          for pi in 0..pLenD {
+            pN = ast.children[pOffD + pi]
+            fSl = guard.resolveObjFieldBySlot(ast, plan, objSl, ast.a[pN])
+            locSl = guard.resolveVarSlot(ast, plan, ast.b[pN])
+            rv = emitOp(fb, OP_LOCAL_GET, 0, fSl, 0, 0, 0)
+            emitOp(fb, OP_LOCAL_SET, 0, locSl, rv, 0, 0)
+          }
+          return false
+        }
+        if dk == parser.NK_ARRAY_PAT {
+          pOffA = ast.a[d]; pLenA = ast.b[d]
+          if ast.kind[c] == parser.NK_IDENT {
+            arrSl = guard.resolveVarSlot(ast, plan, ast.a[c])
+            ek = arrElemKind(plan.varTypes[arrSl])
+            offA = plan.varStaticOff[arrSl]
+            lenA = plan.varStaticLen[arrSl]
+            for pi in 0..pLenA {
+              elN = ast.children[pOffA + pi]
+              locSl = guard.resolveVarSlot(ast, plan, ast.a[elN])
+              piV = emitConstF64(fb, pi + 0.0)
+              lv = emitOp(fb, OP_ARR_LOAD, ek, 0, offA, lenA, piV)
+              emitOp(fb, OP_LOCAL_SET, 0, locSl, lv, 0, 0)
+            }
+          } else {
+            elOff = ast.a[c]
+            for pi in 0..pLenA {
+              elN = ast.children[pOffA + pi]
+              locSl = guard.resolveVarSlot(ast, plan, ast.a[elN])
+              ev = emitExpr(ast, tbl, plan, fnMap, ast.children[elOff + pi], fb)
+              emitOp(fb, OP_LOCAL_SET, 0, locSl, ev, 0, 0)
+            }
+          }
+          return false
+        }
+      }
+      sl = guard.resolveVarSlot(ast, plan, b)
+      if plan.varTypes[sl] == guard.VT_OBJ {
+        pOffO = ast.a[c]; pLenO = ast.b[c]
+        for pi in 0..pLenO {
+          pN = ast.children[pOffO + pi]
+          fSl = guard.resolveObjFieldBySlot(ast, plan, sl, ast.a[pN])
+          ev = emitExpr(ast, tbl, plan, fnMap, ast.c[pN], fb)
+          emitOp(fb, OP_LOCAL_SET, 0, fSl, ev, 0, 0)
+        }
+        return false
+      }
+      if plan.varTypes[sl] != guard.VT_F64 {
+        vtA = plan.varTypes[sl]
+        ekA = arrElemKind(vtA)
+        offA = plan.varStaticOff[sl]
+        sLen = plan.varStaticLen[sl]
+        byteLen = sLen * arrElemBytes(vtA)
+        if ast.kind[c] == parser.NK_ARRAY_LIT {
+          elOff = ast.a[c]
+          for ei in 0..sLen {
+            ev = emitExpr(ast, tbl, plan, fnMap, ast.children[elOff + ei], fb)
+            idxE = emitConstF64(fb, ei + 0.0)
+            exE = fb.extra.len
+            fb.extra.push(idxE); fb.extra.push(ev)
+            emitOp(fb, OP_ARR_STORE, ekA, 0, offA, sLen, exE)
+          }
+        } else if ast.kind[c] == parser.NK_CALL {
+          if sLen > 0 {
+            fillArg = ast.children[ast.b[c]]
+            isZero = ast.kind[fillArg] == parser.NK_NUM_LIT && ast.numLo[ast.a[fillArg]] == 0 && ast.numHi[ast.a[fillArg]] == 0
+            if isZero {
+              emitOp(fb, OP_ARR_ZERO, 0, 0, offA, byteLen, 0)
+            } else {
+              fv = emitExpr(ast, tbl, plan, fnMap, fillArg, fb)
+              idxSlF = newSlot(fb)
+              zF = emitConstF64(fb, 0.0)
+              emitOp(fb, OP_LOCAL_SET, 0, idxSlF, zF, 0, 0)
+              bbH = newBb(fb); bbB = newBb(fb); bbX = newBb(fb)
+              emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
+              fb.st[0] = bbH
+              ivF = emitOp(fb, OP_LOCAL_GET, 0, idxSlF, 0, 0, 0)
+              lenF = emitConstF64(fb, sLen + 0.0)
+              cmpF = emitOp(fb, OP_FCMP, 2, 0, ivF, lenF, 0)
+              emitOp(fb, OP_CONDBR, 0, 0, cmpF, bbB, bbX)
+              fb.st[0] = bbB
+              emitOp(fb, OP_FUEL_CHECK, 0, 0, 1, 0, 0)
+              exF = fb.extra.len
+              fb.extra.push(ivF); fb.extra.push(fv)
+              emitOp(fb, OP_ARR_STORE, ekA, 0, offA, sLen, exF)
+              oneF = emitConstF64(fb, 1.0)
+              nxF = emitOp(fb, OP_FADD, 0, 0, ivF, oneF, 0)
+              emitOp(fb, OP_LOCAL_SET, 0, idxSlF, nxF, 0, 0)
+              emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
+              fb.st[0] = bbX
+            }
+          }
+        } else if byteLen > 0 {
+          emitOp(fb, OP_ARR_ZERO, 0, 0, offA, byteLen, 0)
+        }
+        return false
+      }
+      v = c != parser.NO_NODE ? emitExpr(ast, tbl, plan, fnMap, c, fb) : emitConstF64(fb, 0.0)
+      emitOp(fb, OP_LOCAL_SET, 0, sl, v, 0, 0)
+      return false
+    }
+    if k == parser.NK_EXPR_STMT {
+      emitExpr(ast, tbl, plan, fnMap, a, fb)
+      return false
+    }
+    if k == parser.NK_RETURN {
+      v = a != parser.NO_NODE ? emitExpr(ast, tbl, plan, fnMap, a, fb) : emitConstF64(fb, 0.0)
+      emitOp(fb, OP_RET, 0, 0, v, 0, 0)
+      return true
+    }
+    if k == parser.NK_IF {
+      cv = emitExpr(ast, tbl, plan, fnMap, a, fb)
+      bbT = newBb(fb)
+      bbE = c != parser.NO_NODE ? newBb(fb) : -1
+      bbM = newBb(fb)
+      emitOp(fb, OP_CONDBR, 0, 0, cv, bbT, c != parser.NO_NODE ? bbE : bbM)
+      fb.st[0] = bbT
+      termT = emitStmt(ast, tbl, plan, fnMap, b, fb, brkBb, cntBb)
+      if !termT { emitOp(fb, OP_BR, 0, 0, bbM, 0, 0) }
+      termE = false
+      if c != parser.NO_NODE {
+        fb.st[0] = bbE
+        termE = emitStmt(ast, tbl, plan, fnMap, c, fb, brkBb, cntBb)
+        if !termE { emitOp(fb, OP_BR, 0, 0, bbM, 0, 0) }
+      }
+      if !(termT && termE && c != parser.NO_NODE) {
+        fb.st[0] = bbM
+        return false
+      }
+      return true
+    }
+    if k == parser.NK_SWITCH {
+      disc = emitExpr(ast, tbl, plan, fnMap, a, fb)
+      if c == 0 { return false }
+      bbEnd = newBb(fb)
+      caseBbs = i32[](cap: c)
+      for i in 0..c { caseBbs.push(newBb(fb)) }
+      defIdx = -1
+      for i in 0..c {
+        cs = ast.children[b + i]
+        if ast.a[cs] == parser.NO_NODE {
+          defIdx = i
+        } else {
+          tv = emitExpr(ast, tbl, plan, fnMap, ast.a[cs], fb)
+          cmp = emitOp(fb, OP_FCMP, 0, 0, disc, tv, 0)
+          bbNext = newBb(fb)
+          emitOp(fb, OP_CONDBR, 0, 0, cmp, caseBbs[i], bbNext)
+          fb.st[0] = bbNext
+        }
+      }
+      emitOp(fb, OP_BR, 0, 0, defIdx >= 0 ? caseBbs[defIdx] : bbEnd, 0, 0)
+      for i in 0..c {
+        fb.st[0] = caseBbs[i]
+        cs = ast.children[b + i]
+        sOff = ast.b[cs]; sLen = ast.c[cs]
+        termC = false
+        for j in 0..sLen {
+          if emitStmt(ast, tbl, plan, fnMap, ast.children[sOff + j], fb, bbEnd, cntBb) {
+            termC = true
+            break
+          }
+        }
+        if !termC {
+          emitOp(fb, OP_BR, 0, 0, i + 1 < c ? caseBbs[i + 1] : bbEnd, 0, 0)
+        }
+      }
+      fb.st[0] = bbEnd
+      return false
+    }
+    if k == parser.NK_WHILE {
+      bbH = newBb(fb); bbB = newBb(fb); bbX = newBb(fb)
+      emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
+      fb.st[0] = bbH
+      cv = emitExpr(ast, tbl, plan, fnMap, a, fb)
+      emitOp(fb, OP_CONDBR, 0, 0, cv, bbB, bbX)
+      fb.st[0] = bbB
+      emitOp(fb, OP_FUEL_CHECK, 0, 0, 1, 0, 0)
+      if !emitStmt(ast, tbl, plan, fnMap, b, fb, bbX, bbH) {
+        emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
+      }
+      fb.st[0] = bbX
+      return false
+    }
+    if k == parser.NK_DO_WHILE {
+      bbB = newBb(fb); bbC = newBb(fb); bbX = newBb(fb)
+      emitOp(fb, OP_BR, 0, 0, bbB, 0, 0)
+      fb.st[0] = bbB
+      emitOp(fb, OP_FUEL_CHECK, 0, 0, 1, 0, 0)
+      if !emitStmt(ast, tbl, plan, fnMap, a, fb, bbX, bbC) {
+        emitOp(fb, OP_BR, 0, 0, bbC, 0, 0)
+      }
+      fb.st[0] = bbC
+      cv = emitExpr(ast, tbl, plan, fnMap, b, fb)
+      emitOp(fb, OP_CONDBR, 0, 0, cv, bbB, bbX)
+      fb.st[0] = bbX
+      return false
+    }
+    if k == parser.NK_FOR {
+      if a != parser.NO_NODE {
+        if ast.kind[a] == parser.NK_VAR_DECL { emitStmt(ast, tbl, plan, fnMap, a, fb, brkBb, cntBb) }
+        else { emitExpr(ast, tbl, plan, fnMap, a, fb) }
+      }
+      bbH = newBb(fb); bbB = newBb(fb); bbU = newBb(fb); bbX = newBb(fb)
+      emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
+      fb.st[0] = bbH
+      if b != parser.NO_NODE {
+        cv = emitExpr(ast, tbl, plan, fnMap, b, fb)
+        emitOp(fb, OP_CONDBR, 0, 0, cv, bbB, bbX)
+      } else {
+        emitOp(fb, OP_BR, 0, 0, bbB, 0, 0)
+      }
+      fb.st[0] = bbB
+      emitOp(fb, OP_FUEL_CHECK, 0, 0, 1, 0, 0)
+      if !emitStmt(ast, tbl, plan, fnMap, d, fb, bbX, bbU) {
+        emitOp(fb, OP_BR, 0, 0, bbU, 0, 0)
+      }
+      fb.st[0] = bbU
+      if c != parser.NO_NODE { emitExpr(ast, tbl, plan, fnMap, c, fb) }
+      emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
+      fb.st[0] = bbX
+      return false
+    }
+    if k == parser.NK_FOR_OF {
+      idxSl = guard.resolveForOfIdxSlot(plan, nodeId)
+      varSl = guard.resolveVarSlot(ast, plan, b)
+      arrSl = guard.resolveVarSlot(ast, plan, ast.a[c])
+      sLen = plan.varStaticLen[arrSl]
+      offA = plan.varStaticOff[arrSl]
+      ekA = arrElemKind(plan.varTypes[arrSl])
+      zV = emitConstF64(fb, 0.0)
+      emitOp(fb, OP_LOCAL_SET, 0, idxSl, zV, 0, 0)
+      bbH = newBb(fb); bbB = newBb(fb); bbU = newBb(fb); bbX = newBb(fb)
+      emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
+      fb.st[0] = bbH
+      iv = emitOp(fb, OP_LOCAL_GET, 0, idxSl, 0, 0, 0)
+      lenV = emitConstF64(fb, sLen + 0.0)
+      cv = emitOp(fb, OP_FCMP, 2, 0, iv, lenV, 0)
+      emitOp(fb, OP_CONDBR, 0, 0, cv, bbB, bbX)
+      fb.st[0] = bbB
+      emitOp(fb, OP_FUEL_CHECK, 0, 0, 1, 0, 0)
+      lv = emitOp(fb, OP_ARR_LOAD, ekA, 0, offA, sLen, iv)
+      emitOp(fb, OP_LOCAL_SET, 0, varSl, lv, 0, 0)
+      if !emitStmt(ast, tbl, plan, fnMap, d, fb, bbX, bbU) {
+        emitOp(fb, OP_BR, 0, 0, bbU, 0, 0)
+      }
+      fb.st[0] = bbU
+      iv2 = emitOp(fb, OP_LOCAL_GET, 0, idxSl, 0, 0, 0)
+      oneV = emitConstF64(fb, 1.0)
+      nx = emitOp(fb, OP_FADD, 0, 0, iv2, oneV, 0)
+      emitOp(fb, OP_LOCAL_SET, 0, idxSl, nx, 0, 0)
+      emitOp(fb, OP_BR, 0, 0, bbH, 0, 0)
+      fb.st[0] = bbX
+      return false
+    }
+    return false
+  }
+
+  fn pushU16(out: u8[], v: int) {
+    out.push(v.and(255))
+    out.push(v.shr.u(8).and(255))
+  }
+
+  fn pushU32(out: u8[], v: int) {
+    out.push(v.and(255))
+    out.push(v.shr.u(8).and(255))
+    out.push(v.shr.u(16).and(255))
+    out.push(v.shr.u(24).and(255))
+  }
+
+  pure fn isValRefA(op: int): bool {
+    return op == OP_LOCAL_SET || op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV || op == OP_FREM || op == OP_FNEG || op == OP_FCMP || op == OP_BIT_BIN || op == OP_BIT_NOT || op == OP_LNOT || op == OP_MATH1 || op == OP_MATH2 || op == OP_CONDBR || op == OP_RET
+  }
+
+  pure fn isValRefB(op: int): bool {
+    return op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV || op == OP_FREM || op == OP_FCMP || op == OP_BIT_BIN || op == OP_MATH2
+  }
+
+  pure fn isValRefC(op: int): bool {
+    return op == OP_ARR_LOAD
+  }
+
+  fn serializeFn(out: u8[], name: str, paramCount: int, fb: FnBuf) {
+    nb = bytes(name)
+    pushU16(out, nb.len)
+    for i in 0..nb.len { out.push(nb[i]) }
+    pushU16(out, paramCount)
+    pushU16(out, fb.st[2]) // total local slots
+
+    nBb = fb.st[1]
+    nInst = fb.instOp.len
+    counts = i32[nBb]
+    for i in 0..nInst {
+      bb = fb.instBb[i]
+      counts[bb] = counts[bb] + 1
+    }
+    starts = i32[nBb]
+    cur = 0
+    for b in 0..nBb {
+      starts[b] = cur
+      cur += counts[b]
+    }
+    pos = i32[nBb]
+    for b in 0..nBb { pos[b] = starts[b] }
+
+    order = i32[nInst]
+    remap = i32[nInst]
+    for i in 0..nInst {
+      bb = fb.instBb[i]
+      dst = pos[bb]
+      pos[bb] = dst + 1
+      order[dst] = i
+      remap[i] = dst
+    }
+
+    pushU32(out, nBb)
+    for b in 0..nBb {
+      pushU32(out, starts[b])
+      pushU32(out, starts[b] + counts[b])
+    }
+    pushU32(out, nInst)
+    for idx in 0..nInst {
+      raw = order[idx]
+      op = fb.instOp[raw]
+      aux = fb.instAux[raw]
+      u16a = fb.instU16[raw]
+      av = fb.instA[raw]
+      bv = fb.instB[raw]
+      cv = fb.instC[raw]
+      if isValRefA(op) { av = remap[av] }
+      if isValRefB(op) { bv = remap[bv] }
+      if isValRefC(op) { cv = remap[cv] }
+      out.push(op)
+      out.push(aux)
+      pushU16(out, u16a)
+      pushU32(out, av)
+      pushU32(out, bv)
+      pushU32(out, cv)
+    }
+    pushU32(out, fb.extra.len)
+    for i in 0..fb.extra.len {
+      pushU32(out, remap[fb.extra[i]])
+    }
+  }
+
+  pure fn bytesToHex(buf: u8[]): str {
+    hex = "0123456789abcdef"
+    sb = str.builder(cap: buf.len * 2)
+    for i in 0..buf.len {
+      b = buf[i]
+      sb.push.byte(hex.byte(b.shr.u(4).and(15)))
+      sb.push.byte(hex.byte(b.and(15)))
+    }
+    return sb.str()
+  }
+
+  fn compileModule {
+    tbl = guard.buildModTableForTarget(ast, true)
+    rootOff = ast.a[ast.rootNode]
+    rootLen = ast.b[ast.rootNode]
+
+    // First pass: map eligible scalar-param functions to dense EXO1 fn indices
+    fnMap = i32[tbl.fnNameIds.len]
+    for i in 0..fnMap.len { fnMap[i] = -1 }
+
+    fnNodes = i32[](cap: 8)
+    fnStmtNodes = i32[](cap: 8)
+    expCount = 0
+    skipCount = 0
+    exportedJson = str.builder(cap: 128)
+    skippedJson = str.builder(cap: 128)
+
+    for i in 0..rootLen {
+      stmt = ast.children[rootOff + i]
+      fnN = guard.topFnNode(ast, stmt)
+      if (fnN == parser.NO_NODE) { continue }
+      plan = guard.analyzeNumericFnWithTable(ast, tbl, stmt)
+      hasArrParam = false
+      if plan.eligible {
+        for p in 0..plan.paramCount {
+          if (plan.varTypes[p] != guard.VT_F64) { hasArrParam = true }
+        }
+      }
+      if !plan.eligible || hasArrParam {
+        if skipCount > 0 { skippedJson.push(",") }
+        skippedJson.push("{\"name\":")
+        skippedJson.push(builtins.jsonQuote(plan.fnName))
+        skippedJson.push(",\"reason\":")
+        skippedJson.push(builtins.jsonQuote(hasArrParam ? "TypedArray parameter requires wasm/aot target" : plan.reason))
+        skippedJson.push("}")
+        skipCount += 1
+        continue
+      }
+      row = guard.resolveCalleeRow(ast, tbl, ast.a[fnN])
+      if row >= 0 { fnMap[row] = expCount }
+      fnNodes.push(fnN)
+      fnStmtNodes.push(stmt)
+      if expCount > 0 { exportedJson.push(",") }
+      exportedJson.push("{\"name\":")
+      exportedJson.push(builtins.jsonQuote(plan.fnName))
+      exportedJson.push(",\"params\":")
+      exportedJson.push(builtins.formatNum(plan.paramCount + 0.0))
+      exportedJson.push("}")
+      expCount += 1
+    }
+
+    mainPlan = guard.analyzeMainScript(ast, tbl)
+    hasMain = mainPlan.eligible
+    totalFns = expCount + (hasMain ? 1 : 0)
+    mainFnIdx = hasMain ? expCount : -1
+    staticMemBytes = hasMain ? mainPlan.staticMemBytes : 0
+
+    bin = u8[](cap: 512)
+    // Header: "EXO1" + fnCount(u16) + mainFnIdx(i16) + staticMemBytes(u32)
+    bin.push(69); bin.push(88); bin.push(79); bin.push(49)
+    pushU16(bin, totalFns)
+    pushU16(bin, mainFnIdx)
+    pushU32(bin, staticMemBytes)
+
+    for fi in 0..expCount {
+      stmt = fnStmtNodes[fi]
+      fnN = fnNodes[fi]
+      plan = guard.analyzeNumericFnWithTable(ast, tbl, stmt)
+      fb = newFnBuf(plan.localCount)
+      bNode = guard.fnBodyNode(ast, fnN)
+      if guard.fnIsExprBody(ast, fnN) {
+        rv = emitExpr(ast, tbl, plan, fnMap, bNode, fb)
+        emitOp(fb, OP_RET, 0, 0, rv, 0, 0)
+      } else if !emitStmt(ast, tbl, plan, fnMap, bNode, fb, -1, -1) {
+        zV = emitConstF64(fb, 0.0)
+        emitOp(fb, OP_RET, 0, 0, zV, 0, 0)
+      }
+      serializeFn(bin, plan.fnName, plan.paramCount, fb)
+    }
+
+    if hasMain {
+      fbM = newFnBuf(mainPlan.localCount)
+      terminated = false
+      for i in 0..rootLen {
+        stmt = ast.children[rootOff + i]
+        sk = ast.kind[stmt]
+        if (sk == parser.NK_FUNC_DECL || sk == parser.NK_EMPTY || guard.isEligibleTopFnStmt(tbl, stmt)) { continue }
+        if emitStmt(ast, tbl, mainPlan, fnMap, stmt, fbM, -1, -1) {
+          terminated = true
+          break
+        }
+      }
+      if !terminated {
+        zM = emitConstF64(fbM, 0.0)
+        emitOp(fbM, OP_RET, 0, 0, zM, 0, 0)
+      }
+      serializeFn(bin, "__exo_main", 0, fbM)
+    }
+
+    hexOut = bytesToHex(bin)
+    sb = str.builder(cap: 256 + hexOut.len)
+    sb.push("{\"status\":\"completed\",\"target\":\"jit\",\"hasMain\":")
+    sb.push(hasMain ? "true" : "false")
+    sb.push(",\"staticMemBytes\":")
+    sb.push(builtins.formatNum(staticMemBytes + 0.0))
+    sb.push(",\"exported\":[")
+    sb.push(exportedJson.str())
+    sb.push("],\"skipped\":[")
+    sb.push(skippedJson.str())
+    sb.push("],\"exoIrBytes\":")
+    sb.push(builtins.formatNum(bin.len + 0.0))
+    sb.push(",\"exoIrHex\":")
+    sb.push(builtins.jsonQuote(hexOut))
+    sb.push("}")
+    return sb.str()
+  }
+}

@@ -11,3 +11,5 @@ build/
 .accretive/*.db-shm
 .accretive/runs/
 .exocomp-cache/
+.cache/
+native/tpde-jit/build/

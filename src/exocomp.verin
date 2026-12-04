@@ -20,6 +20,7 @@ use ./host_bridge
 use ./aot/guard
 use ./aot/wasm_aot
 use ./aot/llvm_aot
+use ./aot/exo_ir
 
 pure fn runGuest(src: str, fuel: int, maxMem: int): str {
   memCap = maxMem > 4096 ? maxMem : 4096
@@ -188,8 +189,11 @@ pure fn aotGuest(src: str, target: str): str {
     ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
     return builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol)
   }
-  if target == "llvm" {
+  if target == "llvm" || target == "aot" {
     return llvm_aot.compileModule(ast)
+  }
+  if target == "jit" || target == "exoir" {
+    return exo_ir.compileModule(ast)
   }
   return wasm_aot.compileModule(ast)
 }
