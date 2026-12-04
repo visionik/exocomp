@@ -209,6 +209,9 @@ pure fn aotGuest(src: str, target: str): str {
   if target == "exoj-x64-avx" || target == "exoj-avx" {
     return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_X64_AVX, 8388608)
   }
+  if target == "exoj-x64-avx2" || target == "exoj-avx2" {
+    return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_X64_AVX2, 8388608)
+  }
   if target == "exoj-arm64" || target == "exoj-a64" {
     return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_ARM64, 8388608)
   }

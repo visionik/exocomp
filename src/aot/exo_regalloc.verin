@@ -11,6 +11,7 @@ interface {
   const ARCH_X64: int = 1
   const ARCH_X64_AVX: int = 2
   const ARCH_ARM64: int = 3
+  const ARCH_X64_AVX2: int = 4
 
   /// Register & spill assignment plan for one function in an `ExoSsaMod`.
   struct FnRegPlan {

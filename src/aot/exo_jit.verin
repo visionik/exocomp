@@ -20,6 +20,7 @@ interface {
   const ARCH_X64_SSE2: int = 1
   const ARCH_X64_AVX: int = 2
   const ARCH_ARM64: int = 3
+  const ARCH_X64_AVX2: int = 4
 
   /// Light-OOP compiled `EXOJ` native binary container.
   struct ExojModule {
@@ -144,14 +145,14 @@ impl {
 
     match arch {
       1 => {
-        em = exo_emit_x64.emitModule(ssa, false)
+        em = exo_emit_x64.emitModule(ssa, 0)
         if !em.ok {
           return ExojModule { ok: false, err: em.err, arch: arch, entryOffset: 0, codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[] }
         }
         return packExoj(ARCH_X64_SSE2, em.entryOffset, ssa.staticMemBytes, em.code)
       }
       2 => {
-        em = exo_emit_x64.emitModule(ssa, true)
+        em = exo_emit_x64.emitModule(ssa, 1)
         if !em.ok {
           return ExojModule { ok: false, err: em.err, arch: arch, entryOffset: 0, codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[] }
         }
@@ -163,6 +164,13 @@ impl {
           return ExojModule { ok: false, err: em.err, arch: arch, entryOffset: 0, codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[] }
         }
         return packExoj(ARCH_ARM64, em.entryOffset, ssa.staticMemBytes, em.code)
+      }
+      4 => {
+        em = exo_emit_x64.emitModule(ssa, 2)
+        if !em.ok {
+          return ExojModule { ok: false, err: em.err, arch: arch, entryOffset: 0, codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[] }
+        }
+        return packExoj(ARCH_X64_AVX2, em.entryOffset, ssa.staticMemBytes, em.code)
       }
       _ => {
         return ExojModule { ok: false, err: "Unsupported EXOJ target architecture", arch: arch, entryOffset: 0, codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[] }
@@ -180,6 +188,7 @@ impl {
       1 => "x64-sse2"
       2 => "x64-avx"
       3 => "arm64"
+      4 => "x64-avx2"
       _ => "unknown"
     }
     sb = str.builder(cap: hex.len + 192)

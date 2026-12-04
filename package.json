@@ -18,6 +18,7 @@
     "test:phase2": "node --test test/phase2.test.ts",
     "test:corpus": "node --test test/corpus.test.ts",
     "bench": "node experiments/bench.ts",
+    "oracle:jit": "node scripts/oracle-jit.ts",
     "build:dist": "node scripts/build-dist.ts",
     "build:jit": "bash native/tpde-jit/build-core.sh",
     "build:native": "bash native/tpde-jit/build-native.sh",

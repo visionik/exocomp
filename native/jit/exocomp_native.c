@@ -67,7 +67,9 @@ static const char *pick_exoj_target(const char *mode) {
 #else
   if (strcmp(mode, "jit-sse2") == 0) return "exoj-x64-sse2";
   if (strcmp(mode, "jit-avx") == 0) return "exoj-x64-avx";
+  if (strcmp(mode, "jit-avx2") == 0) return "exoj-x64-avx2";
   __builtin_cpu_init();
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return "exoj-x64-avx2";
   return __builtin_cpu_supports("avx") ? "exoj-x64-avx" : "exoj-x64-sse2";
 #endif
 }
@@ -124,7 +126,7 @@ static int run_eval(VerinMachine *m, const char *src, size_t srcLen,
         free(bin);
         if (jr.ok) {
 #if defined(EXO_ARCH_X64)
-          const char *arch = (jr.archCode == 2) ? "x86_64-avx" : "x86_64-sse2";
+          const char *arch = (jr.archCode == 4) ? "x86_64-avx2" : ((jr.archCode == 2) ? "x86_64-avx" : "x86_64-sse2");
 #else
           const char *arch = "arm64";
 #endif
@@ -146,7 +148,7 @@ static int run_eval(VerinMachine *m, const char *src, size_t srcLen,
       }
     }
     verin_rt_reset_step(hdr);
-    if (strcmp(mode, "jit") == 0 || strcmp(mode, "jit-sse2") == 0 || strcmp(mode, "jit-avx") == 0) {
+    if (strcmp(mode, "jit") == 0 || strcmp(mode, "jit-sse2") == 0 || strcmp(mode, "jit-avx") == 0 || strcmp(mode, "jit-avx2") == 0) {
       fputs("{\"status\":\"rejected\",\"kind\":\"JitNotEligible\",\"message\":\"Script not eligible for pure-verin JIT; use --mode auto or --mode dyn\"}\n", stdout);
       return 1;
     }

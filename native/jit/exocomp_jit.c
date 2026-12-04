@@ -146,17 +146,6 @@ static double exo_h_is_safe_int(double x) {
   return (fabs(x) <= 9007199254740991.0 && trunc(x) == x) ? 1.0 : 0.0;
 }
 
-static double exo_h_arr_zero(ExoCtx *ctx, double offF, double lenF) {
-  uint64_t off = (uint64_t)offF;
-  uint64_t len = (uint64_t)lenF;
-  if (off + len <= (uint64_t)ctx->scratchCap && off + len >= off) {
-    memset(ctx->scratchBase + off, 0, (size_t)len);
-  } else {
-    ctx->trapCode = TRAP_OUT_OF_MEMORY;
-  }
-  return 0.0;
-}
-
 static double exo_h_dyn_load(ExoCtx *ctx, double ekF, double offF, double idxF) {
   int ek = (int)ekF;
   int64_t offI = (int64_t)offF;
@@ -188,7 +177,9 @@ static double exo_h_dyn_store(ExoCtx *ctx, double ekF, double offF, double idxF,
   return 0.0;
 }
 
-// 128-bit Hardware SIMD Kernels (SSE2 on x86-64, NEON on Apple Silicon ARM64)
+// 128-bit Hardware SIMD Transcendental Kernels (exp_sub_max & entropy).
+// Note: u8_max, u8_sum, f64_sum, f64_dot, and u8_xor are emitted 100% inline in pure Verin
+// (128-bit SSE2/VEX, 256-bit AVX2+FMA, and 128-bit ARM64 NEON) and NEVER call into C11!
 static bool simd_check_fuel_and_range(ExoCtx *ctx, int64_t n, uint64_t off, uint64_t elemBytes) {
   if (n <= 0) return false;
   ctx->fuel -= n;
@@ -199,157 +190,6 @@ static bool simd_check_fuel_and_range(ExoCtx *ctx, int64_t n, uint64_t off, uint
     return false;
   }
   return true;
-}
-
-static double exo_h_simd_u8_max(ExoCtx *ctx, double offF, double unused1, double lenF, double initAcc) {
-  (void)unused1;
-  int64_t n = (int64_t)lenF;
-  if (n <= 0) return initAcc;
-  if (offF < 0 || !simd_check_fuel_and_range(ctx, n, (uint64_t)offF, 1)) return 0.0;
-  if (isnan(initAcc)) return initAcc;
-  const uint8_t *p = ctx->scratchBase + (uint64_t)offF;
-  uint8_t best = 0;
-  int64_t i = 0;
-#if defined(EXO_ARCH_X64)
-  __m128i vmax = _mm_setzero_si128();
-  for (; i + 16 <= n; i += 16) {
-    __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
-    vmax = _mm_max_epu8(vmax, v);
-  }
-  _Alignas(16) uint8_t tmp[16];
-  _mm_store_si128((__m128i *)tmp, vmax);
-  for (int k = 0; k < 16; ++k) if (tmp[k] > best) best = tmp[k];
-#elif defined(EXO_ARCH_A64)
-  uint8x16_t vmax = vdupq_n_u8(0);
-  for (; i + 16 <= n; i += 16) {
-    vmax = vmaxq_u8(vmax, vld1q_u8(p + i));
-  }
-  best = vmaxvq_u8(vmax);
-#endif
-  for (; i < n; ++i) if (p[i] > best) best = p[i];
-  return exo_h_fmax(initAcc, (double)best);
-}
-
-static double exo_h_simd_u8_sum(ExoCtx *ctx, double offF, double unused1, double lenF, double initAcc) {
-  (void)unused1;
-  int64_t n = (int64_t)lenF;
-  if (n <= 0) return initAcc;
-  if (offF < 0 || !simd_check_fuel_and_range(ctx, n, (uint64_t)offF, 1)) return 0.0;
-  const uint8_t *p = ctx->scratchBase + (uint64_t)offF;
-  uint64_t sum = 0;
-  int64_t i = 0;
-#if defined(EXO_ARCH_X64)
-  __m128i zero = _mm_setzero_si128();
-  __m128i acc = _mm_setzero_si128();
-  for (; i + 16 <= n; i += 16) {
-    __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
-    acc = _mm_add_epi64(acc, _mm_sad_epu8(v, zero));
-  }
-  _Alignas(16) uint64_t tmp[2];
-  _mm_store_si128((__m128i *)tmp, acc);
-  sum = tmp[0] + tmp[1];
-#elif defined(EXO_ARCH_A64)
-  for (; i + 16 <= n; i += 16) {
-    sum += (uint64_t)vaddlvq_u8(vld1q_u8(p + i));
-  }
-#endif
-  for (; i < n; ++i) sum += p[i];
-  return initAcc + (double)sum;
-}
-
-static double exo_h_simd_f64_sum(ExoCtx *ctx, double offF, double unused1, double lenF, double initAcc) {
-  (void)unused1;
-  int64_t n = (int64_t)lenF;
-  if (n <= 0) return initAcc;
-  if (offF < 0 || !simd_check_fuel_and_range(ctx, n, (uint64_t)offF, 8)) return 0.0;
-  const double *p = (const double *)(ctx->scratchBase + (uint64_t)offF);
-  double acc = initAcc;
-  int64_t i = 0;
-#if defined(EXO_ARCH_X64)
-  __m128d vsum0 = _mm_setzero_pd();
-  __m128d vsum1 = _mm_setzero_pd();
-  for (; i + 4 <= n; i += 4) {
-    vsum0 = _mm_add_pd(vsum0, _mm_loadu_pd(p + i));
-    vsum1 = _mm_add_pd(vsum1, _mm_loadu_pd(p + i + 2));
-  }
-  vsum0 = _mm_add_pd(vsum0, vsum1);
-  _Alignas(16) double tmp[2];
-  _mm_store_pd(tmp, vsum0);
-  acc += tmp[0] + tmp[1];
-#elif defined(EXO_ARCH_A64)
-  float64x2_t vsum0 = vdupq_n_f64(0.0);
-  float64x2_t vsum1 = vdupq_n_f64(0.0);
-  for (; i + 4 <= n; i += 4) {
-    vsum0 = vaddq_f64(vsum0, vld1q_f64(p + i));
-    vsum1 = vaddq_f64(vsum1, vld1q_f64(p + i + 2));
-  }
-  acc += vaddvq_f64(vaddq_f64(vsum0, vsum1));
-#endif
-  for (; i < n; ++i) acc += p[i];
-  return acc;
-}
-
-static double exo_h_simd_f64_dot(ExoCtx *ctx, double offAF, double offBF, double lenF, double initAcc) {
-  int64_t n = (int64_t)lenF;
-  if (n <= 0) return initAcc;
-  if (offAF < 0 || offBF < 0) { ctx->trapCode = TRAP_OUT_OF_BOUNDS; return 0.0; }
-  if (!simd_check_fuel_and_range(ctx, n, (uint64_t)offAF, 8)) return 0.0;
-  uint64_t offB = (uint64_t)offBF;
-  uint64_t bytes = (uint64_t)n * 8;
-  if (offB + bytes < offB || offB + bytes > (uint64_t)ctx->scratchCap) {
-    ctx->trapCode = TRAP_OUT_OF_BOUNDS;
-    return 0.0;
-  }
-  const double *pa = (const double *)(ctx->scratchBase + (uint64_t)offAF);
-  const double *pb = (const double *)(ctx->scratchBase + offB);
-  double acc = initAcc;
-  int64_t i = 0;
-#if defined(EXO_ARCH_X64)
-  __m128d vsum0 = _mm_setzero_pd();
-  __m128d vsum1 = _mm_setzero_pd();
-  for (; i + 4 <= n; i += 4) {
-    vsum0 = _mm_add_pd(vsum0, _mm_mul_pd(_mm_loadu_pd(pa + i), _mm_loadu_pd(pb + i)));
-    vsum1 = _mm_add_pd(vsum1, _mm_mul_pd(_mm_loadu_pd(pa + i + 2), _mm_loadu_pd(pb + i + 2)));
-  }
-  vsum0 = _mm_add_pd(vsum0, vsum1);
-  _Alignas(16) double tmp[2];
-  _mm_store_pd(tmp, vsum0);
-  acc += tmp[0] + tmp[1];
-#elif defined(EXO_ARCH_A64)
-  float64x2_t vsum0 = vdupq_n_f64(0.0);
-  float64x2_t vsum1 = vdupq_n_f64(0.0);
-  for (; i + 4 <= n; i += 4) {
-    vsum0 = vfmaq_f64(vsum0, vld1q_f64(pa + i), vld1q_f64(pb + i));
-    vsum1 = vfmaq_f64(vsum1, vld1q_f64(pa + i + 2), vld1q_f64(pb + i + 2));
-  }
-  acc += vaddvq_f64(vaddq_f64(vsum0, vsum1));
-#endif
-  for (; i < n; ++i) acc += pa[i] * pb[i];
-  return acc;
-}
-
-static double exo_h_simd_u8_xor(ExoCtx *ctx, double offF, double maskF, double lenF, double unused3) {
-  (void)unused3;
-  int64_t n = (int64_t)lenF;
-  if (n <= 0) return 0.0;
-  if (offF < 0 || !simd_check_fuel_and_range(ctx, n, (uint64_t)offF, 1)) return 0.0;
-  uint8_t *p = ctx->scratchBase + (uint64_t)offF;
-  uint8_t m = (uint8_t)((int64_t)maskF & 255);
-  int64_t i = 0;
-#if defined(EXO_ARCH_X64)
-  __m128i vm = _mm_set1_epi8((char)m);
-  for (; i + 16 <= n; i += 16) {
-    __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
-    _mm_storeu_si128((__m128i *)(p + i), _mm_xor_si128(v, vm));
-  }
-#elif defined(EXO_ARCH_A64)
-  uint8x16_t vm = vdupq_n_u8(m);
-  for (; i + 16 <= n; i += 16) {
-    vst1q_u8(p + i, veorq_u8(vld1q_u8(p + i), vm));
-  }
-#endif
-  for (; i < n; ++i) p[i] ^= m;
-  return 0.0;
 }
 
 #define EXO_INV_LN2 1.44269504088896340736
@@ -653,14 +493,14 @@ static void *const EXO_HELPER_TABLE[30] = {
   (void *)exo_h_atan2,
   (void *)exo_h_is_int,
   (void *)exo_h_is_safe_int,
-  (void *)exo_h_arr_zero,
+  NULL, // H_ARR_ZERO: emitted 100% inline in pure Verin (ERMS rep stosb / NEON)
   (void *)exo_h_dyn_load,
   (void *)exo_h_dyn_store,
-  (void *)exo_h_simd_u8_max,
-  (void *)exo_h_simd_u8_sum,
-  (void *)exo_h_simd_f64_sum,
-  (void *)exo_h_simd_f64_dot,
-  (void *)exo_h_simd_u8_xor,
+  NULL, // H_SIMD_U8_MAX: emitted 100% inline in pure Verin (SSE2 / AVX2 / NEON)
+  NULL, // H_SIMD_U8_SUM: emitted 100% inline in pure Verin (SSE2 / AVX2 / NEON)
+  NULL, // H_SIMD_F64_SUM: emitted 100% inline in pure Verin (SSE2 / AVX2 / NEON)
+  NULL, // H_SIMD_F64_DOT: emitted 100% inline in pure Verin (SSE2 / AVX2+FMA / NEON)
+  NULL, // H_SIMD_U8_XOR: emitted 100% inline in pure Verin (SSE2 / AVX2 / NEON)
   (void *)exo_h_simd_f64_exp_sub_max,
   (void *)exo_h_simd_f64_entropy
 };
@@ -729,7 +569,7 @@ static ExoJitResult exo_run_exoj(
   }
 
 #if defined(EXO_ARCH_X64)
-  if (arch != 1 && arch != 2) {
+  if (arch != 1 && arch != 2 && arch != 4) {
     snprintf(out.error, sizeof(out.error), "EXOJ arch=%u unsupported on x86-64 host", (unsigned)arch);
     return out;
   }
@@ -737,6 +577,12 @@ static ExoJitResult exo_run_exoj(
     __builtin_cpu_init();
     if (!__builtin_cpu_supports("avx")) {
       snprintf(out.error, sizeof(out.error), "EXOJ requires AVX but host CPU lacks AVX");
+      return out;
+    }
+  } else if (arch == 4) {
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) {
+      snprintf(out.error, sizeof(out.error), "EXOJ requires AVX2+FMA but host CPU lacks support");
       return out;
     }
   }
@@ -855,7 +701,7 @@ static ExoJitResult exo_run_exoj(
 
 static void exo_print_result_json(FILE *fp, const ExoJitResult *r) {
 #if defined(EXO_ARCH_X64)
-  const char *arch = (r->archCode == 2) ? "x86_64-avx" : "x86_64-sse2";
+  const char *arch = (r->archCode == 4) ? "x86_64-avx2" : ((r->archCode == 2) ? "x86_64-avx" : "x86_64-sse2");
 #else
   const char *arch = "arm64";
 #endif

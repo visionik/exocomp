@@ -109,13 +109,25 @@ const WORKLOADS: Array<{ name: string; code: string; relTol?: number }> = [
       return sum;
     `,
   },
+  {
+    name: "sumF64_4096_SIMD_unaligned_tail",
+    code: `
+      const pad = new Uint8Array(5);
+      const a = new Float64Array(4099);
+      for (let i: number = 0; i < 4099; i++) { a[i] = ((i * 13) & 255) * 0.125; }
+      let s: number = 0;
+      for (let i: number = 0; i < 4099; i++) { s += a[i]; }
+      return s + pad[0];
+    `,
+    relTol: 1e-11,
+  },
 ];
 
-test("Pure-Verin JIT (`EXOJ`): emits valid cross-arch binaries for x64-sse2, x64-avx, and arm64", async () => {
+test("Pure-Verin JIT (`EXOJ`): emits valid cross-arch binaries for x64-sse2, x64-avx, x64-avx2, and arm64", async () => {
   const eng = await loadExocompEngine("fast");
   try {
     const src = WORKLOADS[0].code;
-    for (const [target, archCode] of [["exoj-x64-sse2", 1], ["exoj-x64-avx", 2], ["exoj-arm64", 3]] as const) {
+    for (const [target, archCode] of [["exoj-x64-sse2", 1], ["exoj-x64-avx", 2], ["exoj-arm64", 3], ["exoj-x64-avx2", 4]] as const) {
       const res = eng.aotCompileJs(src, target);
       assert.equal(res.ok, true, `${target} compile failed: ${JSON.stringify(res)}`);
       assert.equal(res.target, "exoj");
@@ -135,10 +147,16 @@ test("Pure-Verin JIT (`EXOJ`): emits valid cross-arch binaries for x64-sse2, x64
   }
 });
 
-test("Pure-Verin JIT (`exocomp-jit` plain C11 trampoline): 7 canonical workloads match V8 bit-exact on SSE2 & AVX", { skip: !HAS_EXOJ_JIT }, async () => {
+test("Pure-Verin JIT (`exocomp-jit` plain C11 trampoline): 8 workloads match V8 bit-exact on SSE2, AVX & 256-bit AVX2+FMA", { skip: !HAS_EXOJ_JIT }, async () => {
   const eng = await loadExocompEngine("fast");
   try {
-    const targets = process.arch === "arm64" ? ["exoj-arm64"] : ["exoj-x64-sse2", "exoj-x64-avx"];
+    const cpuFlags = existsSync("/proc/cpuinfo") ? readFileSync("/proc/cpuinfo", "utf8") : "";
+    const hasAvx2 = /\bavx2\b/.test(cpuFlags) && /\bfma\b/.test(cpuFlags);
+    const targets = process.arch === "arm64"
+      ? ["exoj-arm64"]
+      : hasAvx2
+        ? ["exoj-x64-sse2", "exoj-x64-avx", "exoj-x64-avx2"]
+        : ["exoj-x64-sse2", "exoj-x64-avx"];
     for (const tgt of targets) {
       for (const w of WORKLOADS) {
         const res = eng.aotCompileJs(w.code, tgt);

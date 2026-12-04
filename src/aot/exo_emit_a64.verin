@@ -64,6 +64,7 @@ impl {
   const OFF_FUEL: int = 0
   const OFF_DEPTH: int = 8
   const OFF_TRAP: int = 16
+  const OFF_CAP: int = 20
   const OFF_SCRATCH: int = 24
   const OFF_HELPERS: int = 32
 
@@ -652,6 +653,339 @@ impl {
     bindLabel(a, lblTrueStub)
     emitPhiEdgeMoves(a, m, plan, fromBb, trueBb)
     if trueBb != nextBb { bLbl(a, bbLbls[trueBb - bbB]) }
+  }
+
+  // ---- 128-bit ARM64 NEON Vector Encoders & Inline SIMD Kernels ----
+  fn addsX(a: A64Asm, rd: int, rn: int, rm: int) {
+    emitW(a, 0xAB000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+  }
+  fn lslX3(a: A64Asm, rd: int, rn: int) {
+    // UBFM Xd, Xn, #61, #60 == LSL Xd, Xn, #3
+    emitW(a, 0xD37DF000.or(rn.and(31).shl(5)).or(rd.and(31)))
+  }
+  fn ldrQu(a: A64Asm, qt: int, rn: int, off16: int) {
+    // LDR Qt, [Xn, #(off16*16)]
+    emitW(a, 0x3DC00000.or(off16.and(0xFFF).shl(10)).or(rn.and(31).shl(5)).or(qt.and(31)))
+  }
+  fn strQu(a: A64Asm, qt: int, rn: int, off16: int) {
+    // STR Qt, [Xn, #(off16*16)]
+    emitW(a, 0x3D800000.or(off16.and(0xFFF).shl(10)).or(rn.and(31).shl(5)).or(qt.and(31)))
+  }
+  fn neonZero16B(a: A64Asm, vd: int) {
+    // MOVI Vd.16B, #0
+    emitW(a, 0x4F00E400.or(vd.and(31)))
+  }
+  fn neonDup16B(a: A64Asm, vd: int, wn: int) {
+    // DUP Vd.16B, Wn
+    emitW(a, 0x4E010C00.or(wn.and(31).shl(5)).or(vd.and(31)))
+  }
+  fn neonUmax16B(a: A64Asm, vd: int, vn: int, vm: int) {
+    emitW(a, 0x6E206400.or(vm.and(31).shl(16)).or(vn.and(31).shl(5)).or(vd.and(31)))
+  }
+  fn neonUmaxvB(a: A64Asm, bd: int, vn: int) {
+    emitW(a, 0x6E30A800.or(vn.and(31).shl(5)).or(bd.and(31)))
+  }
+  fn neonUaddlvH(a: A64Asm, hd: int, vn: int) {
+    emitW(a, 0x6E303800.or(vn.and(31).shl(5)).or(hd.and(31)))
+  }
+  fn neonUmovB0(a: A64Asm, wd: int, vn: int) {
+    emitW(a, 0x0E013C00.or(vn.and(31).shl(5)).or(wd.and(31)))
+  }
+  fn neonUmovH0(a: A64Asm, wd: int, vn: int) {
+    emitW(a, 0x0E023C00.or(vn.and(31).shl(5)).or(wd.and(31)))
+  }
+  fn neonEor16B(a: A64Asm, vd: int, vn: int, vm: int) {
+    emitW(a, 0x6E201C00.or(vm.and(31).shl(16)).or(vn.and(31).shl(5)).or(vd.and(31)))
+  }
+  fn neonFadd2D(a: A64Asm, vd: int, vn: int, vm: int) {
+    emitW(a, 0x4E60D400.or(vm.and(31).shl(16)).or(vn.and(31).shl(5)).or(vd.and(31)))
+  }
+  fn neonFmla2D(a: A64Asm, vd: int, vn: int, vm: int) {
+    emitW(a, 0x4E60CC00.or(vm.and(31).shl(16)).or(vn.and(31).shl(5)).or(vd.and(31)))
+  }
+  fn neonFaddpD(a: A64Asm, dd: int, vn: int) {
+    emitW(a, 0x7E70D800.or(vn.and(31).shl(5)).or(dd.and(31)))
+  }
+
+  /// Emit inline 128-bit ARM64 NEON SIMD kernel directly into the JIT stream.
+  /// Entry ABI (loaded by SOP_CALL): X19=ctx, D0=offAF, D1=offBF/maskF, D2=lenF, D3=initAcc.
+  /// Free caller-saved regs: X1..X17 (NEVER X18!), V4..V7, V16..V31. Output: D0.
+  fn emitInlineSimdA64(a: A64Asm, hid: int) {
+    isF64 = hid == 25 || hid == 26
+    isDot = hid == 26
+    isXor = hid == 27
+
+    lblRetInit = newLabel(a)
+    lblOof = newLabel(a)
+    lblOob = newLabel(a)
+    lblDone = newLabel(a)
+
+    // 1. X2 = n = (i64)lenF; if n <= 0 -> return initAcc (or 0.0 for xor)
+    fcvtzsXD(a, 2, 2) // X2 = (i64)D2
+    cmpXi(a, 2, 0)
+    bccLbl(a, COND_LE, lblRetInit)
+
+    // 2. X1 = offA = (i64)offAF; if offA < 0 -> OOB
+    fcvtzsXD(a, 1, 0) // X1 = (i64)D0
+    cmpXi(a, 1, 0)
+    bccLbl(a, COND_LT, lblOob)
+
+    // 3. Exact fuel accounting: ctx->fuel -= n; if <= 0 -> OutOfFuel
+    ldrXu(a, T0, CTX, OFF_FUEL)
+    subsX(a, T0, T0, 2)
+    strXu(a, T0, CTX, OFF_FUEL)
+    bccLbl(a, COND_LE, lblOof)
+
+    // 4. Unsigned bounds check for buffer A: offA + (n << (isF64 ? 3 : 0)) <= ctx->scratchCap
+    if isF64 { lslX3(a, T0, 2) } else { movX(a, T0, 2) }
+    addsX(a, T1, 1, T0) // T1 = offA + bytes; C=1 on unsigned overflow
+    bccLbl(a, COND_CS, lblOob)
+    ldrWu(a, 6, CTX, OFF_CAP) // X6 = zero-extended u32 scratchCap
+    cmpX(a, T1, 6)
+    bccLbl(a, COND_HI, lblOob)
+    ldrXu(a, 7, CTX, OFF_SCRATCH) // X7 = scratchBase
+    addX(a, 1, 7, 1) // X1 = ptrA = scratchBase + offA
+
+    // 5. For dot, also bounds-check buffer B -> X3 = scratchBase + offB
+    if isDot {
+      fcvtzsXD(a, 3, 1) // X3 = (i64)D1
+      cmpXi(a, 3, 0)
+      bccLbl(a, COND_LT, lblOob)
+      addsX(a, T1, 3, T0) // T0 already holds n*8!
+      bccLbl(a, COND_CS, lblOob)
+      cmpX(a, T1, 6)
+      bccLbl(a, COND_HI, lblOob)
+      addX(a, 3, 7, 3) // X3 = ptrB = scratchBase + offB
+    }
+
+    // 6. Kernel-specific inline 128-bit NEON SIMD loop (X5 = i = 0, X2 = n, X1 = ptrA, X3 = ptrB)
+    movzX(a, 5, 0, 0) // X5 = i = 0
+
+    if hid == 23 {
+      // ---- H_SIMD_U8_MAX (32 bytes/iter unrolled 2x NEON UMAX + UMAXV!) ----
+      fcmpD(a, 3, 3)
+      bccLbl(a, COND_VS, lblRetInit) // NaN initAcc propagates
+      neonZero16B(a, 4) // V4 = vmax0
+      neonZero16B(a, 5) // V5 = vmax1
+      movImm64(a, T3, -32, -1)
+      andX(a, 4, 2, T3) // X4 = n & ~31
+      movX(a, 8, 1)     // X8 = running ptrA
+      lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+      cmpX(a, 5, 4); bccLbl(a, COND_CS, lblVEnd)
+      bindLabel(a, lblVLoop)
+      ldrQu(a, 6, 8, 0)
+      ldrQu(a, 7, 8, 1)
+      neonUmax16B(a, 4, 4, 6)
+      neonUmax16B(a, 5, 5, 7)
+      addXi(a, 8, 8, 32)
+      addXi(a, 5, 5, 32)
+      cmpX(a, 5, 4); bccLbl(a, COND_CC, lblVLoop)
+      bindLabel(a, lblVEnd)
+      neonUmax16B(a, 4, 4, 5)
+      neonUmaxvB(a, 4, 4)
+      neonUmovB0(a, T0, 4) // W14 = best (0..255)
+      // Scalar tail
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmpX(a, 5, 2); bccLbl(a, COND_CS, lblTailEnd)
+      bindLabel(a, lblTail)
+      ldrbIdx(a, T1, 1, 5)
+      cmpX(a, T1, T0)
+      lblSkipM = newLabel(a)
+      bccLbl(a, COND_LS, lblSkipM)
+      movX(a, T0, T1)
+      bindLabel(a, lblSkipM)
+      addXi(a, 5, 5, 1)
+      cmpX(a, 5, 2); bccLbl(a, COND_CC, lblTail)
+      bindLabel(a, lblTailEnd)
+      ucvtfDW(a, 0, T0)
+      fmaxD(a, 0, 3, 0) // Single-instruction IEEE-754 FMAX!
+      bLbl(a, lblDone)
+    } else if hid == 24 {
+      // ---- H_SIMD_U8_SUM (32 bytes/iter unrolled 2x NEON UADDLV!) ----
+      movzX(a, T0, 0, 0) // X14 = sum = 0
+      movImm64(a, T3, -32, -1)
+      andX(a, 4, 2, T3) // X4 = n & ~31
+      movX(a, 8, 1)
+      lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+      cmpX(a, 5, 4); bccLbl(a, COND_CS, lblVEnd)
+      bindLabel(a, lblVLoop)
+      ldrQu(a, 6, 8, 0)
+      ldrQu(a, 7, 8, 1)
+      neonUaddlvH(a, 6, 6)
+      neonUaddlvH(a, 7, 7)
+      neonUmovH0(a, T1, 6)
+      neonUmovH0(a, T2, 7)
+      addX(a, T0, T0, T1)
+      addX(a, T0, T0, T2)
+      addXi(a, 8, 8, 32)
+      addXi(a, 5, 5, 32)
+      cmpX(a, 5, 4); bccLbl(a, COND_CC, lblVLoop)
+      bindLabel(a, lblVEnd)
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmpX(a, 5, 2); bccLbl(a, COND_CS, lblTailEnd)
+      bindLabel(a, lblTail)
+      ldrbIdx(a, T1, 1, 5)
+      addX(a, T0, T0, T1)
+      addXi(a, 5, 5, 1)
+      cmpX(a, 5, 2); bccLbl(a, COND_CC, lblTail)
+      bindLabel(a, lblTailEnd)
+      scvtfDX(a, 0, T0)
+      faddD(a, 0, 3, 0)
+      bLbl(a, lblDone)
+    } else if hid == 27 {
+      // ---- H_SIMD_U8_XOR (32 bytes/iter unrolled 2x NEON DUP + EOR!) ----
+      fcvtzsXD(a, 3, 1) // X3 = (i64)maskF
+      movImm32(a, T2, 255)
+      andW(a, 3, 3, T2) // W3 = mask & 255
+      neonDup16B(a, 4, 3) // V4.16B = mask
+      movImm64(a, T3, -32, -1)
+      andX(a, 4, 2, T3) // X4 = n & ~31
+      movX(a, 8, 1)
+      lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+      cmpX(a, 5, 4); bccLbl(a, COND_CS, lblVEnd)
+      bindLabel(a, lblVLoop)
+      ldrQu(a, 6, 8, 0)
+      ldrQu(a, 7, 8, 1)
+      neonEor16B(a, 6, 6, 4)
+      neonEor16B(a, 7, 7, 4)
+      strQu(a, 6, 8, 0)
+      strQu(a, 7, 8, 1)
+      addXi(a, 8, 8, 32)
+      addXi(a, 5, 5, 32)
+      cmpX(a, 5, 4); bccLbl(a, COND_CC, lblVLoop)
+      bindLabel(a, lblVEnd)
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmpX(a, 5, 2); bccLbl(a, COND_CS, lblTailEnd)
+      bindLabel(a, lblTail)
+      ldrbIdx(a, T1, 1, 5)
+      eorW(a, T1, T1, 3)
+      strbIdx(a, T1, 1, 5)
+      addXi(a, 5, 5, 1)
+      cmpX(a, 5, 2); bccLbl(a, COND_CC, lblTail)
+      bindLabel(a, lblTailEnd)
+      fmovDX(a, 0, XZR)
+      bLbl(a, lblDone)
+    } else if hid == 25 {
+      // ---- H_SIMD_F64_SUM (4 doubles/iter unrolled 2x NEON FADD.2D + FADDP!) ----
+      neonZero16B(a, 4) // V4 = vsum0
+      neonZero16B(a, 5) // V5 = vsum1
+      movImm64(a, T3, -4, -1)
+      andX(a, 4, 2, T3) // X4 = n & ~3
+      movX(a, 8, 1)
+      lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+      cmpX(a, 5, 4); bccLbl(a, COND_CS, lblVEnd)
+      bindLabel(a, lblVLoop)
+      ldrQu(a, 6, 8, 0)
+      ldrQu(a, 7, 8, 1)
+      neonFadd2D(a, 4, 4, 6)
+      neonFadd2D(a, 5, 5, 7)
+      addXi(a, 8, 8, 32)
+      addXi(a, 5, 5, 4)
+      cmpX(a, 5, 4); bccLbl(a, COND_CC, lblVLoop)
+      bindLabel(a, lblVEnd)
+      neonFadd2D(a, 4, 4, 5)
+      neonFaddpD(a, 4, 4)
+      faddD(a, 0, 3, 4)
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmpX(a, 5, 2); bccLbl(a, COND_CS, lblTailEnd)
+      bindLabel(a, lblTail)
+      ldrdIdx(a, 4, 1, 5)
+      faddD(a, 0, 0, 4)
+      addXi(a, 5, 5, 1)
+      cmpX(a, 5, 2); bccLbl(a, COND_CC, lblTail)
+      bindLabel(a, lblTailEnd)
+      bLbl(a, lblDone)
+    } else {
+      // ---- H_SIMD_F64_DOT (4 doubles/iter unrolled 2x NEON FMLA.2D + FADDP!) ----
+      neonZero16B(a, 4) // V4 = vsum0
+      neonZero16B(a, 5) // V5 = vsum1
+      movImm64(a, T3, -4, -1)
+      andX(a, 4, 2, T3) // X4 = n & ~3
+      movX(a, 8, 1) // running ptrA
+      movX(a, 9, 3) // running ptrB
+      lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+      cmpX(a, 5, 4); bccLbl(a, COND_CS, lblVEnd)
+      bindLabel(a, lblVLoop)
+      ldrQu(a, 6, 8, 0)
+      ldrQu(a, 16, 9, 0)
+      ldrQu(a, 7, 8, 1)
+      ldrQu(a, 17, 9, 1)
+      neonFmla2D(a, 4, 6, 16)
+      neonFmla2D(a, 5, 7, 17)
+      addXi(a, 8, 8, 32)
+      addXi(a, 9, 9, 32)
+      addXi(a, 5, 5, 4)
+      cmpX(a, 5, 4); bccLbl(a, COND_CC, lblVLoop)
+      bindLabel(a, lblVEnd)
+      neonFadd2D(a, 4, 4, 5)
+      neonFaddpD(a, 4, 4)
+      faddD(a, 0, 3, 4)
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmpX(a, 5, 2); bccLbl(a, COND_CS, lblTailEnd)
+      bindLabel(a, lblTail)
+      ldrdIdx(a, 4, 1, 5)
+      ldrdIdx(a, 5, 3, 5)
+      fmulD(a, 4, 4, 5)
+      faddD(a, 0, 0, 4)
+      addXi(a, 5, 5, 1)
+      cmpX(a, 5, 2); bccLbl(a, COND_CC, lblTail)
+      bindLabel(a, lblTailEnd)
+      bLbl(a, lblDone)
+    }
+
+    // Return-init / Trap epilogues
+    bindLabel(a, lblRetInit)
+    if isXor { fmovDX(a, 0, XZR) } else { fmovD(a, 0, 3) }
+    bLbl(a, lblDone)
+
+    bindLabel(a, lblOof)
+    movImm32(a, T0, 1) // TRAP_OUT_OF_FUEL
+    strWu(a, T0, CTX, OFF_TRAP)
+    fmovDX(a, 0, XZR)
+    bLbl(a, lblDone)
+
+    bindLabel(a, lblOob)
+    movImm32(a, T0, 3) // TRAP_OUT_OF_BOUNDS
+    strWu(a, T0, CTX, OFF_TRAP)
+    fmovDX(a, 0, XZR)
+
+    bindLabel(a, lblDone)
+  }
+
+  /// Emit inline bounds-checked `arr_zero(ctx, offF, lenF)` using 32-byte/iter NEON zero stores (0 C calls!).
+  fn emitInlineArrZeroA64(a: A64Asm) {
+    lblOom = newLabel(a); lblDone = newLabel(a)
+    fcvtzsXD(a, 1, 0) // X1 = off
+    fcvtzsXD(a, 2, 1) // X2 = len
+    cmpXi(a, 2, 0); bccLbl(a, COND_LE, lblDone)
+    cmpXi(a, 1, 0); bccLbl(a, COND_LT, lblOom)
+    addsX(a, T1, 1, 2); bccLbl(a, COND_CS, lblOom)
+    ldrWu(a, 6, CTX, OFF_CAP); cmpX(a, T1, 6); bccLbl(a, COND_HI, lblOom)
+    ldrXu(a, 7, CTX, OFF_SCRATCH); addX(a, 1, 7, 1) // X1 = ptr
+    neonZero16B(a, 4)
+    movzX(a, 5, 0, 0)
+    movImm64(a, T3, -32, -1); andX(a, 4, 2, T3)
+    movX(a, 8, 1)
+    lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+    cmpX(a, 5, 4); bccLbl(a, COND_CS, lblVEnd)
+    bindLabel(a, lblVLoop)
+    strQu(a, 4, 8, 0); strQu(a, 4, 8, 1)
+    addXi(a, 8, 8, 32); addXi(a, 5, 5, 32)
+    cmpX(a, 5, 4); bccLbl(a, COND_CC, lblVLoop)
+    bindLabel(a, lblVEnd)
+    lblTailEnd = newLabel(a); lblTail = newLabel(a)
+    cmpX(a, 5, 2); bccLbl(a, COND_CS, lblTailEnd)
+    bindLabel(a, lblTail)
+    strbIdx(a, XZR, 1, 5)
+    addXi(a, 5, 5, 1)
+    cmpX(a, 5, 2); bccLbl(a, COND_CC, lblTail)
+    bindLabel(a, lblTailEnd)
+    bLbl(a, lblDone)
+    bindLabel(a, lblOom)
+    movImm32(a, T0, 4) // TRAP_OUT_OF_MEMORY
+    strWu(a, T0, CTX, OFF_TRAP)
+    bindLabel(a, lblDone)
+    fmovDX(a, 0, XZR)
   }
 
   fn emitModule {
@@ -1253,7 +1587,14 @@ impl {
               if imm0 < m.fnCount {
                 blUserFn(a, imm0)
               } else {
-                callHelperIdx(a, imm0 - m.fnCount)
+                hid = imm0 - m.fnCount
+                if hid == 20 {
+                  emitInlineArrZeroA64(a)
+                } else if hid >= 23 && hid <= 27 {
+                  emitInlineSimdA64(a, hid)
+                } else {
+                  callHelperIdx(a, hid)
+                }
               }
               storeFpVal(a, plan, iv, 0)
             }

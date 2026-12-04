@@ -18,8 +18,8 @@ interface {
   }
 
   /// Compile an `ExoSsaMod` directly into position-independent x86-64 machine code.
-  /// Set `useAvx = true` for pure 3-operand VEX AVX codegen (zero SSE/AVX mixing).
-  pure fn emitModule(m: exo_ssa.ExoSsaMod, useAvx: bool): X64Module
+  /// `avxLevel`: 0 = SSE2/SSE4.1 (128-bit SIMD), 1 = VEX AVX (128-bit SIMD), 2 = VEX AVX2 + FMA (256-bit SIMD).
+  pure fn emitModule(m: exo_ssa.ExoSsaMod, avxLevel: int): X64Module
 }
 
 impl {
@@ -64,12 +64,14 @@ impl {
   const OFF_FUEL: int = 0
   const OFF_DEPTH: int = 8
   const OFF_TRAP: int = 16
+  const OFF_CAP: int = 20
   const OFF_SCRATCH: int = 24
   const OFF_HELPERS: int = 32
 
   /// Light-OOP x86-64 byte assembler with label fixups & embedded RIP-relative f64 constant pool.
   struct X64Asm {
     useAvx: bool
+    avxLevel: int
     code: u8[]
     // Local label offsets (-1 = unbound) & rel32 patch list
     lblOff: i32[]
@@ -85,9 +87,10 @@ impl {
     callFixFn: i32[]
   }
 
-  fn newAsm(useAvx: bool): X64Asm {
+  fn newAsm(avxLevel: int): X64Asm {
     return X64Asm {
-      useAvx: useAvx,
+      useAvx: avxLevel >= 1,
+      avxLevel: avxLevel,
       code: u8[](cap: 1024),
       lblOff: i32[](cap: 64),
       fixPos: i32[](cap: 64),
@@ -143,14 +146,19 @@ impl {
     b1(a, 64.or(v))
   }
 
-  /// Emit 3-byte VEX prefix (C4): mapSel (1=0F, 2=0F38, 3=0F3A), pp (0=none, 1=66, 2=F3, 3=F2).
-  fn vex3(a: X64Asm, r: int, x: int, b: int, mapSel: int, w: int, vvvv: int, pp: int) {
+  /// Emit 3-byte VEX prefix (C4) with explicit vector length `l` (0=128-bit XMM, 1=256-bit YMM).
+  fn vex3L(a: X64Asm, r: int, x: int, b: int, mapSel: int, w: int, vvvv: int, l: int, pp: int) {
     rInv = 1 - r.shr.u(3).and(1)
     xInv = 1 - x.shr.u(3).and(1)
     bInv = 1 - b.shr.u(3).and(1)
     b1Val = rInv.shl(7).or(xInv.shl(6)).or(bInv.shl(5)).or(mapSel)
-    b2Val = w.shl(7).or((15 - vvvv.and(15)).shl(3)).or(pp)
+    b2Val = w.shl(7).or((15 - vvvv.and(15)).shl(3)).or(l.shl(2)).or(pp)
     b3(a, 0xC4, b1Val, b2Val)
+  }
+
+  /// Emit 3-byte VEX prefix (C4, L=0): mapSel (1=0F, 2=0F38, 3=0F3A), pp (0=none, 1=66, 2=F3, 3=F2).
+  fn vex3(a: X64Asm, r: int, x: int, b: int, mapSel: int, w: int, vvvv: int, pp: int) {
+    vex3L(a, r, x, b, mapSel, w, vvvv, 0, pp)
   }
 
   /// Emit ModRM + optional SIB + disp for `[base + disp]` with register field `reg`.
@@ -170,17 +178,22 @@ impl {
     }
   }
 
-  /// Emit ModRM + SIB for `[base + idx*(1<<scale)]` (idx != RSP).
-  fn emitMemIdx(a: X64Asm, reg: int, base: int, idx: int, scale: int) {
+  /// Emit ModRM + SIB + optional disp8 for `[base + idx*(1<<scale) + disp8]` (idx != RSP).
+  fn emitMemIdxDisp(a: X64Asm, reg: int, base: int, idx: int, scale: int, disp8: int) {
     bLow = base.and(7)
     iLow = idx.and(7)
     sib = scale.shl(6).or(iLow.shl(3)).or(bLow)
-    if bLow == 5 {
-      b2(a, modrm(1, reg, 4), sib)
-      b1(a, 0)
-    } else {
+    if disp8 == 0 && bLow != 5 {
       b2(a, modrm(0, reg, 4), sib)
+    } else {
+      b2(a, modrm(1, reg, 4), sib)
+      b1(a, disp8.and(255))
     }
+  }
+
+  /// Emit ModRM + SIB for `[base + idx*(1<<scale)]` (idx != RSP).
+  fn emitMemIdx(a: X64Asm, reg: int, base: int, idx: int, scale: int) {
+    emitMemIdxDisp(a, reg, base, idx, scale, 0)
   }
 
   // ---- GP Instructions ----
@@ -292,6 +305,28 @@ impl {
   fn cmp64rr(a: X64Asm, lhs: int, rhs: int) {
     rex(a, 1, rhs, 0, lhs)
     b2(a, 0x39, modrm(3, rhs, lhs))
+  }
+  fn cmp32rr(a: X64Asm, lhs: int, rhs: int) {
+    rex(a, 0, rhs, 0, lhs)
+    b2(a, 0x39, modrm(3, rhs, lhs))
+  }
+  fn mov32rm(a: X64Asm, dst: int, base: int, disp: int) {
+    rex(a, 0, dst, 0, base)
+    b1(a, 0x8B)
+    emitMemBaseDisp(a, dst, base, disp)
+  }
+  fn shl64i(a: X64Asm, dst: int, imm8: int) {
+    rex(a, 1, 0, 0, dst)
+    b3(a, 0xC1, modrm(3, 4, dst), imm8.and(63))
+  }
+  fn and64ri8(a: X64Asm, dst: int, imm8: int) {
+    rex(a, 1, 0, 0, dst)
+    b3(a, 0x83, modrm(3, 4, dst), imm8.and(255))
+  }
+  fn and32ri(a: X64Asm, dst: int, imm: int) {
+    rex(a, 0, 0, 0, dst)
+    b2(a, 0x81, modrm(3, 4, dst))
+    u32le(a, imm)
   }
   fn test64rr(a: X64Asm, r: int) {
     rex(a, 1, r, 0, r)
@@ -719,11 +754,418 @@ impl {
     if falseBb != nextBb { jmpLbl(a, fLbl) }
   }
 
+  // ---- 128-bit SSE2/VEX & 256-bit AVX2/FMA Inline Vector Encoders ----
+  fn vecBin128(a: X64Asm, op: int, dst: int, src: int) {
+    if a.useAvx {
+      vex3L(a, dst, 0, src, 1, 0, dst, 0, 1); b2(a, op, modrm(3, dst, src))
+    } else {
+      b1(a, 0x66); rex(a, 0, dst, 0, src); b3(a, 0x0F, op, modrm(3, dst, src))
+    }
+  }
+  fn vecBin128Mem(a: X64Asm, op: int, dst: int, base: int, idx: int, scale: int, disp8: int) {
+    if a.useAvx {
+      vex3L(a, dst, idx, base, 1, 0, dst, 0, 1); b1(a, op); emitMemIdxDisp(a, dst, base, idx, scale, disp8)
+    } else {
+      // Legacy SSE2 memory operands require 16-byte alignment -> load unaligned into X15 first!
+      if scale == 3 { vecLoadPd128(a, X15, base, idx, disp8) } else { vecLoadU128(a, X15, base, idx, disp8) }
+      vecBin128(a, op, dst, X15)
+    }
+  }
+  fn vecMovdqa128(a: X64Asm, dst: int, src: int) {
+    if dst == src { return }
+    if a.useAvx {
+      vex3L(a, dst, 0, src, 1, 0, 0, 0, 1); b2(a, 0x6F, modrm(3, dst, src))
+    } else {
+      b1(a, 0x66); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x6F, modrm(3, dst, src))
+    }
+  }
+  fn vecLoadU128(a: X64Asm, dst: int, base: int, idx: int, disp8: int) {
+    if a.useAvx {
+      vex3L(a, dst, idx, base, 1, 0, 0, 0, 2); b1(a, 0x6F); emitMemIdxDisp(a, dst, base, idx, 0, disp8)
+    } else {
+      b1(a, 0xF3); rex(a, 0, dst, idx, base); b2(a, 0x0F, 0x6F); emitMemIdxDisp(a, dst, base, idx, 0, disp8)
+    }
+  }
+  fn vecStoreU128(a: X64Asm, base: int, idx: int, disp8: int, src: int) {
+    if a.useAvx {
+      vex3L(a, src, idx, base, 1, 0, 0, 0, 2); b1(a, 0x7F); emitMemIdxDisp(a, src, base, idx, 0, disp8)
+    } else {
+      b1(a, 0xF3); rex(a, 0, src, idx, base); b2(a, 0x0F, 0x7F); emitMemIdxDisp(a, src, base, idx, 0, disp8)
+    }
+  }
+  fn vecLoadPd128(a: X64Asm, dst: int, base: int, idx: int, disp8: int) {
+    if a.useAvx {
+      vex3L(a, dst, idx, base, 1, 0, 0, 0, 1); b1(a, 0x10); emitMemIdxDisp(a, dst, base, idx, 3, disp8)
+    } else {
+      b1(a, 0x66); rex(a, 0, dst, idx, base); b2(a, 0x0F, 0x10); emitMemIdxDisp(a, dst, base, idx, 3, disp8)
+    }
+  }
+  fn vecPsrldq128(a: X64Asm, dst: int, imm8: int) {
+    if a.useAvx {
+      vex3L(a, 0, 0, dst, 1, 0, dst, 0, 1); b3(a, 0x73, modrm(3, 3, dst), imm8.and(255))
+    } else {
+      b1(a, 0x66); rex(a, 0, 0, 0, dst); b3(a, 0x0F, 0x73, modrm(3, 3, dst)); b1(a, imm8.and(255))
+    }
+  }
+  fn vecPshufd128(a: X64Asm, dst: int, src: int, imm8: int) {
+    if a.useAvx {
+      vex3L(a, dst, 0, src, 1, 0, 0, 0, 1); b3(a, 0x70, modrm(3, dst, src), imm8.and(255))
+    } else {
+      b1(a, 0x66); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x70, modrm(3, dst, src)); b1(a, imm8.and(255))
+    }
+  }
+  fn vecUnpckhpd128(a: X64Asm, dst: int, src: int) {
+    if a.useAvx {
+      vex3L(a, dst, 0, src, 1, 0, dst, 0, 1); b2(a, 0x15, modrm(3, dst, src))
+    } else {
+      b1(a, 0x66); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x15, modrm(3, dst, src))
+    }
+  }
+
+  // 256-bit AVX2 + FMA helpers (L=1)
+  fn vecBin256(a: X64Asm, op: int, dst: int, lhs: int, rhs: int) {
+    vex3L(a, dst, 0, rhs, 1, 0, lhs, 1, 1); b2(a, op, modrm(3, dst, rhs))
+  }
+  fn vecBin256Mem(a: X64Asm, op: int, dst: int, lhs: int, base: int, idx: int, scale: int, disp8: int) {
+    vex3L(a, dst, idx, base, 1, 0, lhs, 1, 1); b1(a, op); emitMemIdxDisp(a, dst, base, idx, scale, disp8)
+  }
+  fn vecLoadU256(a: X64Asm, dst: int, base: int, idx: int, disp8: int) {
+    vex3L(a, dst, idx, base, 1, 0, 0, 1, 2); b1(a, 0x6F); emitMemIdxDisp(a, dst, base, idx, 0, disp8)
+  }
+  fn vecStoreU256(a: X64Asm, base: int, idx: int, disp8: int, src: int) {
+    vex3L(a, src, idx, base, 1, 0, 0, 1, 2); b1(a, 0x7F); emitMemIdxDisp(a, src, base, idx, 0, disp8)
+  }
+  fn vecLoadPd256(a: X64Asm, dst: int, base: int, idx: int, disp8: int) {
+    vex3L(a, dst, idx, base, 1, 0, 0, 1, 1); b1(a, 0x10); emitMemIdxDisp(a, dst, base, idx, 3, disp8)
+  }
+  fn vecFmadd231Pd256Mem(a: X64Asm, acc: int, mulReg: int, base: int, idx: int, disp8: int) {
+    // VEX.256.66.0F38.W1 B8 /r -> acc += mulReg * [base + idx*8 + disp8]
+    vex3L(a, acc, idx, base, 2, 1, mulReg, 1, 1); b1(a, 0xB8); emitMemIdxDisp(a, acc, base, idx, 3, disp8)
+  }
+  fn vecPbroadcastb256(a: X64Asm, dst: int, srcXmm: int) {
+    vex3L(a, dst, 0, srcXmm, 2, 0, 0, 1, 1); b2(a, 0x78, modrm(3, dst, srcXmm))
+  }
+  fn vecExtractI128Hi(a: X64Asm, dstXmm: int, srcYmm: int) {
+    vex3L(a, srcYmm, 0, dstXmm, 3, 0, 0, 1, 1); b3(a, 0x39, modrm(3, srcYmm, dstXmm), 1)
+  }
+  fn vecExtractF128Hi(a: X64Asm, dstXmm: int, srcYmm: int) {
+    vex3L(a, srcYmm, 0, dstXmm, 3, 0, 0, 1, 1); b3(a, 0x19, modrm(3, srcYmm, dstXmm), 1)
+  }
+
+  /// Emit inline hardware SSE2 / AVX / 256-bit AVX2+FMA SIMD kernel directly into the JIT stream.
+  /// Entry ABI (already loaded by SOP_CALL): RBX=ctx, XMM0=offAF, XMM1=offBF/maskF, XMM2=lenF, XMM3=initAcc.
+  /// Output: XMM0 = result double; sets ctx->trapCode on OutOfFuel (1) or OutOfBounds (3).
+  fn emitInlineSimdX64(a: X64Asm, hid: int) {
+    isF64 = hid == 25 || hid == 26
+    isDot = hid == 26
+    isXor = hid == 27
+    use256 = a.avxLevel >= 2
+
+    lblRetInit = newLabel(a)
+    lblOof = newLabel(a)
+    lblOob = newLabel(a)
+    lblDone = newLabel(a)
+
+    // 1. n = (i64)lenF; if n <= 0 -> return initAcc (or 0.0 for xor)
+    fpCvttsd2si64(a, RCX, 2)
+    test64rr(a, RCX)
+    jccLbl(a, CC_LE, lblRetInit)
+
+    // 2. offA = (i64)offAF; if offA < 0 -> OOB
+    fpCvttsd2si64(a, RSI, 0)
+    test64rr(a, RSI)
+    jccLbl(a, CC_L, lblOob)
+
+    // 3. Exact fuel accounting: ctx->fuel -= n; if <= 0 -> OutOfFuel
+    sub64mr(a, RBX, OFF_FUEL, RCX)
+    jccLbl(a, CC_LE, lblOof)
+
+    // 4. Unsigned bounds check for buffer A: offA + (n << (isF64 ? 3 : 0)) <= ctx->scratchCap
+    mov64rr(a, RAX, RCX)
+    if isF64 { shl64i(a, RAX, 3) }
+    add64rr(a, RAX, RSI)
+    jccLbl(a, CC_B, lblOob)
+    mov32rm(a, R9, RBX, OFF_CAP)
+    cmp64rr(a, RAX, R9)
+    jccLbl(a, CC_A, lblOob)
+    mov64rm(a, R10, RBX, OFF_SCRATCH)
+    add64rr(a, RSI, R10)
+
+    // 5. For dot, also bounds-check buffer B -> RDI = scratchBase + offB
+    if isDot {
+      fpCvttsd2si64(a, RDI, 1)
+      test64rr(a, RDI)
+      jccLbl(a, CC_L, lblOob)
+      mov64rr(a, RAX, RCX)
+      shl64i(a, RAX, 3)
+      add64rr(a, RAX, RDI)
+      jccLbl(a, CC_B, lblOob)
+      cmp64rr(a, RAX, R9)
+      jccLbl(a, CC_A, lblOob)
+      add64rr(a, RDI, R10)
+    }
+
+    // 6. Kernel-specific inline SIMD loop (R8 = i = 0, RCX = n, RSI = ptrA, RDI = ptrB)
+    xor32rr(a, R8, R8)
+
+    if hid == 23 {
+      // ---- H_SIMD_U8_MAX ----
+      fpUcomisd(a, 3, 3)
+      jccLbl(a, CC_P, lblRetInit) // NaN initAcc propagates
+      if use256 {
+        vecBin256(a, 0xEF, 4, 4, 4) // vpxor ymm4, ymm4, ymm4
+        vecBin256(a, 0xEF, 5, 5, 5)
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -64)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecBin256Mem(a, 0xDE, 4, 4, RSI, R8, 0, 0)
+        vecBin256Mem(a, 0xDE, 5, 5, RSI, R8, 0, 32)
+        add64ri(a, R8, 64); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+        vecBin256(a, 0xDE, 4, 4, 5)
+        vecExtractI128Hi(a, 5, 4)
+        vzeroupper(a)
+        vecBin128(a, 0xDE, 4, 5)
+      } else {
+        vecBin128(a, 0xEF, 4, 4)
+        vecBin128(a, 0xEF, 5, 5)
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -32)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecBin128Mem(a, 0xDE, 4, RSI, R8, 0, 0)
+        vecBin128Mem(a, 0xDE, 5, RSI, R8, 0, 16)
+        add64ri(a, R8, 32); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+        vecBin128(a, 0xDE, 4, 5)
+      }
+      // Horizontal max of 16 bytes in XMM4 -> RAX
+      vecMovdqa128(a, 5, 4); vecPsrldq128(a, 5, 8); vecBin128(a, 0xDE, 4, 5)
+      vecMovdqa128(a, 5, 4); vecPsrldq128(a, 5, 4); vecBin128(a, 0xDE, 4, 5)
+      vecMovdqa128(a, 5, 4); vecPsrldq128(a, 5, 2); vecBin128(a, 0xDE, 4, 5)
+      vecMovdqa128(a, 5, 4); vecPsrldq128(a, 5, 1); vecBin128(a, 0xDE, 4, 5)
+      fpMovX2G(a, RAX, 4); and32ri(a, RAX, 255)
+      // Scalar tail
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmp64rr(a, R8, RCX); jccLbl(a, CC_AE, lblTailEnd)
+      bindLabel(a, lblTail)
+      gpLoadIdxU8(a, R11, RSI, R8)
+      cmp32rr(a, R11, RAX)
+      lblSkipM = newLabel(a)
+      jccLbl(a, CC_BE, lblSkipM)
+      mov32rr(a, RAX, R11)
+      bindLabel(a, lblSkipM)
+      add64ri(a, R8, 1); cmp64rr(a, R8, RCX); jccLbl(a, CC_B, lblTail)
+      bindLabel(a, lblTailEnd)
+      fpCvtsi2sd32(a, 0, RAX)
+      // IEEE-754 fmax(initAcc, best) where initAcc is non-NaN and best >= +0.0
+      fpUcomisd(a, 3, 0)
+      jccLbl(a, CC_BE, lblDone)
+      fpMovrr(a, 0, 3)
+      jmpLbl(a, lblDone)
+    } else if hid == 24 {
+      // ---- H_SIMD_U8_SUM ----
+      if use256 {
+        vecBin256(a, 0xEF, 4, 4, 4) // acc0
+        vecBin256(a, 0xEF, 5, 5, 5) // acc1
+        vecBin256(a, 0xEF, 6, 6, 6) // zero
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -64)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecLoadU256(a, 7, RSI, R8, 0); vecBin256(a, 0xF6, 7, 7, 6); vecBin256(a, 0xD4, 4, 4, 7)
+        vecLoadU256(a, 8, RSI, R8, 32); vecBin256(a, 0xF6, 8, 8, 6); vecBin256(a, 0xD4, 5, 5, 8)
+        add64ri(a, R8, 64); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+        vecBin256(a, 0xD4, 4, 4, 5)
+        vecExtractI128Hi(a, 5, 4)
+        vzeroupper(a)
+        vecBin128(a, 0xD4, 4, 5)
+      } else {
+        vecBin128(a, 0xEF, 4, 4)
+        vecBin128(a, 0xEF, 5, 5)
+        vecBin128(a, 0xEF, 6, 6)
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -32)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecLoadU128(a, 7, RSI, R8, 0); vecBin128(a, 0xF6, 7, 6); vecBin128(a, 0xD4, 4, 7)
+        vecLoadU128(a, 8, RSI, R8, 16); vecBin128(a, 0xF6, 8, 6); vecBin128(a, 0xD4, 5, 8)
+        add64ri(a, R8, 32); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+        vecBin128(a, 0xD4, 4, 5)
+      }
+      // Horizontal 2x u64 -> RAX
+      vecMovdqa128(a, 5, 4); vecPsrldq128(a, 5, 8); vecBin128(a, 0xD4, 4, 5)
+      fpMovX2G(a, RAX, 4)
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmp64rr(a, R8, RCX); jccLbl(a, CC_AE, lblTailEnd)
+      bindLabel(a, lblTail)
+      gpLoadIdxU8(a, R11, RSI, R8); add64rr(a, RAX, R11)
+      add64ri(a, R8, 1); cmp64rr(a, R8, RCX); jccLbl(a, CC_B, lblTail)
+      bindLabel(a, lblTailEnd)
+      fpCvtsi2sd64(a, 0, RAX)
+      fpBin3(a, 0x58, 0, 3, 0) // initAcc + (double)sum
+      jmpLbl(a, lblDone)
+    } else if hid == 27 {
+      // ---- H_SIMD_U8_XOR ----
+      fpCvttsd2si64(a, RAX, 1); and32ri(a, RAX, 255)
+      if use256 {
+        fpMovG2X(a, 6, RAX); vecPbroadcastb256(a, 6, 6)
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -64)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecLoadU256(a, 4, RSI, R8, 0); vecBin256(a, 0xEF, 4, 4, 6); vecStoreU256(a, RSI, R8, 0, 4)
+        vecLoadU256(a, 5, RSI, R8, 32); vecBin256(a, 0xEF, 5, 5, 6); vecStoreU256(a, RSI, R8, 32, 5)
+        add64ri(a, R8, 64); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+        vzeroupper(a)
+      } else {
+        fpMovG2X(a, 6, RAX)
+        vecBin128(a, 0x60, 6, 6) // punpcklbw
+        vecBin128(a, 0x61, 6, 6) // punpcklwd
+        vecPshufd128(a, 6, 6, 0)
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -32)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecLoadU128(a, 4, RSI, R8, 0); vecBin128(a, 0xEF, 4, 6); vecStoreU128(a, RSI, R8, 0, 4)
+        vecLoadU128(a, 5, RSI, R8, 16); vecBin128(a, 0xEF, 5, 6); vecStoreU128(a, RSI, R8, 16, 5)
+        add64ri(a, R8, 32); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+      }
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmp64rr(a, R8, RCX); jccLbl(a, CC_AE, lblTailEnd)
+      bindLabel(a, lblTail)
+      gpLoadIdxU8(a, R11, RSI, R8); xor32rr(a, R11, RAX); gpStoreIdxU8(a, RSI, R8, R11)
+      add64ri(a, R8, 1); cmp64rr(a, R8, RCX); jccLbl(a, CC_B, lblTail)
+      bindLabel(a, lblTailEnd)
+      fpZero(a, 0)
+      jmpLbl(a, lblDone)
+    } else if hid == 25 {
+      // ---- H_SIMD_F64_SUM ----
+      if use256 {
+        vecBin256(a, 0x57, 4, 4, 4) // vxorpd ymm4
+        vecBin256(a, 0x57, 5, 5, 5)
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -8)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecBin256Mem(a, 0x58, 4, 4, RSI, R8, 3, 0)
+        vecBin256Mem(a, 0x58, 5, 5, RSI, R8, 3, 32)
+        add64ri(a, R8, 8); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+        vecBin256(a, 0x58, 4, 4, 5)
+        vecExtractF128Hi(a, 5, 4)
+        vzeroupper(a)
+        vecBin128(a, 0x58, 4, 5)
+      } else {
+        fpZero(a, 4); fpZero(a, 5)
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -4)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecBin128Mem(a, 0x58, 4, RSI, R8, 3, 0)
+        vecBin128Mem(a, 0x58, 5, RSI, R8, 3, 16)
+        add64ri(a, R8, 4); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+        vecBin128(a, 0x58, 4, 5)
+      }
+      vecMovdqa128(a, 5, 4); vecUnpckhpd128(a, 5, 5)
+      fpBin3(a, 0x58, 4, 4, 5)
+      fpBin3(a, 0x58, 0, 3, 4)
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmp64rr(a, R8, RCX); jccLbl(a, CC_AE, lblTailEnd)
+      bindLabel(a, lblTail)
+      fpLoadIdxF64(a, 4, RSI, R8); fpBin3(a, 0x58, 0, 0, 4)
+      add64ri(a, R8, 1); cmp64rr(a, R8, RCX); jccLbl(a, CC_B, lblTail)
+      bindLabel(a, lblTailEnd)
+      jmpLbl(a, lblDone)
+    } else {
+      // ---- H_SIMD_F64_DOT (26) ----
+      if use256 {
+        vecBin256(a, 0x57, 4, 4, 4) // acc0
+        vecBin256(a, 0x57, 5, 5, 5) // acc1
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -8)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecLoadPd256(a, 6, RSI, R8, 0); vecFmadd231Pd256Mem(a, 4, 6, RDI, R8, 0)
+        vecLoadPd256(a, 7, RSI, R8, 32); vecFmadd231Pd256Mem(a, 5, 7, RDI, R8, 32)
+        add64ri(a, R8, 8); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+        vecBin256(a, 0x58, 4, 4, 5)
+        vecExtractF128Hi(a, 5, 4)
+        vzeroupper(a)
+        vecBin128(a, 0x58, 4, 5)
+      } else {
+        fpZero(a, 4); fpZero(a, 5)
+        mov64rr(a, RDX, RCX); and64ri8(a, RDX, -4)
+        lblVEnd = newLabel(a); lblVLoop = newLabel(a)
+        cmp64rr(a, R8, RDX); jccLbl(a, CC_AE, lblVEnd)
+        bindLabel(a, lblVLoop)
+        vecLoadPd128(a, 6, RSI, R8, 0); vecBin128Mem(a, 0x59, 6, RDI, R8, 3, 0); vecBin128(a, 0x58, 4, 6)
+        vecLoadPd128(a, 7, RSI, R8, 16); vecBin128Mem(a, 0x59, 7, RDI, R8, 3, 16); vecBin128(a, 0x58, 5, 7)
+        add64ri(a, R8, 4); cmp64rr(a, R8, RDX); jccLbl(a, CC_B, lblVLoop)
+        bindLabel(a, lblVEnd)
+        vecBin128(a, 0x58, 4, 5)
+      }
+      vecMovdqa128(a, 5, 4); vecUnpckhpd128(a, 5, 5)
+      fpBin3(a, 0x58, 4, 4, 5)
+      fpBin3(a, 0x58, 0, 3, 4)
+      lblTailEnd = newLabel(a); lblTail = newLabel(a)
+      cmp64rr(a, R8, RCX); jccLbl(a, CC_AE, lblTailEnd)
+      bindLabel(a, lblTail)
+      fpLoadIdxF64(a, 4, RSI, R8); fpLoadIdxF64(a, 5, RDI, R8)
+      fpBin3(a, 0x59, 4, 4, 5); fpBin3(a, 0x58, 0, 0, 4)
+      add64ri(a, R8, 1); cmp64rr(a, R8, RCX); jccLbl(a, CC_B, lblTail)
+      bindLabel(a, lblTailEnd)
+      jmpLbl(a, lblDone)
+    }
+
+    // Return-init / Trap epilogues
+    bindLabel(a, lblRetInit)
+    if isXor { fpZero(a, 0) } else { fpMovrr(a, 0, 3) }
+    jmpLbl(a, lblDone)
+
+    bindLabel(a, lblOof)
+    mov32mi(a, RBX, OFF_TRAP, 1) // TRAP_OUT_OF_FUEL
+    fpZero(a, 0)
+    jmpLbl(a, lblDone)
+
+    bindLabel(a, lblOob)
+    mov32mi(a, RBX, OFF_TRAP, 3) // TRAP_OUT_OF_BOUNDS
+    fpZero(a, 0)
+
+    bindLabel(a, lblDone)
+  }
+
+  /// Emit inline bounds-checked `arr_zero(ctx, offF, lenF)` using ERMS `rep stosb` (0 C calls!).
+  fn emitInlineArrZeroX64(a: X64Asm) {
+    lblOom = newLabel(a); lblDone = newLabel(a)
+    fpCvttsd2si64(a, RDI, 0) // off
+    fpCvttsd2si64(a, RCX, 1) // len
+    test64rr(a, RCX); jccLbl(a, CC_LE, lblDone)
+    test64rr(a, RDI); jccLbl(a, CC_L, lblOom)
+    mov64rr(a, RAX, RDI); add64rr(a, RAX, RCX); jccLbl(a, CC_B, lblOom)
+    mov32rm(a, R9, RBX, OFF_CAP); cmp64rr(a, RAX, R9); jccLbl(a, CC_A, lblOom)
+    mov64rm(a, R10, RBX, OFF_SCRATCH); add64rr(a, RDI, R10)
+    xor32rr(a, RAX, RAX)
+    b2(a, 0xF3, 0xAA) // rep stosb (ERMS hardware zeroing!)
+    jmpLbl(a, lblDone)
+    bindLabel(a, lblOom)
+    mov32mi(a, RBX, OFF_TRAP, 4) // TRAP_OUT_OF_MEMORY
+    bindLabel(a, lblDone)
+    fpZero(a, 0)
+  }
+
   fn emitModule {
     if !m.ok || m.mainFnIdx < 0 {
       return X64Module { ok: false, err: "Invalid ExoSsaMod or missing __exo_main", entryOffset: 0, code: u8[] }
     }
-    a = newAsm(useAvx)
+    a = newAsm(avxLevel)
     fnOffsets = i32[m.fnCount]
 
     for fi in 0..m.fnCount {
@@ -731,7 +1173,8 @@ impl {
       while a.code.len.and(15) != 0 { b1(a, 0x90) }
       fnOffsets[fi] = a.code.len
 
-      plan = exo_regalloc.allocateFn(m, fi, useAvx ? exo_regalloc.ARCH_X64_AVX : exo_regalloc.ARCH_X64)
+      raArch = avxLevel >= 2 ? exo_regalloc.ARCH_X64_AVX2 : (avxLevel == 1 ? exo_regalloc.ARCH_X64_AVX : exo_regalloc.ARCH_X64)
+      plan = exo_regalloc.allocateFn(m, fi, raArch)
       argB = m.fnArgBegin[fi]
       argE = m.fnArgEnd[fi]
       bbB = m.fnBlockBegin[fi]
@@ -1272,7 +1715,14 @@ impl {
               if imm0 < m.fnCount {
                 callUserFn(a, imm0)
               } else {
-                callHelperIdx(a, RBX, imm0 - m.fnCount)
+                hid = imm0 - m.fnCount
+                if hid == 20 {
+                  emitInlineArrZeroX64(a)
+                } else if hid >= 23 && hid <= 27 {
+                  emitInlineSimdX64(a, hid)
+                } else {
+                  callHelperIdx(a, RBX, hid)
+                }
               }
               // Return value is in XMM0 -> store into iv's assigned location
               storeFpVal(a, plan, csrCnt, iv, 0)
