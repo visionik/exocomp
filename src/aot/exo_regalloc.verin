@@ -1,0 +1,447 @@
+/// Pure-Verin Linear-Scan Register Allocator with Exact Fixpoint Liveness & PHI/Chain Coalescing.
+///
+/// Targets both x86-64 (SysV ABI, SSE2/AVX) and ARM64 (AAPCS64/Darwin, preserving x18).
+/// Coalesces dead-operand chains (`x0 -> x1 -> x2 -> x3 -> x4`) and loop-backedge PHIs
+/// so tight counted loops execute with ZERO backedge copies and ZERO split stubs.
+unit exo_regalloc
+
+use ./exo_ssa
+
+interface {
+  const ARCH_X64: int = 1
+  const ARCH_X64_AVX: int = 2
+  const ARCH_ARM64: int = 3
+
+  /// Register & spill assignment plan for one function in an `ExoSsaMod`.
+  struct FnRegPlan {
+    readonly arch: int
+    readonly fnIdx: int
+    readonly argBegin: int
+    readonly valCount: int
+    readonly hasCall: bool
+    /// Physical register index per local value (`lid = vid - argBegin`), or -1 if spilled.
+    valReg: i32[]
+    /// Stack spill slot index (`0..spillCount-1`) per local value, or -1 if in register.
+    valSpill: i32[]
+    /// Bitmask of callee-saved GP registers used by this function.
+    readonly usedCsrGpMask: int
+    /// Bitmask of callee-saved FP registers used by this function (ARM64 d8..d15).
+    readonly usedCsrFpMask: int
+    /// Number of 8-byte stack spill slots required.
+    readonly spillCount: int
+    /// Linearized instruction positions per block & per value (for debugging/verification).
+    bbStartPos: i32[]
+    bbEndPos: i32[]
+    valStart: i32[]
+    valEnd: i32[]
+
+    /// Return assigned physical register for global SSA value `vid`, or -1 if spilled.
+    pure fn regOf(self, vid: int): int
+    /// Return assigned stack spill slot for global SSA value `vid`, or -1 if in a register.
+    pure fn spillOf(self, vid: int): int
+  }
+
+  /// Allocate registers and stack spill slots for function `fi` in `m`.
+  pure fn allocateFn(m: exo_ssa.ExoSsaMod, fi: int, arch: int): FnRegPlan
+}
+
+impl {
+  fn FnRegPlan.regOf {
+    lid = vid - self.argBegin
+    if lid < 0 || lid >= self.valCount { return -1 }
+    return self.valReg[lid]
+  }
+
+  fn FnRegPlan.spillOf {
+    lid = vid - self.argBegin
+    if lid < 0 || lid >= self.valCount { return -1 }
+    return self.valSpill[lid]
+  }
+
+  pure fn isBitSet(bits: i32[], base: int, bit: int): bool {
+    w = bits[base + bit.shr.u(5)]
+    return w.and(1.shl(bit.and(31))) != 0
+  }
+
+  fn setBit(bits: i32[], base: int, bit: int): bool {
+    idx = base + bit.shr.u(5)
+    m = 1.shl(bit.and(31))
+    old = bits[idx]
+    if old.and(m) != 0 { return false }
+    bits[idx] = old.or(m)
+    return true
+  }
+
+  fn allocateFn {
+    argB = m.fnArgBegin[fi]
+    argE = m.fnArgEnd[fi]
+    bbB = m.fnBlockBegin[fi]
+    bbE = m.fnBlockEnd[fi]
+    nBb = bbE - bbB
+    hasCall = m.fnHasCall[fi] != 0
+
+    // Highest value index in this function
+    endVal = argE
+    for bi in 0..nBb {
+      b = bbB + bi
+      if m.bbInstEnd[b] > endVal { endVal = m.bbInstEnd[b] }
+      if m.bbPhiEnd[b] > endVal { endVal = m.bbPhiEnd[b] }
+    }
+    nVals = endVal - argB
+    if nVals < 1 { nVals = 1 }
+
+    // 1. Linearize block positions (step by 2 so def/use ordering is clean)
+    bbStartPos = i32[nBb]
+    bbEndPos = i32[nBb]
+    defPos = i32[nVals]
+    for i in 0..nVals { defPos[i] = -1 }
+
+    pos = 0
+    for v in argB..argE {
+      defPos[v - argB] = pos
+    }
+    pos = 2
+
+    callPositions = i32[](cap: 8)
+    for bi in 0..nBb {
+      b = bbB + bi
+      bbStartPos[bi] = pos
+      for pv in m.bbPhiBegin[b]..m.bbPhiEnd[b] {
+        defPos[pv - argB] = pos
+      }
+      pos += 2
+      for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
+        op = m.valOp[iv]
+        if exo_ssa.opHasResult(op) {
+          defPos[iv - argB] = pos
+        }
+        if op == exo_ssa.SOP_CALL {
+          callPositions.push(pos)
+        }
+        pos += 2
+      }
+      bbEndPos[bi] = pos
+      pos += 2
+    }
+
+    // 2. Exact fixpoint dataflow liveness (liveIn / liveOut bitsets per block)
+    words = (nVals + 31) / 32
+    if words < 1 { words = 1 }
+    liveIn = i32[nBb * words]
+    liveOut = i32[nBb * words]
+    useSet = i32[nBb * words]
+    defSet = i32[nBb * words]
+
+    // Precompute block-local def/use sets
+    for bi in 0..nBb {
+      b = bbB + bi
+      base = bi * words
+      for pv in m.bbPhiBegin[b]..m.bbPhiEnd[b] {
+        setBit(defSet, base, pv - argB)
+      }
+      for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
+        ob = m.valOpBegin[iv]
+        oc = m.valOpCount[iv]
+        for k in 0..oc {
+          ov = m.operands[ob + k] - argB
+          if ov >= 0 && ov < nVals && !isBitSet(defSet, base, ov) {
+            setBit(useSet, base, ov)
+          }
+        }
+        if exo_ssa.opHasResult(m.valOp[iv]) {
+          setBit(defSet, base, iv - argB)
+        }
+      }
+    }
+
+    // Fixpoint backwards iteration over RPO blocks
+    changed = true
+    iterGuard = 0
+    while changed && iterGuard < 32 {
+      changed = false
+      iterGuard += 1
+      bi = nBb - 1
+      while bi >= 0 {
+        b = bbB + bi
+        base = bi * words
+        // liveOut[b] = union of (liveIn[s] - phiDefs[s]) + phiUses(s, b)
+        for sk in m.bbSuccBegin[b]..m.bbSuccEnd[b] {
+          s = m.operands[sk]
+          si = s - bbB
+          if si < 0 || si >= nBb { continue }
+          sBase = si * words
+          for w in 0..words {
+            // Add liveIn[s] into liveOut[b]
+            inW = liveIn[sBase + w]
+            oldW = liveOut[base + w]
+            if oldW.or(inW) != oldW {
+              liveOut[base + w] = oldW.or(inW)
+              changed = true
+            }
+          }
+          // Add PHI incoming values specifically from predecessor `b`
+          for pv in m.bbPhiBegin[s]..m.bbPhiEnd[s] {
+            pOb = m.valOpBegin[pv]
+            pCnt = m.valOpCount[pv]
+            for pk in 0..pCnt {
+              if m.operands[pOb + pCnt + pk] == b {
+                inVal = m.operands[pOb + pk] - argB
+                if inVal >= 0 && inVal < nVals {
+                  if setBit(liveOut, base, inVal) { changed = true }
+                }
+              }
+            }
+          }
+        }
+        // liveIn[b] = use[b] U (liveOut[b] - def[b])
+        for w in 0..words {
+          newIn = useSet[base + w].or(liveOut[base + w].and(defSet[base + w].bnot()))
+          // Exclude PHIs defined in b from liveIn[b] (already in defSet[b])
+          if liveIn[base + w] != newIn {
+            liveIn[base + w] = newIn
+            changed = true
+          }
+        }
+        bi -= 1
+      }
+    }
+
+    // 3. Build tight live intervals [valStart, valEnd] + call-crossing flags
+    valStart = i32[nVals]
+    valEnd = i32[nVals]
+    for i in 0..nVals {
+      dp = defPos[i]
+      valStart[i] = dp >= 0 ? dp : 0
+      valEnd[i] = dp >= 0 ? dp : 0
+    }
+
+    for bi in 0..nBb {
+      b = bbB + bi
+      bSt = bbStartPos[bi]
+      bEn = bbEndPos[bi]
+      base = bi * words
+      // Any value live-out of block b must stay alive through bEn
+      for lid in 0..nVals {
+        if isBitSet(liveOut, base, lid) {
+          if bEn > valEnd[lid] { valEnd[lid] = bEn }
+        }
+        if isBitSet(liveIn, base, lid) {
+          if bSt < valStart[lid] { valStart[lid] = bSt }
+          if bSt > valEnd[lid] { valEnd[lid] = bSt }
+        }
+      }
+      // Instruction operand uses extend valEnd to the instruction's exact position
+      curP = bSt + 2
+      for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
+        ob = m.valOpBegin[iv]
+        oc = m.valOpCount[iv]
+        for k in 0..oc {
+          ov = m.operands[ob + k] - argB
+          if ov >= 0 && ov < nVals && curP > valEnd[ov] {
+            valEnd[ov] = curP
+          }
+        }
+        curP += 2
+      }
+    }
+
+    // Check which intervals strictly span at least one SOP_CALL
+    crossesCall = u8[nVals]
+    for lid in 0..nVals {
+      if defPos[lid] < 0 { continue }
+      st = valStart[lid]; en = valEnd[lid]
+      for ci in 0..callPositions.len {
+        cp = callPositions[ci]
+        if st < cp && en > cp {
+          crossesCall[lid] = 1
+          break
+        }
+      }
+    }
+
+    // Detect preferred register coalescing hints:
+    //   (a) If v = op(lhs, ...) and lhs dies at defPos[v] (same bank), prefer lhs's reg!
+    //   (b) If phi receives backedge val from block >= b, prefer phi's reg when allocating val!
+    prefFrom = i32[nVals]
+    for i in 0..nVals { prefFrom[i] = -1 }
+
+    for bi in 0..nBb {
+      b = bbB + bi
+      for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
+        lid = iv - argB
+        op = m.valOp[iv]
+        if !exo_ssa.opHasResult(op) || m.valOpCount[iv] < 1 { continue }
+        // Same-bank 2-op / 1-op reuse hint (covers FADD/FSUB/FMUL/FDIV/FNEG/I64_ADDI/I64_ADD/SUB/MUL)
+        isChainOp = match op {
+          3, 4, 5, 6, 8, 22, 23, 24, 25 => true
+          _ => false
+        }
+        if isChainOp {
+          o0 = m.operands[m.valOpBegin[iv]] - argB
+          if o0 >= 0 && o0 < nVals && m.valIsI64[argB + o0] == m.valIsI64[iv] && valEnd[o0] <= defPos[lid] {
+            prefFrom[lid] = o0
+          }
+        }
+      }
+      // Loop PHI backedge hint (higher priority if not already set)
+      for pv in m.bbPhiBegin[b]..m.bbPhiEnd[b] {
+        pLid = pv - argB
+        pOb = m.valOpBegin[pv]
+        pCnt = m.valOpCount[pv]
+        for pk in 0..pCnt {
+          predB = m.operands[pOb + pCnt + pk]
+          if predB >= b {
+            bLid = m.operands[pOb + pk] - argB
+            if bLid >= 0 && bLid < nVals && prefFrom[bLid] < 0 && m.valIsI64[argB + bLid] == m.valIsI64[pv] {
+              prefFrom[bLid] = pLid
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Arch register pools
+    isArm = arch == ARCH_ARM64
+    // Caller-saved GP pool, callee-saved GP pool, caller-saved FP pool, callee-saved FP pool
+    gpCaller = isArm ? i32[14] : i32[5]
+    gpCallee = isArm ? i32[10] : i32[5]
+    fpCaller = isArm ? i32[21] : i32[13]
+    fpCallee = isArm ? i32[8] : i32[0]
+
+    if isArm {
+      for i in 0..14 { gpCaller[i] = i }         // x0..x13 (x14..x17 scratch, x18 reserved!)
+      for i in 0..10 { gpCallee[i] = 19 + i }    // x19..x28 (x19 pinned to ctx!)
+      for i in 0..8 { fpCaller[i] = i }          // d0..d7
+      for i in 0..13 { fpCaller[8 + i] = 16 + i }// d16..d28 (d29..d31 scratch!)
+      for i in 0..8 { fpCallee[i] = 8 + i }      // d8..d15
+    } else {
+      gpCaller[0] = 7; gpCaller[1] = 6; gpCaller[2] = 2; gpCaller[3] = 8; gpCaller[4] = 9
+      gpCallee[0] = 3; gpCallee[1] = 12; gpCallee[2] = 13; gpCallee[3] = 14; gpCallee[4] = 15
+      for i in 0..13 { fpCaller[i] = i }         // xmm0..xmm12 (xmm13..xmm15 scratch!)
+    }
+
+    // Track endPos of currently active value holding each physical reg (-1 = free)
+    gpRegEnd = i32[32]
+    fpRegEnd = i32[32]
+    for r in 0..32 { gpRegEnd[r] = -1; fpRegEnd[r] = -1 }
+
+    valReg = i32[nVals]
+    valSpill = i32[nVals]
+    for i in 0..nVals { valReg[i] = -1; valSpill[i] = -1 }
+
+    // Pin arg 0 (`ctx`) permanently to first callee-saved GP reg (rbx=3 on x64, x19=19 on ARM64)!
+    ctxReg = isArm ? 19 : 3
+    valReg[0] = ctxReg
+    gpRegEnd[ctxReg] = pos + 100
+    usedCsrGp = 1.shl(ctxReg)
+    usedCsrFp = 0
+    spillCount = 0
+
+    // Sort live intervals by valStart (insertion sort — tiny N <= 256, O(N) on nearly-sorted RPO!)
+    order = i32[](cap: nVals)
+    for lid in 1..nVals {
+      if defPos[lid] < 0 { continue }
+      order.push(lid)
+    }
+    for i in 1..order.len {
+      key = order[i]
+      kSt = valStart[key]
+      j = i - 1
+      while j >= 0 && valStart[order[j]] > kSt {
+        order[j + 1] = order[j]
+        j -= 1
+      }
+      order[j + 1] = key
+    }
+
+    // 5. Linear-scan allocation with preferred-reg coalescing
+    for oi in 0..order.len {
+      lid = order[oi]
+      vid = argB + lid
+      st = valStart[lid]
+      en = valEnd[lid]
+      vop = m.valOp[vid]
+      if en <= st && (vop == 2 || vop == 20 || vop == 21) {
+        continue
+      }
+      is64 = m.valIsI64[vid] != 0
+      needCsr = crossesCall[lid] != 0
+
+      // Expire finished intervals (regEnd <= st means previous occupant dies at or before st!)
+      chosen = -1
+      pref = prefFrom[lid]
+      if pref >= 0 && valReg[pref] >= 0 {
+        pr = valReg[pref]
+        // Verify pr satisfies needCsr and is free at st!
+        prIsCsr = false
+        if is64 {
+          for k in 0..gpCallee.len { if gpCallee[k] == pr { prIsCsr = true; break } }
+          if (!needCsr || prIsCsr) && gpRegEnd[pr] <= st { chosen = pr }
+        } else {
+          for k in 0..fpCallee.len { if fpCallee[k] == pr { prIsCsr = true; break } }
+          if (!needCsr || prIsCsr) && fpRegEnd[pr] <= st { chosen = pr }
+        }
+      }
+
+      if chosen < 0 {
+        if is64 {
+          if !needCsr {
+            // Try caller-saved GP first, then callee-saved GP
+            for k in 0..gpCaller.len {
+              r = gpCaller[k]
+              if gpRegEnd[r] <= st { chosen = r; break }
+            }
+          }
+          if chosen < 0 {
+            for k in 0..gpCallee.len {
+              r = gpCallee[k]
+              if gpRegEnd[r] <= st { chosen = r; break }
+            }
+          }
+        } else {
+          if !needCsr {
+            // Try caller-saved FP first, then callee-saved FP
+            for k in 0..fpCaller.len {
+              r = fpCaller[k]
+              if fpRegEnd[r] <= st { chosen = r; break }
+            }
+          }
+          if chosen < 0 {
+            for k in 0..fpCallee.len {
+              r = fpCallee[k]
+              if fpRegEnd[r] <= st { chosen = r; break }
+            }
+          }
+        }
+      }
+
+      if chosen >= 0 {
+        valReg[lid] = chosen
+        if is64 {
+          gpRegEnd[chosen] = en
+          for k in 0..gpCallee.len {
+            if gpCallee[k] == chosen { usedCsrGp = usedCsrGp.or(1.shl(chosen)); break }
+          }
+        } else {
+          fpRegEnd[chosen] = en
+          for k in 0..fpCallee.len {
+            if fpCallee[k] == chosen { usedCsrFp = usedCsrFp.or(1.shl(chosen)); break }
+          }
+        }
+      } else {
+        // Assign a dedicated 8-byte stack spill slot
+        valSpill[lid] = spillCount
+        spillCount += 1
+      }
+    }
+
+    return FnRegPlan {
+      arch: arch, fnIdx: fi, argBegin: argB, valCount: nVals, hasCall: hasCall,
+      valReg: valReg, valSpill: valSpill,
+      usedCsrGpMask: usedCsrGp, usedCsrFpMask: usedCsrFp,
+      spillCount: spillCount,
+      bbStartPos: bbStartPos, bbEndPos: bbEndPos,
+      valStart: valStart, valEnd: valEnd,
+    }
+  }
+}

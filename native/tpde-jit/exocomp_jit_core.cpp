@@ -3738,6 +3738,70 @@ struct JitResult {
   u32 scratchBytes = 0;
 };
 
+static bool decodeExo2(const u8 *data, size_t len, u32 maxMemBytes, ExoSSA &ssa, std::string &err) {
+  if (len < 24 || data[0] != 'E' || data[1] != 'X' || data[2] != 'O' || data[3] != '2') {
+    err = "Invalid EXO2 magic header";
+    return false;
+  }
+  BinReader rd{data, len, 4, true};
+  u16 fnCount = rd.rU16();
+  i16 mainIdx = static_cast<i16>(rd.rU16());
+  u32 staticMem = rd.rU32();
+  u32 nBlocks = rd.rU32();
+  u32 nVals = rd.rU32();
+  u32 nOps = rd.rU32();
+  if (!rd.ok || fnCount > 4096 || mainIdx < -1 || mainIdx >= static_cast<i32>(fnCount)) {
+    err = "Invalid EXO2 header";
+    return false;
+  }
+  if (staticMem > maxMemBytes) {
+    err = "Static TypedArray allocation exceeds --max-mem cap";
+    return false;
+  }
+  ssa.mainFnIdx = mainIdx;
+  ssa.staticMemBytes = staticMem;
+  ssa.functions.resize(static_cast<size_t>(fnCount) + H_COUNT);
+  for (u32 fi = 0; fi < fnCount; ++fi) {
+    auto &sf = ssa.functions[fi];
+    (void)rd.rU16(); // paramCount
+    sf.hasCall = (rd.rU8() != 0);
+    (void)rd.rU8();
+    sf.name = (static_cast<i32>(fi) == mainIdx) ? "__exo_main" : ("fn_" + std::to_string(fi));
+    sf.declaration = false;
+    sf.argBegin = rd.rU32();
+    sf.argEnd = rd.rU32();
+    sf.blockBegin = rd.rU32();
+    sf.blockEnd = rd.rU32();
+  }
+  for (u32 hi = 0; hi < H_COUNT; ++hi) {
+    auto &hf = ssa.functions[fnCount + hi];
+    hf.name = HELPER_TABLE[hi].name;
+    hf.declaration = true;
+    hf.hasCall = false;
+  }
+  ssa.blocks.resize(nBlocks);
+  for (u32 b = 0; b < nBlocks; ++b) {
+    auto &sb = ssa.blocks[b];
+    sb.phiBegin = rd.rU32(); sb.phiEnd = rd.rU32();
+    sb.instBegin = rd.rU32(); sb.instEnd = rd.rU32();
+    sb.succBegin = rd.rU32(); sb.succEnd = rd.rU32();
+  }
+  ssa.values.resize(nVals);
+  for (u32 v = 0; v < nVals; ++v) {
+    auto &sv = ssa.values[v];
+    sv.op = static_cast<SsaOp>(rd.rU8());
+    sv.aux = rd.rU8();
+    sv.isI64 = (rd.rU8() != 0);
+    (void)rd.rU8();
+    sv.opBegin = rd.rU32(); sv.opCount = rd.rU32();
+    sv.imm0 = rd.rU32(); sv.imm1 = rd.rU32();
+  }
+  ssa.operands.resize(nOps);
+  for (u32 i = 0; i < nOps; ++i) ssa.operands[i] = rd.rU32();
+  if (!rd.ok) { err = "Truncated EXO2 stream"; return false; }
+  return true;
+}
+
 static JitResult compileAndRunExo1(const u8 *bytes, size_t len, int iters, int warmup,
                                    i64 fuelBudget, u32 maxMemBytes, u32 maxDepth) {
   JitResult out;
@@ -3747,20 +3811,32 @@ static JitResult compileAndRunExo1(const u8 *bytes, size_t len, int iters, int w
   };
 
   auto t0 = Clock::now();
-  RawModule raw;
-  if (!decodeExo1(bytes, len, raw, out.error)) {
-    out.stage = "decode";
-    return out;
-  }
-  if (raw.mainFnIdx < 0) {
-    out.stage = "lookup";
-    out.error = "No __exo_main entrypoint in EXO1 module";
-    return out;
-  }
   ExoSSA ssa;
-  if (!buildExoSsa(raw, maxMemBytes, ssa, out.error)) {
-    out.stage = "ssa";
-    return out;
+  if (len >= 4 && bytes[0] == 'E' && bytes[1] == 'X' && bytes[2] == 'O' && bytes[3] == '2') {
+    if (!decodeExo2(bytes, len, maxMemBytes, ssa, out.error)) {
+      out.stage = "decode";
+      return out;
+    }
+    if (ssa.mainFnIdx < 0) {
+      out.stage = "lookup";
+      out.error = "No __exo_main entrypoint in EXO2 module";
+      return out;
+    }
+  } else {
+    RawModule raw;
+    if (!decodeExo1(bytes, len, raw, out.error)) {
+      out.stage = "decode";
+      return out;
+    }
+    if (raw.mainFnIdx < 0) {
+      out.stage = "lookup";
+      out.error = "No __exo_main entrypoint in EXO1 module";
+      return out;
+    }
+    if (!buildExoSsa(raw, maxMemBytes, ssa, out.error)) {
+      out.stage = "ssa";
+      return out;
+    }
   }
   auto t1 = Clock::now();
   out.decodeSsaMs = msBetween(t0, t1);

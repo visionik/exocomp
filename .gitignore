@@ -13,3 +13,5 @@ build/
 .exocomp-cache/
 .cache/
 native/tpde-jit/build/
+native/jit/exocomp-jit
+native/jit/exocomp-native

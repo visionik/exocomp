@@ -1,0 +1,201 @@
+/// Pure-Verin JIT Top-Level Driver & `EXOJ` Wire Serializer (Verin 0.9.0).
+///
+/// Orchestrates the entire JIT compilation pipeline in pure Verin (`caps: none`):
+///   AST -> EXO1 -> ExoSSA (Braun mem2reg + LICM + i64 loop promotion)
+///       -> Linear-Scan Regalloc (PHI/chain coalescing)
+///       -> Direct Native Machine-Code Emission (x86-64 SSE2, x86-64 AVX, ARM64)
+///       -> Tier 1 Pure Inline-WASM 32-bit FNV-1a Integrity Checksum
+///       -> `EXOJ` Binary Container (24-byte header + position-independent code)
+unit exo_jit
+
+use ../parser
+use ../builtins
+use ./exo_ir
+use ./exo_ssa
+use ./exo_regalloc
+use ./exo_emit_x64
+use ./exo_emit_a64
+
+interface {
+  const ARCH_X64_SSE2: int = 1
+  const ARCH_X64_AVX: int = 2
+  const ARCH_ARM64: int = 3
+
+  /// Light-OOP compiled `EXOJ` native binary container.
+  struct ExojModule {
+    readonly ok: bool
+    readonly err: str
+    readonly arch: int
+    readonly entryOffset: int
+    readonly codeLen: int
+    readonly staticMemBytes: int
+    readonly checksum: int
+    readonly bytes: u8[]
+
+    /// Recompute the 32-bit FNV-1a checksum over the embedded machine code and verify integrity.
+    pure fn verifyIntegrity(self): bool
+    /// Encode the full `EXOJ` binary container into lowercase hex using `u8x16` SIMD.
+    pure fn toHex(self): str
+  }
+
+  /// Compile-time target-specialized default native architecture (0 bytes runtime overhead).
+  pure fn defaultNativeArch(): int
+  /// Exact 32-bit FNV-1a hash over a byte slice using Tier 1 safe inline `wasm { ... }`.
+  pure fn fnv1aHash(buf: u8[], start: int, end: int): int
+  /// Compile AST directly into an `ExojModule` native binary container for `arch`.
+  pure fn compileModuleExojRaw(ast: parser.AstPool, arch: int, maxMemBytes: int): ExojModule
+  /// Compile AST into a compact JSON envelope containing hex-encoded `EXOJ` machine code.
+  pure fn compileModuleExoj(ast: parser.AstPool, arch: int, maxMemBytes: int): str
+}
+
+impl {
+  const FNV1A_BASIS: int = -2128831035 // 0x811C9DC5 signed i32
+
+  /// Tier 1 pure inline WebAssembly FNV-1a round (`caps: none`, bit-exact across Safe/Fast WASM & LLVM).
+  pure fn fnv1aStep(h: int, b: int): int {
+    return wasm {
+      local.get $h
+      local.get $b
+      i32.xor
+      i32.const 16777619
+      i32.mul
+    }
+  }
+
+  fn fnv1aHash {
+    h = FNV1A_BASIS
+    for i in start..end {
+      h = fnv1aStep(h, buf[i])
+    }
+    return h
+  }
+
+  fn defaultNativeArch {
+    return match target.arch {
+      "arm64" => ARCH_ARM64
+      "x86_64" => ARCH_X64_AVX
+      _ => ARCH_X64_SSE2
+    }
+  }
+
+  fn ExojModule.verifyIntegrity {
+    if !self.ok || self.bytes.len < 24 + self.codeLen { return false }
+    if self.bytes[0] != 69 || self.bytes[1] != 88 || self.bytes[2] != 79 || self.bytes[3] != 74 {
+      return false
+    }
+    actual = fnv1aHash(self.bytes, 24, 24 + self.codeLen)
+    return actual.and(-1) == self.checksum.and(-1)
+  }
+
+  fn ExojModule.toHex {
+    return exo_ssa.bytesToHex(self.bytes)
+  }
+
+  fn pushU32le(buf: u8[], v: int) {
+    buf.push(v.and(255))
+    buf.push(v.shr.u(8).and(255))
+    buf.push(v.shr.u(16).and(255))
+    buf.push(v.shr.u(24).and(255))
+  }
+
+  fn packExoj(arch: int, entryOffset: int, staticMemBytes: int, code: u8[]): ExojModule {
+    codeLen = code.len
+    chk = fnv1aHash(code, 0, codeLen)
+    out = u8[](cap: 24 + codeLen)
+    // Magic "EXOJ"
+    out.push(69); out.push(88); out.push(79); out.push(74)
+    out.push(arch.and(255))
+    out.push(0) // flags
+    out.push(0); out.push(0) // reserved
+    pushU32le(out, entryOffset)
+    pushU32le(out, codeLen)
+    pushU32le(out, staticMemBytes)
+    pushU32le(out, chk)
+    for i in 0..codeLen {
+      out.push(code[i])
+    }
+    return ExojModule {
+      ok: true,
+      err: "",
+      arch: arch,
+      entryOffset: entryOffset,
+      codeLen: codeLen,
+      staticMemBytes: staticMemBytes,
+      checksum: chk,
+      bytes: out
+    }
+  }
+
+  fn compileModuleExojRaw {
+    raw = exo_ir.compileModuleRaw(ast)
+    if !raw.hasMain || raw.bin.len == 0 {
+      return ExojModule {
+        ok: false, err: "No JIT-eligible __exo_main entrypoint in module", arch: arch, entryOffset: 0,
+        codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[]
+      }
+    }
+    ssa = exo_ssa.buildFromExo1(raw.bin, maxMemBytes)
+    if !ssa.ok {
+      return ExojModule {
+        ok: false, err: ssa.err, arch: arch, entryOffset: 0,
+        codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[]
+      }
+    }
+
+    match arch {
+      1 => {
+        em = exo_emit_x64.emitModule(ssa, false)
+        if !em.ok {
+          return ExojModule { ok: false, err: em.err, arch: arch, entryOffset: 0, codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[] }
+        }
+        return packExoj(ARCH_X64_SSE2, em.entryOffset, ssa.staticMemBytes, em.code)
+      }
+      2 => {
+        em = exo_emit_x64.emitModule(ssa, true)
+        if !em.ok {
+          return ExojModule { ok: false, err: em.err, arch: arch, entryOffset: 0, codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[] }
+        }
+        return packExoj(ARCH_X64_AVX, em.entryOffset, ssa.staticMemBytes, em.code)
+      }
+      3 => {
+        em = exo_emit_a64.emitModule(ssa)
+        if !em.ok {
+          return ExojModule { ok: false, err: em.err, arch: arch, entryOffset: 0, codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[] }
+        }
+        return packExoj(ARCH_ARM64, em.entryOffset, ssa.staticMemBytes, em.code)
+      }
+      _ => {
+        return ExojModule { ok: false, err: "Unsupported EXOJ target architecture", arch: arch, entryOffset: 0, codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[] }
+      }
+    }
+  }
+
+  fn compileModuleExoj {
+    mod = compileModuleExojRaw(ast, arch, maxMemBytes)
+    if !mod.ok {
+      return "{\"ok\":false,\"error\":" + builtins.jsonQuote(mod.err) + "}"
+    }
+    hex = mod.toHex()
+    archName = match arch {
+      1 => "x64-sse2"
+      2 => "x64-avx"
+      3 => "arm64"
+      _ => "unknown"
+    }
+    sb = str.builder(cap: hex.len + 192)
+    sb.push("{\"ok\":true,\"target\":\"exoj\",\"arch\":\"")
+    sb.push(archName)
+    sb.push("\",\"entryOffset\":")
+    sb.push(builtins.formatNum(mod.entryOffset + 0.0))
+    sb.push(",\"codeBytes\":")
+    sb.push(builtins.formatNum(mod.codeLen + 0.0))
+    sb.push(",\"staticMemBytes\":")
+    sb.push(builtins.formatNum(mod.staticMemBytes + 0.0))
+    sb.push(",\"exojBytes\":")
+    sb.push(builtins.formatNum(mod.bytes.len + 0.0))
+    sb.push(",\"exojHex\":\"")
+    sb.push(hex)
+    sb.push("\"}")
+    return sb.str()
+  }
+}

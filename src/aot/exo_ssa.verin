@@ -1,0 +1,1614 @@
+/// Pure-Verin ExoSSA Middle-End Optimizer (`EXO1` -> Verified Flat SSA `ExoSsaMod` / `EXO2`).
+///
+/// Performs safety-guard CFG lowering, Braun SSA mem2reg, trivial-PHI cleanup,
+/// call-free loop LICM (`SOP_CONST_F64` + `SOP_SCRATCH_BASE`), and single-block
+/// native `i64` induction-variable & exact integer-expression promotion — 100%
+/// in pure Verin (`caps: none`, flat typed DOD arrays, zero raw pointers).
+unit exo_ssa
+
+use ../parser
+use ../builtins
+use ./exo_ir
+
+interface {
+  // Deterministic trap codes (must match ExoCtx)
+  const TRAP_NONE: int = 0
+  const TRAP_OUT_OF_FUEL: int = 1
+  const TRAP_STACK_OVERFLOW: int = 2
+  const TRAP_OUT_OF_BOUNDS: int = 3
+  const TRAP_OUT_OF_MEMORY: int = 4
+
+  // Hardcoded allowlisted helper IDs (must match HELPER_TABLE in C trampoline)
+  const H_FREM: int = 0
+  const H_FMIN: int = 1
+  const H_FMAX: int = 2
+  const H_ROUND: int = 3
+  const H_HYPOT: int = 4
+  const H_SIGN: int = 5
+  const H_CLZ32: int = 6
+  const H_EXP: int = 7
+  const H_EXP2: int = 8
+  const H_LOG: int = 9
+  const H_LOG2: int = 10
+  const H_LOG10: int = 11
+  const H_SIN: int = 12
+  const H_COS: int = 13
+  const H_TAN: int = 14
+  const H_TANH: int = 15
+  const H_POW: int = 16
+  const H_ATAN2: int = 17
+  const H_IS_INT: int = 18
+  const H_IS_SAFE_INT: int = 19
+  const H_ARR_ZERO: int = 20
+  const H_DYN_LOAD: int = 21
+  const H_DYN_STORE: int = 22
+  const H_SIMD_U8_MAX: int = 23
+  const H_SIMD_U8_SUM: int = 24
+  const H_SIMD_F64_SUM: int = 25
+  const H_SIMD_F64_DOT: int = 26
+  const H_SIMD_U8_XOR: int = 27
+  const H_SIMD_F64_EXP_SUB_MAX: int = 28
+  const H_SIMD_F64_ENTROPY: int = 29
+  const H_COUNT: int = 30
+
+  // Lowered SSA Opcodes
+  const SOP_ARG: int = 0
+  const SOP_PHI: int = 1
+  const SOP_CONST_F64: int = 2
+  const SOP_FADD: int = 3
+  const SOP_FSUB: int = 4
+  const SOP_FMUL: int = 5
+  const SOP_FDIV: int = 6
+  const SOP_FREM_HW: int = 7
+  const SOP_FNEG: int = 8
+  const SOP_FCMP: int = 9
+  const SOP_BIT_BIN: int = 10
+  const SOP_BIT_NOT: int = 11
+  const SOP_LNOT: int = 12
+  const SOP_MATH1_HW: int = 13
+  const SOP_FMINMAX_HW: int = 14
+  const SOP_HYPOT_HW: int = 15
+  const SOP_ARR_LOAD: int = 16
+  const SOP_ARR_STORE: int = 17
+  const SOP_ARR_LOAD_INBOUNDS: int = 18
+  const SOP_ARR_STORE_INBOUNDS: int = 19
+  const SOP_SCRATCH_BASE: int = 20
+  const SOP_CONST_I64: int = 21
+  const SOP_I64_ADDI: int = 22
+  const SOP_I64_ADD: int = 23
+  const SOP_I64_SUB: int = 24
+  const SOP_I64_MUL: int = 25
+  const SOP_CONDBR_I64_LT: int = 26
+  const SOP_CALL: int = 27
+  const SOP_SET_TRAP: int = 28
+  const SOP_EPILOGUE_POP: int = 29
+  const SOP_DEPTH_BR: int = 30
+  const SOP_FUEL_BR: int = 31
+  const SOP_FUEL_DYN_BR: int = 32
+  const SOP_CHECK_TRAP_BR: int = 33
+  const SOP_BR: int = 34
+  const SOP_CONDBR_F64: int = 35
+  const SOP_CONDBR_FCMP: int = 36
+  const SOP_RET: int = 37
+
+  /// Flat Data-Oriented SSA module ready for pure-Verin register allocation & native codegen.
+  struct ExoSsaMod {
+    ok: bool
+    err: str
+    mainFnIdx: int
+    staticMemBytes: int
+    fnCount: int
+    fnParamCount: i32[]
+    fnHasCall: u8[]
+    fnArgBegin: i32[]
+    fnArgEnd: i32[]
+    fnBlockBegin: i32[]
+    fnBlockEnd: i32[]
+    bbPhiBegin: i32[]
+    bbPhiEnd: i32[]
+    bbInstBegin: i32[]
+    bbInstEnd: i32[]
+    bbSuccBegin: i32[]
+    bbSuccEnd: i32[]
+    valOp: u8[]
+    valAux: u8[]
+    valIsI64: u8[]
+    valOpBegin: i32[]
+    valOpCount: i32[]
+    valImm0: i32[]
+    valImm1: i32[]
+    operands: i32[]
+  }
+
+  /// Return true if SSA op produces a result value.
+  pure fn opHasResult(op: int): bool
+  /// Return true if SSA op produces an i64 GP value.
+  pure fn opIsI64(op: int, aux: int): bool
+  /// Return true if SSA op is a block terminator.
+  pure fn opIsTerm(op: int): bool
+  /// Return true if SSA op is a two-way conditional branch.
+  pure fn opIsTwoWayBr(op: int): bool
+
+  /// Decode `EXO1` binary bytes, verify memory cap, and build optimized `ExoSsaMod`.
+  pure fn buildFromExo1(data: u8[], maxMemBytes: int): ExoSsaMod
+  /// Decode hex-encoded `EXO1` string into `u8[]`.
+  pure fn hexToBytes(hex: str): u8[]
+  /// Encode `u8[]` bytes into lowercase hex string.
+  pure fn bytesToHex(buf: u8[]): str
+  /// Serialize `ExoSsaMod` into compact `EXO2` binary wire format.
+  pure fn serializeExo2(m: ExoSsaMod): u8[]
+  /// Compile AST -> EXO1 -> ExoSSA -> hex-encoded EXO2 JSON envelope.
+  pure fn compileModuleExo2(ast: parser.AstPool, maxMemBytes: int): str
+}
+
+impl {
+  const MARK_LOCAL_GET: int = 254
+  const MARK_LOCAL_SET: int = 255
+  const NO_VAL: int = -1
+
+  fn opHasResult {
+    return match op {
+      17, 19, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37 => false
+      _ => true
+    }
+  }
+
+  fn opIsI64 {
+    return match op {
+      0, 1 => aux == 1
+      20, 21, 22, 23, 24, 25 => true
+      _ => false
+    }
+  }
+
+  fn opIsTerm {
+    return match op {
+      26, 30, 31, 32, 33, 34, 35, 36, 37 => true
+      _ => false
+    }
+  }
+
+  fn opIsTwoWayBr {
+    return match op {
+      26, 30, 31, 32, 33, 35, 36 => true
+      _ => false
+    }
+  }
+
+  pure fn emptyErr(msg: str): ExoSsaMod {
+    return ExoSsaMod {
+      ok: false, err: msg, mainFnIdx: -1, staticMemBytes: 0, fnCount: 0,
+      fnParamCount: i32[], fnHasCall: u8[], fnArgBegin: i32[], fnArgEnd: i32[],
+      fnBlockBegin: i32[], fnBlockEnd: i32[],
+      bbPhiBegin: i32[], bbPhiEnd: i32[], bbInstBegin: i32[], bbInstEnd: i32[],
+      bbSuccBegin: i32[], bbSuccEnd: i32[],
+      valOp: u8[], valAux: u8[], valIsI64: u8[],
+      valOpBegin: i32[], valOpCount: i32[], valImm0: i32[], valImm1: i32[],
+      operands: i32[],
+    }
+  }
+
+  pure fn rU16(data: u8[], pos: int): int {
+    return data[pos] + data[pos + 1].shl(8)
+  }
+
+  pure fn rI16(data: u8[], pos: int): int {
+    v = data[pos] + data[pos + 1].shl(8)
+    return v >= 32768 ? (v - 65536) : v
+  }
+
+  pure fn rU32(data: u8[], pos: int): int {
+    return data[pos] + data[pos + 1].shl(8) + data[pos + 2].shl(16) + data[pos + 3].shl(24)
+  }
+
+  pure fn rI32Raw(data: u8[], pos: int): int {
+    // Store raw 32-bit pattern in i32 safely via bitwise OR
+    return data[pos].or(data[pos + 1].shl(8)).or(data[pos + 2].shl(16)).or(data[pos + 3].shl(24))
+  }
+
+  fn pushU16(out: u8[], v: int) {
+    out.push(v.and(255))
+    out.push(v.shr.u(8).and(255))
+  }
+
+  fn pushU32(out: u8[], v: int) {
+    out.push(v.and(255))
+    out.push(v.shr.u(8).and(255))
+    out.push(v.shr.u(16).and(255))
+    out.push(v.shr.u(24).and(255))
+  }
+
+  fn hexToBytes {
+    b = bytes(hex)
+    out = u8[](cap: b.len / 2)
+    i = 0
+    while i + 1 < b.len {
+      c0 = b[i]
+      hi = (c0 >= 48 && c0 <= 57) ? (c0 - 48) : ((c0 >= 97 && c0 <= 102) ? (c0 - 87) : ((c0 >= 65 && c0 <= 70) ? (c0 - 55) : -1))
+      if hi < 0 { i += 1; continue }
+      c1 = b[i + 1]
+      lo = (c1 >= 48 && c1 <= 57) ? (c1 - 48) : ((c1 >= 97 && c1 <= 102) ? (c1 - 87) : ((c1 >= 65 && c1 <= 70) ? (c1 - 55) : -1))
+      if lo < 0 { break }
+      out.push(hi.shl(4).or(lo))
+      i += 2
+    }
+    return out
+  }
+
+  fn bytesToHex {
+    n = buf.len
+    if n == 0 { return "" }
+    hexLut: u8x16 = u8x16(48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102)
+    out = u8[n * 2]
+    i = 0
+    while i + 16 <= n {
+      c16: u8x16 = u8x16.load(buf, i)
+      hi16: u8x16 = hexLut.swizzle(c16.shr.u(4))
+      lo16: u8x16 = hexLut.swizzle(c16.and(15))
+      oLo16: u8x16 = hi16.zip.lo(lo16)
+      oHi16: u8x16 = hi16.zip.hi(lo16)
+      oLo16.store(out, i * 2)
+      oHi16.store(out, i * 2 + 16)
+      i += 16
+    }
+    hex = "0123456789abcdef"
+    while i < n {
+      v = buf[i]
+      out[i * 2] = hex.byte(v.shr.u(4).and(15))
+      out[i * 2 + 1] = hex.byte(v.and(15))
+      i += 1
+    }
+    return out.str()
+  }
+
+  /// Temporary per-function mutable SSA builder state (all flat typed arrays).
+  struct FnWork {
+    // Temporary SSA values (args + phis + inst results)
+    tvOp: u8[]
+    tvAux: u8[]
+    tvIsI64: u8[]
+    tvImm0: i32[]
+    tvImm1: i32[]
+    tvReplace: i32[]
+    // PHI incoming lists (linked-list per phi using parallel pools)
+    phiHead: i32[]
+    phiEdgeVal: i32[]
+    phiEdgeBb: i32[]
+    phiEdgeNext: i32[]
+    // Block-linked instruction lists (for O(1) append & preheader insert-before-term!)
+    bbCount: int
+    bbTerm: u8[]
+    bbInstHead: i32[]
+    bbInstTail: i32[]
+    bbPhiHead: i32[]
+    bbPhiTail: i32[]
+    // Per-block PHI list nodes
+    bpVal: i32[]
+    bpNext: i32[]
+    // Instruction pool
+    inOp: u8[]
+    inAux: u8[]
+    inIsI64: u8[]
+    inImm0: i32[]
+    inImm1: i32[]
+    inValId: i32[]
+    inOpBegin: i32[]
+    inOpCount: i32[]
+    inNext: i32[]
+    inPrev: i32[]
+    // Flat operand pool for instructions
+    opPool: i32[]
+  }
+
+  fn newFnWork(initBbs: int): FnWork {
+    bbTerm = u8[initBbs]
+    bbInstHead = i32[initBbs]
+    bbInstTail = i32[initBbs]
+    bbPhiHead = i32[initBbs]
+    bbPhiTail = i32[initBbs]
+    for b in 0..initBbs {
+      bbTerm[b] = 0
+      bbInstHead[b] = -1
+      bbInstTail[b] = -1
+      bbPhiHead[b] = -1
+      bbPhiTail[b] = -1
+    }
+    return FnWork {
+      tvOp: u8[](cap: 64), tvAux: u8[](cap: 64), tvIsI64: u8[](cap: 64),
+      tvImm0: i32[](cap: 64), tvImm1: i32[](cap: 64), tvReplace: i32[](cap: 64),
+      phiHead: i32[](cap: 64), phiEdgeVal: i32[](cap: 64), phiEdgeBb: i32[](cap: 64), phiEdgeNext: i32[](cap: 64),
+      bbCount: initBbs, bbTerm: bbTerm,
+      bbInstHead: bbInstHead, bbInstTail: bbInstTail,
+      bbPhiHead: bbPhiHead, bbPhiTail: bbPhiTail,
+      bpVal: i32[](cap: 32), bpNext: i32[](cap: 32),
+      inOp: u8[](cap: 128), inAux: u8[](cap: 128), inIsI64: u8[](cap: 128),
+      inImm0: i32[](cap: 128), inImm1: i32[](cap: 128), inValId: i32[](cap: 128),
+      inOpBegin: i32[](cap: 128), inOpCount: i32[](cap: 128),
+      inNext: i32[](cap: 128), inPrev: i32[](cap: 128),
+      opPool: i32[](cap: 256),
+    }
+  }
+
+  fn addBlock(w: FnWork): int {
+    id = w.bbTerm.len
+    w.bbTerm.push(0)
+    w.bbInstHead.push(-1)
+    w.bbInstTail.push(-1)
+    w.bbPhiHead.push(-1)
+    w.bbPhiTail.push(-1)
+    return id
+  }
+
+  fn addVal(w: FnWork, op: int, aux: int, is64: bool, imm0: int, imm1: int): int {
+    id = w.tvOp.len
+    w.tvOp.push(op)
+    w.tvAux.push(aux)
+    w.tvIsI64.push(is64 ? 1 : 0)
+    w.tvImm0.push(imm0)
+    w.tvImm1.push(imm1)
+    w.tvReplace.push(-1)
+    w.phiHead.push(-1)
+    return id
+  }
+
+  fn addBlockPhi(w: FnWork, bb: int, phiId: int) {
+    node = w.bpVal.len
+    w.bpVal.push(phiId)
+    w.bpNext.push(-1)
+    t = w.bbPhiTail[bb]
+    if t < 0 {
+      w.bbPhiHead[bb] = node
+      w.bbPhiTail[bb] = node
+    } else {
+      w.bpNext[t] = node
+      w.bbPhiTail[bb] = node
+    }
+  }
+
+  fn addPhiEdge(w: FnWork, phiId: int, valId: int, predBb: int) {
+    e = w.phiEdgeVal.len
+    w.phiEdgeVal.push(valId)
+    w.phiEdgeBb.push(predBb)
+    w.phiEdgeNext.push(w.phiHead[phiId])
+    w.phiHead[phiId] = e
+  }
+
+  fn emitInst0(w: FnWork, bb: int, op: int, aux: int, imm0: int, imm1: int): int {
+    is64 = opIsI64(op, aux)
+    vid = opHasResult(op) ? addVal(w, op, aux, is64, imm0, imm1) : -1
+    idx = w.inOp.len
+    w.inOp.push(op)
+    w.inAux.push(aux)
+    w.inIsI64.push(is64 ? 1 : 0)
+    w.inImm0.push(imm0)
+    w.inImm1.push(imm1)
+    w.inValId.push(vid)
+    w.inOpBegin.push(w.opPool.len)
+    w.inOpCount.push(0)
+    w.inNext.push(-1)
+    t = w.bbInstTail[bb]
+    w.inPrev.push(t)
+    if t < 0 {
+      w.bbInstHead[bb] = idx
+      w.bbInstTail[bb] = idx
+    } else {
+      w.inNext[t] = idx
+      w.bbInstTail[bb] = idx
+    }
+    if opIsTerm(op) { w.bbTerm[bb] = 1 }
+    return vid
+  }
+
+  fn emitInstOps(w: FnWork, bb: int, op: int, aux: int, imm0: int, imm1: int, ops: i32[]): int {
+    is64 = opIsI64(op, aux)
+    vid = opHasResult(op) ? addVal(w, op, aux, is64, imm0, imm1) : -1
+    ob = w.opPool.len
+    for i in 0..ops.len { w.opPool.push(ops[i]) }
+    idx = w.inOp.len
+    w.inOp.push(op)
+    w.inAux.push(aux)
+    w.inIsI64.push(is64 ? 1 : 0)
+    w.inImm0.push(imm0)
+    w.inImm1.push(imm1)
+    w.inValId.push(vid)
+    w.inOpBegin.push(ob)
+    w.inOpCount.push(ops.len)
+    w.inNext.push(-1)
+    t = w.bbInstTail[bb]
+    w.inPrev.push(t)
+    if t < 0 {
+      w.bbInstHead[bb] = idx
+      w.bbInstTail[bb] = idx
+    } else {
+      w.inNext[t] = idx
+      w.bbInstTail[bb] = idx
+    }
+    if opIsTerm(op) { w.bbTerm[bb] = 1 }
+    return vid
+  }
+
+  fn emitInst1(w: FnWork, bb: int, op: int, aux: int, imm0: int, imm1: int, o0: int): int {
+    ops = i32[1]
+    ops[0] = o0
+    return emitInstOps(w, bb, op, aux, imm0, imm1, ops)
+  }
+
+  fn emitInst2(w: FnWork, bb: int, op: int, aux: int, imm0: int, imm1: int, o0: int, o1: int): int {
+    ops = i32[2]
+    ops[0] = o0; ops[1] = o1
+    return emitInstOps(w, bb, op, aux, imm0, imm1, ops)
+  }
+
+  fn emitInst3(w: FnWork, bb: int, op: int, aux: int, imm0: int, imm1: int, o0: int, o1: int, o2: int): int {
+    ops = i32[3]
+    ops[0] = o0; ops[1] = o1; ops[2] = o2
+    return emitInstOps(w, bb, op, aux, imm0, imm1, ops)
+  }
+
+  /// Insert a non-terminator instruction right BEFORE block `bb`'s tail terminator!
+  fn insertBeforeTerm(w: FnWork, bb: int, op: int, aux: int, is64: bool, imm0: int, imm1: int, ops: i32[]): int {
+    vid = addVal(w, op, aux, is64, imm0, imm1)
+    ob = w.opPool.len
+    for i in 0..ops.len { w.opPool.push(ops[i]) }
+    idx = w.inOp.len
+    w.inOp.push(op)
+    w.inAux.push(aux)
+    w.inIsI64.push(is64 ? 1 : 0)
+    w.inImm0.push(imm0)
+    w.inImm1.push(imm1)
+    w.inValId.push(vid)
+    w.inOpBegin.push(ob)
+    w.inOpCount.push(ops.len)
+
+    tail = w.bbInstTail[bb]
+    prev = w.inPrev[tail]
+    w.inNext.push(tail)
+    w.inPrev.push(prev)
+    w.inPrev[tail] = idx
+    if prev < 0 {
+      w.bbInstHead[bb] = idx
+    } else {
+      w.inNext[prev] = idx
+    }
+    return vid
+  }
+
+  fn emitLocalSetMarker(w: FnWork, bb: int, slot: int, rhs: int) {
+    ob = w.opPool.len
+    w.opPool.push(rhs)
+    idx = w.inOp.len
+    w.inOp.push(SOP_PHI)
+    w.inAux.push(MARK_LOCAL_SET)
+    w.inIsI64.push(0)
+    w.inImm0.push(slot)
+    w.inImm1.push(0)
+    w.inValId.push(-1)
+    w.inOpBegin.push(ob)
+    w.inOpCount.push(1)
+    w.inNext.push(-1)
+    t = w.bbInstTail[bb]
+    w.inPrev.push(t)
+    if t < 0 {
+      w.bbInstHead[bb] = idx
+      w.bbInstTail[bb] = idx
+    } else {
+      w.inNext[t] = idx
+      w.bbInstTail[bb] = idx
+    }
+  }
+
+  fn popTailInst(w: FnWork, bb: int): int {
+    t = w.bbInstTail[bb]
+    if t < 0 { return -1 }
+    p = w.inPrev[t]
+    w.bbInstTail[bb] = p
+    if p < 0 { w.bbInstHead[bb] = -1 } else { w.inNext[p] = -1 }
+    return t
+  }
+
+  pure fn resolveVal(w: FnWork, v: int): int {
+    cur = v
+    while cur >= 0 && w.tvReplace[cur] >= 0 {
+      cur = w.tvReplace[cur]
+    }
+    return cur
+  }
+
+  fn tryRemoveTrivialPhi(w: FnWork, phiId: int, zeroConst: int): int {
+    same = -1
+    e = w.phiHead[phiId]
+    while e >= 0 {
+      op = resolveVal(w, w.phiEdgeVal[e])
+      if op != same && op != phiId {
+        if same >= 0 { return phiId }
+        same = op
+      }
+      e = w.phiEdgeNext[e]
+    }
+    if same < 0 { same = zeroConst }
+    w.tvReplace[phiId] = same
+    return same
+  }
+
+  /// Braun SSA state (flat arrays for O(1) lookup without hash maps).
+  struct BraunCtx {
+    nSlots: int
+    nAllBb: int
+    zeroConst: int
+    curDef: i32[] // [slot * nAllBb + bb] -> valId or -1
+    sealed: u8[]
+    predBegin: i32[]
+    predEnd: i32[]
+    preds: i32[]
+    // Incomplete PHIs per block (linked list)
+    incHead: i32[]
+    incSlot: i32[]
+    incPhi: i32[]
+    incNext: i32[]
+  }
+
+  fn braunReadVar(w: FnWork, bc: BraunCtx, slot: int, bb: int): int {
+    key = slot * bc.nAllBb + bb
+    d = bc.curDef[key]
+    if d >= 0 { return resolveVal(w, d) }
+    val = bc.zeroConst
+    pBeg = bc.predBegin[bb]
+    pCnt = bc.predEnd[bb] - pBeg
+    if bc.sealed[bb] == 0 {
+      phiId = addVal(w, SOP_PHI, 0, false, 0, 0)
+      addBlockPhi(w, bb, phiId)
+      node = bc.incSlot.len
+      bc.incSlot.push(slot)
+      bc.incPhi.push(phiId)
+      bc.incNext.push(bc.incHead[bb])
+      bc.incHead[bb] = node
+      val = phiId
+    } else if pCnt == 1 {
+      val = braunReadVar(w, bc, slot, bc.preds[pBeg])
+    } else if pCnt == 0 {
+      val = bc.zeroConst
+    } else {
+      phiId = addVal(w, SOP_PHI, 0, false, 0, 0)
+      addBlockPhi(w, bb, phiId)
+      bc.curDef[key] = phiId
+      val = braunAddPhiOperands(w, bc, slot, bb, phiId)
+    }
+    bc.curDef[key] = val
+    return val
+  }
+
+  fn braunAddPhiOperands(w: FnWork, bc: BraunCtx, slot: int, bb: int, phiId: int): int {
+    w.phiHead[phiId] = -1
+    pBeg = bc.predBegin[bb]
+    pEnd = bc.predEnd[bb]
+    // Iterate backwards so linked list preserves predecessor order
+    k = pEnd - 1
+    while k >= pBeg {
+      pred = bc.preds[k]
+      v = braunReadVar(w, bc, slot, pred)
+      addPhiEdge(w, phiId, v, pred)
+      k -= 1
+    }
+    return tryRemoveTrivialPhi(w, phiId, bc.zeroConst)
+  }
+
+  fn braunSeal(w: FnWork, bc: BraunCtx, bb: int) {
+    if bc.sealed[bb] != 0 { return }
+    bc.sealed[bb] = 1
+    node = bc.incHead[bb]
+    bc.incHead[bb] = -1
+    while node >= 0 {
+      braunAddPhiOperands(w, bc, bc.incSlot[node], bb, bc.incPhi[node])
+      node = bc.incNext[node]
+    }
+  }
+
+  /// Return small exact integer value in [-65536, 16777216] from SOP_CONST_F64, or -999999999 if not.
+  pure fn asSmallIntConst(w: FnWork, vid: int): int {
+    rv = resolveVal(w, vid)
+    if (rv < 0 || rv >= w.tvOp.len || w.tvOp[rv] != SOP_CONST_F64) { return -999999999 }
+    d = f64.fromHalves(w.tvImm0[rv], w.tvImm1[rv])
+    if d < -65536.0 || d > 16777216.0 || d != d { return -999999999 }
+    iv = int(d)
+    if (iv + 0.0) != d { return -999999999 }
+    return iv
+  }
+
+  pure fn f64Lo(v: f64): int { return f64.bitsLo(v) }
+  pure fn f64Hi(v: f64): int { return f64.bitsHi(v) }
+
+  fn buildFromExo1 {
+    if data.len < 12 || data[0] != 69 || data[1] != 88 || data[2] != 79 || data[3] != 49 {
+      return emptyErr("Invalid EXO1 magic header")
+    }
+    fnCount = rU16(data, 4)
+    mainIdx = rI16(data, 6)
+    staticMem = rU32(data, 8)
+    if fnCount > 4096 || mainIdx < -1 || mainIdx >= fnCount {
+      return emptyErr("Invalid EXO1 module header")
+    }
+    if staticMem > maxMemBytes {
+      return emptyErr("Static TypedArray allocation exceeds maxMem cap")
+    }
+
+    mod = ExoSsaMod {
+      ok: true, err: "", mainFnIdx: mainIdx, staticMemBytes: staticMem, fnCount: fnCount,
+      fnParamCount: i32[fnCount], fnHasCall: u8[fnCount],
+      fnArgBegin: i32[fnCount], fnArgEnd: i32[fnCount],
+      fnBlockBegin: i32[fnCount], fnBlockEnd: i32[fnCount],
+      bbPhiBegin: i32[](cap: 32), bbPhiEnd: i32[](cap: 32),
+      bbInstBegin: i32[](cap: 32), bbInstEnd: i32[](cap: 32),
+      bbSuccBegin: i32[](cap: 32), bbSuccEnd: i32[](cap: 32),
+      valOp: u8[](cap: 256), valAux: u8[](cap: 256), valIsI64: u8[](cap: 256),
+      valOpBegin: i32[](cap: 256), valOpCount: i32[](cap: 256),
+      valImm0: i32[](cap: 256), valImm1: i32[](cap: 256),
+      operands: i32[](cap: 512),
+    }
+
+    pos = 12
+    for fi in 0..fnCount {
+      if pos + 6 > data.len { return emptyErr("Truncated EXO1 function header") }
+      nLen = rU16(data, pos); pos += 2
+      if nLen > 256 || pos + nLen + 8 > data.len { return emptyErr("Invalid function name") }
+      pos += nLen
+      paramCount = rU16(data, pos); pos += 2
+      localCount = rU16(data, pos); pos += 2
+      if paramCount > 8 || localCount < paramCount || localCount > 4096 {
+        return emptyErr("Invalid param/local counts")
+      }
+      nOrigBb = rU32(data, pos); pos += 4
+      if nOrigBb == 0 || nOrigBb > 65536 || pos + nOrigBb * 8 + 4 > data.len {
+        return emptyErr("Invalid block count")
+      }
+      bbStart = i32[nOrigBb]
+      bbEnd = i32[nOrigBb]
+      for b in 0..nOrigBb {
+        bbStart[b] = rU32(data, pos); pos += 4
+        bbEnd[b] = rU32(data, pos); pos += 4
+      }
+      nInst = rU32(data, pos); pos += 4
+      if nInst > 262144 || pos + nInst * 16 + 4 > data.len {
+        return emptyErr("Invalid instruction count")
+      }
+      for b in 0..nOrigBb {
+        if bbStart[b] > bbEnd[b] || bbEnd[b] > nInst { return emptyErr("Block range OOB") }
+      }
+      rOp = u8[nInst]; rAux = u8[nInst]; rU16a = i32[nInst]
+      rA = i32[nInst]; rB = i32[nInst]; rC = i32[nInst]
+      for i in 0..nInst {
+        rOp[i] = data[pos]; rAux[i] = data[pos + 1]
+        rU16a[i] = rU16(data, pos + 2)
+        rA[i] = rI32Raw(data, pos + 4)
+        rB[i] = rI32Raw(data, pos + 8)
+        rC[i] = rI32Raw(data, pos + 12)
+        pos += 16
+      }
+      nExtra = rU32(data, pos); pos += 4
+      if nExtra > 262144 || pos + nExtra * 4 > data.len {
+        return emptyErr("Invalid extra count")
+      }
+      rExtra = i32[nExtra]
+      for i in 0..nExtra {
+        rExtra[i] = rU32(data, pos); pos += 4
+      }
+
+      mod.fnParamCount[fi] = paramCount
+      hasCall = false
+
+      // Reserve 5 fixed blocks + nOrigBb original blocks
+      // 0=BB_PROLOGUE, 1=BB_TRAP, 2=BB_TRAP_FUEL, 3=BB_TRAP_POP, 4=BB_TRAP_STACK_POP, 5..=orig
+      w = newFnWork(5 + nOrigBb)
+      ctxVal = addVal(w, SOP_ARG, 1, true, 0, 0)
+      paramVals = i32[paramCount]
+      for p in 0..paramCount {
+        paramVals[p] = addVal(w, SOP_ARG, 0, false, p + 1, 0)
+      }
+
+      zeroConst = emitInst0(w, 0, SOP_CONST_F64, 0, 0, 0)
+      emitInst1(w, 0, SOP_FUEL_BR, 1, 2, 5, ctxVal)
+
+      // BB 1: non-call trap propagation
+      tz1 = emitInst0(w, 1, SOP_CONST_F64, 0, 0, 0)
+      emitInst1(w, 1, SOP_RET, 0, 0, 0, tz1)
+      // BB 2: fuel trap
+      emitInst1(w, 2, SOP_SET_TRAP, 0, TRAP_OUT_OF_FUEL, 0, ctxVal)
+      tz2 = emitInst0(w, 2, SOP_CONST_F64, 0, 0, 0)
+      emitInst1(w, 2, SOP_RET, 0, 0, 0, tz2)
+      // BB 3: call-site trap propagation (pops remDepth)
+      emitInst1(w, 3, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal)
+      tz3 = emitInst0(w, 3, SOP_CONST_F64, 0, 0, 0)
+      emitInst1(w, 3, SOP_RET, 0, 0, 0, tz3)
+      // BB 4: stack overflow trap (sets trap & pops remDepth)
+      emitInst1(w, 4, SOP_SET_TRAP, 0, TRAP_STACK_OVERFLOW, 0, ctxVal)
+      emitInst1(w, 4, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal)
+      tz4 = emitInst0(w, 4, SOP_CONST_F64, 0, 0, 0)
+      emitInst1(w, 4, SOP_RET, 0, 0, 0, tz4)
+
+      rawValMap = i32[nInst]
+      for i in 0..nInst { rawValMap[i] = zeroConst }
+
+      // Step 1: Lower all raw instructions into CFG blocks with safety guards
+      for ob in 0..nOrigBb {
+        curBb = 5 + ob
+        st = bbStart[ob]
+        en = bbEnd[ob]
+        depthActive = false
+
+        for ri in st..en {
+          if w.bbTerm[curBb] != 0 { break }
+          op = rOp[ri]; aux = rAux[ri]; u16a = rU16a[ri]
+          ia = rA[ri]; ib = rB[ri]; ic = rC[ri]
+
+          // O(1) br_table / switch i32 dispatch over EXO1 opcodes (1..29)
+          match op {
+            1 => { rawValMap[ri] = emitInst0(w, curBb, SOP_CONST_F64, 0, ia, ib) }
+            2 => {
+              if u16a >= localCount { return emptyErr("LOCAL_GET slot OOB") }
+              rawValMap[ri] = emitInst0(w, curBb, SOP_PHI, MARK_LOCAL_GET, u16a, 0)
+            }
+            3 => {
+              if u16a >= localCount { return emptyErr("LOCAL_SET slot OOB") }
+              rv = (ia >= 0 && ia < nInst) ? rawValMap[ia] : zeroConst
+              emitLocalSetMarker(w, curBb, u16a, rv)
+            }
+            4 => { rawValMap[ri] = emitInst2(w, curBb, SOP_FADD, 0, 0, 0, rawValMap[ia], rawValMap[ib]) }
+            5 => { rawValMap[ri] = emitInst2(w, curBb, SOP_FSUB, 0, 0, 0, rawValMap[ia], rawValMap[ib]) }
+            6 => { rawValMap[ri] = emitInst2(w, curBb, SOP_FMUL, 0, 0, 0, rawValMap[ia], rawValMap[ib]) }
+            7 => { rawValMap[ri] = emitInst2(w, curBb, SOP_FDIV, 0, 0, 0, rawValMap[ia], rawValMap[ib]) }
+            8 => { rawValMap[ri] = emitInst2(w, curBb, SOP_FREM_HW, 0, 0, 0, rawValMap[ia], rawValMap[ib]) }
+            9 => { rawValMap[ri] = emitInst1(w, curBb, SOP_FNEG, 0, 0, 0, rawValMap[ia]) }
+            10 => { rawValMap[ri] = emitInst2(w, curBb, SOP_FCMP, aux, 0, 0, rawValMap[ia], rawValMap[ib]) }
+            11 => { rawValMap[ri] = emitInst2(w, curBb, SOP_BIT_BIN, aux, 0, 0, rawValMap[ia], rawValMap[ib]) }
+            12 => { rawValMap[ri] = emitInst1(w, curBb, SOP_BIT_NOT, 0, 0, 0, rawValMap[ia]) }
+            13 => { rawValMap[ri] = emitInst1(w, curBb, SOP_LNOT, 0, 0, 0, rawValMap[ia]) }
+            14 => {
+              a0 = rawValMap[ia]
+              if aux <= 5 || aux == 8 || aux == 18 || aux == 19 {
+                rawValMap[ri] = emitInst1(w, curBb, SOP_MATH1_HW, aux, 0, 0, a0)
+              } else {
+                hid = match aux {
+                  6 => H_SIGN
+                  7 => H_CLZ32
+                  9 => H_EXP
+                  10 => H_EXP2
+                  11 => H_LOG
+                  12 => H_LOG2
+                  13 => H_LOG10
+                  14 => H_SIN
+                  15 => H_COS
+                  16 => H_TAN
+                  17 => H_TANH
+                  20 => H_IS_INT
+                  21 => H_IS_SAFE_INT
+                  _ => -1
+                }
+                if hid < 0 { return emptyErr("Unknown MATH1 id") }
+                hasCall = true
+                rawValMap[ri] = emitInst1(w, curBb, SOP_CALL, 0, fnCount + hid, 0, a0)
+              }
+            }
+            15 => {
+              a0 = rawValMap[ia]; a1 = rawValMap[ib]
+              match aux {
+                0, 1 => { rawValMap[ri] = emitInst2(w, curBb, SOP_FMINMAX_HW, aux, 0, 0, a0, a1) }
+                4 => { rawValMap[ri] = emitInst2(w, curBb, SOP_HYPOT_HW, 0, 0, 0, a0, a1) }
+                2, 3 => {
+                  hid = aux == 2 ? H_POW : H_ATAN2
+                  hasCall = true
+                  rawValMap[ri] = emitInst2(w, curBb, SOP_CALL, 0, fnCount + hid, 0, a0, a1)
+                }
+                _ => { return emptyErr("Unknown MATH2 id") }
+              }
+            }
+            16, 27 => {
+              if aux < 1 || aux > 4 { return emptyErr("Invalid ARR_LOAD elemKind") }
+              eb = aux == 1 ? 8 : (aux == 3 ? 1 : 4)
+              if ia < 0 || ib < 0 || (ia + ib * eb) > maxMemBytes { return emptyErr("ARR_LOAD exceeds maxMem") }
+              lop = op == 27 ? SOP_ARR_LOAD_INBOUNDS : SOP_ARR_LOAD
+              rawValMap[ri] = emitInst2(w, curBb, lop, aux, ia, ib, ctxVal, rawValMap[ic])
+            }
+            17, 28 => {
+              if aux < 1 || aux > 4 || ic < 0 || ic + 2 > nExtra { return emptyErr("Invalid ARR_STORE") }
+              eb = aux == 1 ? 8 : (aux == 3 ? 1 : 4)
+              if ia < 0 || ib < 0 || (ia + ib * eb) > maxMemBytes { return emptyErr("ARR_STORE exceeds maxMem") }
+              sop = op == 28 ? SOP_ARR_STORE_INBOUNDS : SOP_ARR_STORE
+              emitInst3(w, curBb, sop, aux, ia, ib, ctxVal, rawValMap[rExtra[ic]], rawValMap[rExtra[ic + 1]])
+            }
+            18 => {
+              if ia < 0 || ib < 0 || (ia + ib) > maxMemBytes { return emptyErr("ARR_ZERO exceeds maxMem") }
+              hasCall = true
+              offV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(ia + 0.0), f64Hi(ia + 0.0))
+              lenV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(ib + 0.0), f64Hi(ib + 0.0))
+              emitInst3(w, curBb, SOP_CALL, 0, fnCount + H_ARR_ZERO, 0, ctxVal, offV, lenV)
+            }
+            19 => {
+              if u16a >= fnCount || ia < 0 || ia + aux > nExtra { return emptyErr("Invalid CALL_FN") }
+              hasCall = true
+              if !depthActive {
+                callBb = addBlock(w)
+                emitInst1(w, curBb, SOP_DEPTH_BR, 0, 4, callBb, ctxVal)
+                curBb = callBb
+                depthActive = true
+              }
+              cargs = i32[1 + aux]
+              cargs[0] = ctxVal
+              for ai in 0..aux { cargs[1 + ai] = rawValMap[rExtra[ia + ai]] }
+              rawValMap[ri] = emitInstOps(w, curBb, SOP_CALL, 0, u16a, 0, cargs)
+              // Elide redundant SOP_CHECK_TRAP_BR if rest of raw block is pure arith -> OP_RET
+              tailPureRet = false
+              rk = ri + 1
+              while rk < en {
+                rop = rOp[rk]
+                isPure = match rop {
+                  23 => { tailPureRet = true; false }
+                  1, 2, 3, 4, 5, 6, 7, 9 => true
+                  _ => false
+                }
+                if !isPure { break }
+                rk += 1
+              }
+              if !tailPureRet {
+                contBb = addBlock(w)
+                emitInst1(w, curBb, SOP_CHECK_TRAP_BR, 0, 3, contBb, ctxVal)
+                curBb = contBb
+              }
+            }
+            20 => {
+              if depthActive { emitInst1(w, curBb, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal); depthActive = false }
+              cost = (ia > 0 && ia <= 255) ? ia : 1
+              contBb = addBlock(w)
+              emitInst1(w, curBb, SOP_FUEL_BR, cost, 2, contBb, ctxVal)
+              curBb = contBb
+            }
+            29 => {
+              if depthActive { emitInst1(w, curBb, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal); depthActive = false }
+              contBb = addBlock(w)
+              emitInst2(w, curBb, SOP_FUEL_DYN_BR, 0, 2, contBb, ctxVal, rawValMap[ia])
+              curBb = contBb
+            }
+            21 => {
+              if ia < 0 || ia >= nOrigBb { return emptyErr("BR target OOB") }
+              if depthActive { emitInst1(w, curBb, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal); depthActive = false }
+              emitInst0(w, curBb, SOP_BR, 0, 5 + ia, 0)
+            }
+            22 => {
+              if ib < 0 || ib >= nOrigBb || ic < 0 || ic >= nOrigBb { return emptyErr("CONDBR target OOB") }
+              tailIdx = w.bbInstTail[curBb]
+              condVal = rawValMap[ia]
+              if tailIdx >= 0 && w.inOp[tailIdx] == SOP_FCMP && w.inValId[tailIdx] == condVal {
+                fcmpAux = w.inAux[tailIdx]
+                fcmpOb = w.inOpBegin[tailIdx]
+                fcmpL = w.opPool[fcmpOb]
+                fcmpR = w.opPool[fcmpOb + 1]
+                popTailInst(w, curBb)
+                if depthActive { emitInst1(w, curBb, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal); depthActive = false }
+                emitInst2(w, curBb, SOP_CONDBR_FCMP, fcmpAux, 5 + ib, 5 + ic, fcmpL, fcmpR)
+              } else {
+                if depthActive { emitInst1(w, curBb, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal); depthActive = false }
+                emitInst1(w, curBb, SOP_CONDBR_F64, 0, 5 + ib, 5 + ic, condVal)
+              }
+            }
+            23 => {
+              if depthActive { emitInst1(w, curBb, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal); depthActive = false }
+              emitInst1(w, curBb, SOP_RET, 0, 0, 0, rawValMap[ia])
+            }
+            24 => {
+              if aux < 1 || aux > 4 { return emptyErr("Invalid DYN_ARR_LOAD") }
+              hasCall = true
+              ekV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(aux + 0.0), f64Hi(aux + 0.0))
+              opsD = i32[4]
+              opsD[0] = ctxVal; opsD[1] = ekV; opsD[2] = rawValMap[ia]; opsD[3] = rawValMap[ic]
+              rawValMap[ri] = emitInstOps(w, curBb, SOP_CALL, 0, fnCount + H_DYN_LOAD, 0, opsD)
+            }
+            25 => {
+              if aux < 1 || aux > 4 || ia < 0 || ia + 3 > nExtra { return emptyErr("Invalid DYN_ARR_STORE") }
+              hasCall = true
+              ekV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(aux + 0.0), f64Hi(aux + 0.0))
+              opsS = i32[5]
+              opsS[0] = ctxVal; opsS[1] = ekV
+              opsS[2] = rawValMap[rExtra[ia]]; opsS[3] = rawValMap[rExtra[ia + 1]]; opsS[4] = rawValMap[rExtra[ia + 2]]
+              emitInstOps(w, curBb, SOP_CALL, 0, fnCount + H_DYN_STORE, 0, opsS)
+            }
+            26 => {
+              if aux < 1 || aux > 7 || ia < 0 || ia + 4 > nExtra { return emptyErr("Invalid SIMD_KERNEL") }
+              if depthActive { emitInst1(w, curBb, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal); depthActive = false }
+              hasCall = true
+              hid = H_SIMD_U8_MAX + (aux - 1)
+              opsK = i32[5]
+              opsK[0] = ctxVal
+              opsK[1] = rawValMap[rExtra[ia]]; opsK[2] = rawValMap[rExtra[ia + 1]]
+              opsK[3] = rawValMap[rExtra[ia + 2]]; opsK[4] = rawValMap[rExtra[ia + 3]]
+              rawValMap[ri] = emitInstOps(w, curBb, SOP_CALL, 0, fnCount + hid, 0, opsK)
+              contBb = addBlock(w)
+              emitInst1(w, curBb, SOP_CHECK_TRAP_BR, 0, 1, contBb, ctxVal)
+              curBb = contBb
+            }
+            _ => { return emptyErr("Unknown EXO1 opcode") }
+          }
+        }
+        if w.bbTerm[curBb] == 0 {
+          if depthActive { emitInst1(w, curBb, SOP_EPILOGUE_POP, 0, 0, 0, ctxVal) }
+          zv = emitInst0(w, curBb, SOP_CONST_F64, 0, 0, 0)
+          emitInst1(w, curBb, SOP_RET, 0, 0, 0, zv)
+        }
+      }
+
+      mod.fnHasCall[fi] = hasCall ? 1 : 0
+
+      // Step 2: Build successor lists, reachable RPO DFS, and predecessor lists
+      nAllBb = w.bbTerm.len
+      succCount = i32[nAllBb]
+      succ0 = i32[nAllBb]
+      succ1 = i32[nAllBb]
+      for b in 0..nAllBb {
+        succCount[b] = 0; succ0[b] = -1; succ1[b] = -1
+        t = w.bbInstTail[b]
+        if t >= 0 {
+          top = w.inOp[t]
+          if top == SOP_BR {
+            succCount[b] = 1
+            succ0[b] = w.inImm0[t]
+          } else if opIsTwoWayBr(top) {
+            t0 = w.inImm0[t]; t1 = w.inImm1[t]
+            succ0[b] = t0
+            if t1 != t0 { succCount[b] = 2; succ1[b] = t1 } else { succCount[b] = 1 }
+          }
+        }
+      }
+
+      // Iterative postorder DFS from BB 0 -> reverse for RPO
+      visited = u8[nAllBb]
+      dfsBb = i32[](cap: nAllBb)
+      dfsState = u8[](cap: nAllBb)
+      post = i32[](cap: nAllBb)
+      visited[0] = 1
+      dfsBb.push(0)
+      dfsState.push(0)
+      while dfsBb.len > 0 {
+        topI = dfsBb.len - 1
+        curB = dfsBb[topI]
+        stD = dfsState[topI]
+        if stD < succCount[curB] {
+          dfsState[topI] = stD + 1
+          nxtB = stD == 0 ? succ0[curB] : succ1[curB]
+          if visited[nxtB] == 0 {
+            visited[nxtB] = 1
+            dfsBb.push(nxtB)
+            dfsState.push(0)
+          }
+        } else {
+          dfsBb.pop()
+          dfsState.pop()
+          post.push(curB)
+        }
+      }
+      nRpo = post.len
+      rpo = i32[nRpo]
+      rpoIdx = i32[nAllBb]
+      for b in 0..nAllBb { rpoIdx[b] = -1 }
+      for i in 0..nRpo {
+        b = post[nRpo - 1 - i]
+        rpo[i] = b
+        rpoIdx[b] = i
+      }
+
+      // Predecessors restricted to reachable blocks
+      predCnt = i32[nAllBb]
+      for i in 0..nRpo {
+        b = rpo[i]
+        for k in 0..succCount[b] {
+          s = k == 0 ? succ0[b] : succ1[b]
+          predCnt[s] = predCnt[s] + 1
+        }
+      }
+      predBegin = i32[nAllBb]
+      predEnd = i32[nAllBb]
+      curP = 0
+      for b in 0..nAllBb {
+        predBegin[b] = curP
+        curP += predCnt[b]
+        predEnd[b] = curP
+      }
+      preds = i32[curP]
+      predWrite = i32[nAllBb]
+      for b in 0..nAllBb { predWrite[b] = predBegin[b] }
+      for i in 0..nRpo {
+        b = rpo[i]
+        for k in 0..succCount[b] {
+          s = k == 0 ? succ0[b] : succ1[b]
+          wp = predWrite[s]
+          preds[wp] = b
+          predWrite[s] = wp + 1
+        }
+      }
+
+      // Step 3: Braun SSA mem2reg
+      curDefArr = i32[localCount * nAllBb]
+      for i in 0..curDefArr.len { curDefArr[i] = -1 }
+      for s in 0..localCount {
+        curDefArr[s * nAllBb + 0] = s < paramCount ? paramVals[s] : zeroConst
+      }
+      incHeadArr = i32[nAllBb]
+      for b in 0..nAllBb { incHeadArr[b] = -1 }
+      bc = BraunCtx {
+        nSlots: localCount, nAllBb: nAllBb, zeroConst: zeroConst,
+        curDef: curDefArr, sealed: u8[nAllBb],
+        predBegin: predBegin, predEnd: predEnd, preds: preds,
+        incHead: incHeadArr, incSlot: i32[](cap: 32), incPhi: i32[](cap: 32), incNext: i32[](cap: 32),
+      }
+      predsDone = i32[nAllBb]
+      braunSeal(w, bc, 0)
+      for ri in 0..nRpo {
+        b = rpo[ri]
+        if predsDone[b] == predCnt[b] { braunSeal(w, bc, b) }
+        idx = w.bbInstHead[b]
+        while idx >= 0 {
+          if w.inOp[idx] == SOP_PHI && w.inAux[idx] == MARK_LOCAL_GET {
+            v = braunReadVar(w, bc, w.inImm0[idx], b)
+            w.tvReplace[w.inValId[idx]] = v
+          } else if w.inOp[idx] == SOP_PHI && w.inAux[idx] == MARK_LOCAL_SET {
+            v = resolveVal(w, w.opPool[w.inOpBegin[idx]])
+            bc.curDef[w.inImm0[idx] * nAllBb + b] = v
+          }
+          idx = w.inNext[idx]
+        }
+        for k in 0..succCount[b] {
+          s = k == 0 ? succ0[b] : succ1[b]
+          predsDone[s] = predsDone[s] + 1
+          if predsDone[s] == predCnt[s] { braunSeal(w, bc, s) }
+        }
+      }
+      for ri in 0..nRpo { braunSeal(w, bc, rpo[ri]) }
+
+      // Collapse newly trivial PHIs to fixpoint
+      phiChanged = true
+      while phiChanged {
+        phiChanged = false
+        for ri in 0..nRpo {
+          b = rpo[ri]
+          pn = w.bbPhiHead[b]
+          while pn >= 0 {
+            pid = w.bpVal[pn]
+            if w.tvReplace[pid] < 0 {
+              r = tryRemoveTrivialPhi(w, pid, zeroConst)
+              if r != pid { phiChanged = true }
+            }
+            pn = w.bpNext[pn]
+          }
+        }
+      }
+
+      // Step 4: Call-Free Loop LICM (hoist up to 6 SOP_CONST_F64 + 2 SOP_SCRATCH_BASE into preheader)
+      for ri in 0..nRpo {
+        h = rpo[ri]
+        if predCnt[h] != 2 { continue }
+        p0 = preds[predBegin[h]]; p1 = preds[predBegin[h] + 1]
+        pre = -1; back = -1
+        if rpoIdx[p0] < rpoIdx[h] && rpoIdx[p1] >= rpoIdx[h] { pre = p0; back = p1 }
+        else if rpoIdx[p1] < rpoIdx[h] && rpoIdx[p0] >= rpoIdx[h] { pre = p1; back = p0 }
+        else { continue }
+        preTail = w.bbInstTail[pre]
+        if preTail < 0 || w.inOp[preTail] != SOP_BR || w.inImm0[preTail] != h { continue }
+
+        // Reverse DFS from back -> h to collect natural loop blocks
+        inLoop = u8[nAllBb]
+        loopBbs = i32[](cap: 8)
+        inLoop[h] = 1
+        loopBbs.push(h)
+        if inLoop[back] == 0 {
+          work = i32[](cap: 8)
+          inLoop[back] = 1
+          work.push(back)
+          while work.len > 0 {
+            curL = work.pop()
+            loopBbs.push(curL)
+            for pk in predBegin[curL]..predEnd[curL] {
+              pr = preds[pk]
+              if inLoop[pr] == 0 {
+                inLoop[pr] = 1
+                work.push(pr)
+              }
+            }
+          }
+        }
+        eligible = true
+        for li in 0..loopBbs.len {
+          lb = loopBbs[li]
+          if lb != h {
+            for pk in predBegin[lb]..predEnd[lb] {
+              if inLoop[preds[pk]] == 0 { eligible = false; break }
+            }
+          }
+          if !eligible { break }
+          ix = w.bbInstHead[lb]
+          while ix >= 0 {
+            if w.inOp[ix] == SOP_CALL { eligible = false; break }
+            ix = w.inNext[ix]
+          }
+          if !eligible { break }
+        }
+        if !eligible { continue }
+
+        hKeyLo = i32[6]; hKeyHi = i32[6]; hVal = i32[6]; hCnt = 0
+        bKeyOff = i32[2]; bVal = i32[2]; bCnt = 0
+        emptyOps = i32[0]
+        ctxOps = i32[1]; ctxOps[0] = ctxVal
+
+        for li in 0..loopBbs.len {
+          lb = loopBbs[li]
+          ix = w.bbInstHead[lb]
+          while ix >= 0 {
+            iop = w.inOp[ix]
+            if iop == SOP_CONST_F64 && w.inValId[ix] >= 0 {
+              kLo = w.inImm0[ix]; kHi = w.inImm1[ix]
+              found = -1
+              for hk in 0..hCnt {
+                if hKeyLo[hk] == kLo && hKeyHi[hk] == kHi { found = hVal[hk]; break }
+              }
+              if found >= 0 {
+                w.tvReplace[w.inValId[ix]] = found
+                w.inOp[ix] = SOP_PHI; w.inAux[ix] = MARK_LOCAL_SET
+              } else if hCnt < 6 {
+                hid = insertBeforeTerm(w, pre, SOP_CONST_F64, 1, false, kLo, kHi, emptyOps)
+                hKeyLo[hCnt] = kLo; hKeyHi[hCnt] = kHi; hVal[hCnt] = hid
+                hCnt += 1
+                w.tvReplace[w.inValId[ix]] = hid
+                w.inOp[ix] = SOP_PHI; w.inAux[ix] = MARK_LOCAL_SET
+              }
+            } else if (iop == SOP_ARR_LOAD || iop == SOP_ARR_LOAD_INBOUNDS ||
+                       iop == SOP_ARR_STORE || iop == SOP_ARR_STORE_INBOUNDS) &&
+                      w.inAux[ix].and(128) == 0 {
+              boff = w.inImm0[ix]
+              foundB = -1
+              for bk in 0..bCnt {
+                if bKeyOff[bk] == boff { foundB = bVal[bk]; break }
+              }
+              if foundB >= 0 {
+                w.opPool[w.inOpBegin[ix]] = foundB
+                w.inAux[ix] = w.inAux[ix].or(128)
+              } else if bCnt < 2 {
+                bid = insertBeforeTerm(w, pre, SOP_SCRATCH_BASE, 1, true, boff, 0, ctxOps)
+                bKeyOff[bCnt] = boff; bVal[bCnt] = bid
+                bCnt += 1
+                w.opPool[w.inOpBegin[ix]] = bid
+                w.inAux[ix] = w.inAux[ix].or(128)
+              }
+            }
+            ix = w.inNext[ix]
+          }
+        }
+      }
+
+      // Step 5: Single-Block Loop Native i64 Induction-Variable & Integer-Tree Promotion
+      for ri in 0..nRpo {
+        h = rpo[ri]
+        if predCnt[h] != 2 { continue }
+        p0 = preds[predBegin[h]]; p1 = preds[predBegin[h] + 1]
+        pre = -1
+        if p1 == h && rpoIdx[p0] < rpoIdx[h] { pre = p0 }
+        else if p0 == h && rpoIdx[p1] < rpoIdx[h] { pre = p1 }
+        else { continue }
+        preTail = w.bbInstTail[pre]
+        if preTail < 0 || w.inOp[preTail] != SOP_BR || w.inImm0[preTail] != h { continue }
+
+        hasCallH = false
+        ixC = w.bbInstHead[h]
+        while ixC >= 0 {
+          if w.inOp[ixC] == SOP_CALL { hasCallH = true; break }
+          ixC = w.inNext[ixC]
+        }
+        if hasCallH { continue }
+
+        termIdx = w.bbInstTail[h]
+        if termIdx < 0 || w.inOp[termIdx] != SOP_CONDBR_FCMP ||
+           (w.inAux[termIdx] != 2 && w.inAux[termIdx] != 3) || w.inImm0[termIdx] != h {
+          continue
+        }
+        tOb = w.inOpBegin[termIdx]
+        boundInt = asSmallIntConst(w, w.opPool[tOb + 1])
+        if boundInt < 0 { continue }
+        endExcl = w.inAux[termIdx] == 3 ? (boundInt + 1) : boundInt
+        ivEnd = resolveVal(w, w.opPool[tOb])
+
+        // Find PHI in h with backedge == ivEnd and pre incoming == small non-neg int
+        ivPhi = -1
+        startInt = 0
+        pn = w.bbPhiHead[h]
+        while pn >= 0 {
+          pid = w.bpVal[pn]
+          if w.tvReplace[pid] < 0 && w.tvIsI64[pid] == 0 {
+            preV = -1; backV = -1
+            pe = w.phiHead[pid]
+            while pe >= 0 {
+              if w.phiEdgeBb[pe] == pre { preV = resolveVal(w, w.phiEdgeVal[pe]) }
+              else if w.phiEdgeBb[pe] == h { backV = resolveVal(w, w.phiEdgeVal[pe]) }
+              pe = w.phiEdgeNext[pe]
+            }
+            sInt = asSmallIntConst(w, preV)
+            if backV == ivEnd && sInt >= 0 && sInt <= endExcl {
+              ivPhi = pid
+              startInt = sInt
+              break
+            }
+          }
+          pn = w.bpNext[pn]
+        }
+        if ivPhi < 0 { continue }
+
+        // Map valId -> instIdx inside h
+        nTv = w.tvOp.len
+        valToIn = i32[nTv]
+        for k in 0..nTv { valToIn[k] = -1 }
+        ixM = w.bbInstHead[h]
+        while ixM >= 0 {
+          if w.inValId[ixM] >= 0 && !(w.inOp[ixM] == SOP_PHI && w.inAux[ixM] >= MARK_LOCAL_GET) {
+            valToIn[w.inValId[ixM]] = ixM
+          }
+          ixM = w.inNext[ixM]
+        }
+
+        // Verify increment chain ivPhi -> ... -> ivEnd (handles 1x/2x/4x unrolling!)
+        intDepth = i32[nTv] // -1 = not int, 0 = iv chain, 1..3 = derived integer expr
+        for k in 0..nTv { intDepth[k] = -1 }
+        curV = ivEnd
+        chainOk = false
+        for step in 0..8 {
+          if curV == ivPhi { chainOk = true; break }
+          ci = (curV >= 0 && curV < nTv) ? valToIn[curV] : -1
+          if ci < 0 || w.inOp[ci] != SOP_FADD || w.inOpCount[ci] != 2 { break }
+          cOb = w.inOpBegin[ci]
+          o0 = resolveVal(w, w.opPool[cOb]); o1 = resolveVal(w, w.opPool[cOb + 1])
+          d1 = asSmallIntConst(w, o1); d0 = asSmallIntConst(w, o0)
+          if d1 > 0 && d1 <= 16 {
+            intDepth[curV] = 0
+            curV = o0
+          } else if d0 > 0 && d0 <= 16 {
+            intDepth[curV] = 0
+            curV = o1
+          } else {
+            break
+          }
+        }
+        if !chainOk { continue }
+        intDepth[ivPhi] = 0
+
+        // Expand intDepth to exact small integer arithmetic trees (depth <= 3, |const| <= 65536)
+        grew = true
+        while grew {
+          grew = false
+          ixG = w.bbInstHead[h]
+          while ixG >= 0 {
+            vid = w.inValId[ixG]
+            iop = w.inOp[ixG]
+            if vid >= 0 && intDepth[vid] < 0 && (iop == SOP_FADD || iop == SOP_FSUB || iop == SOP_FMUL) {
+              gOb = w.inOpBegin[ixG]
+              oa = resolveVal(w, w.opPool[gOb]); ob2 = resolveVal(w, w.opPool[gOb + 1])
+              aInt = oa >= 0 && intDepth[oa] >= 0
+              bInt = ob2 >= 0 && intDepth[ob2] >= 0
+              ca = aInt ? 0 : asSmallIntConst(w, oa)
+              cb = bInt ? 0 : asSmallIntConst(w, ob2)
+              aC = !aInt && ca >= -65536 && ca <= 65536
+              bC = !bInt && cb >= -65536 && cb <= 65536
+              if (aInt || aC) && (bInt || bC) && (aInt || bInt) {
+                da = aInt ? intDepth[oa] : 0
+                db = bInt ? intDepth[ob2] : 0
+                nd = (da > db ? da : db) + 1
+                if nd <= 3 {
+                  intDepth[vid] = nd
+                  grew = true
+                }
+              }
+            }
+            ixG = w.inNext[ixG]
+          }
+        }
+
+        // Verify ALL uses across entire function are strictly integer-compatible
+        allSafe = true
+        for rj in 0..nRpo {
+          b2 = rpo[rj]
+          pn2 = w.bbPhiHead[b2]
+          while pn2 >= 0 && allSafe {
+            pid2 = w.bpVal[pn2]
+            if w.tvReplace[pid2] < 0 {
+              pe2 = w.phiHead[pid2]
+              while pe2 >= 0 {
+                rv = resolveVal(w, w.phiEdgeVal[pe2])
+                if rv >= 0 && rv < nTv && intDepth[rv] >= 0 {
+                  if !(b2 == h && pid2 == ivPhi && w.phiEdgeBb[pe2] == h && rv == ivEnd) {
+                    allSafe = false; break
+                  }
+                }
+                pe2 = w.phiEdgeNext[pe2]
+              }
+            }
+            pn2 = w.bpNext[pn2]
+          }
+          if !allSafe { break }
+          ixU = w.bbInstHead[b2]
+          while ixU >= 0 && allSafe {
+            uOp = w.inOp[ixU]; uAux = w.inAux[ixU]
+            if !(uOp == SOP_PHI && uAux >= MARK_LOCAL_GET) {
+              uOb = w.inOpBegin[ixU]; uCnt = w.inOpCount[ixU]
+              for oi in 0..uCnt {
+                rv = resolveVal(w, w.opPool[uOb + oi])
+                if rv >= 0 && rv < nTv && intDepth[rv] >= 0 {
+                  if b2 != h { allSafe = false; break }
+                  okUse = false
+                  if ixU == termIdx && oi == 0 && rv == ivEnd {
+                    okUse = true
+                  } else if (uOp == SOP_ARR_LOAD || uOp == SOP_ARR_LOAD_INBOUNDS ||
+                             uOp == SOP_ARR_STORE || uOp == SOP_ARR_STORE_INBOUNDS) && oi == 1 {
+                    okUse = true
+                  } else if (uOp == SOP_ARR_STORE || uOp == SOP_ARR_STORE_INBOUNDS) && oi == 2 &&
+                            (uAux.and(127) == 2 || uAux.and(127) == 3) {
+                    okUse = true
+                  } else if w.inValId[ixU] >= 0 && intDepth[w.inValId[ixU]] >= 0 {
+                    okUse = true
+                  }
+                  if !okUse { allSafe = false; break }
+                }
+              }
+            }
+            ixU = w.inNext[ixU]
+          }
+          if !allSafe { break }
+        }
+        if !allSafe { continue }
+
+        // Promote ivPhi + intDepth tree to native i64 GP values!
+        icVal = i32[16]; icId = i32[16]; icCnt = 0
+        emptyO = i32[0]
+        startI64 = insertBeforeTerm(w, pre, SOP_CONST_I64, 0, true, startInt, startInt < 0 ? -1 : 0, emptyO)
+        icVal[0] = startInt; icId[0] = startI64; icCnt = 1
+        endI64 = insertBeforeTerm(w, pre, SOP_CONST_I64, 1, true, endExcl, 0, emptyO)
+        if endExcl != startInt { icVal[1] = endExcl; icId[1] = endI64; icCnt = 2 }
+
+        w.tvIsI64[ivPhi] = 1
+        w.tvAux[ivPhi] = 1
+        pe3 = w.phiHead[ivPhi]
+        while pe3 >= 0 {
+          if w.phiEdgeBb[pe3] == pre { w.phiEdgeVal[pe3] = startI64 }
+          pe3 = w.phiEdgeNext[pe3]
+        }
+
+        ixR = w.bbInstHead[h]
+        while ixR >= 0 {
+          vid = w.inValId[ixR]
+          if vid >= 0 && vid < nTv && intDepth[vid] >= 0 {
+            rOb = w.inOpBegin[ixR]
+            o0 = resolveVal(w, w.opPool[rOb]); o1 = resolveVal(w, w.opPool[rOb + 1])
+            c1 = asSmallIntConst(w, o1); c0 = asSmallIntConst(w, o0)
+            if w.inOp[ixR] == SOP_FADD && o0 >= 0 && intDepth[o0] >= 0 && c1 >= 0 && c1 <= 4095 {
+              w.inOp[ixR] = SOP_I64_ADDI; w.inAux[ixR] = 0; w.inIsI64[ixR] = 1
+              w.inImm0[ixR] = c1; w.inOpCount[ixR] = 1; w.opPool[rOb] = o0
+            } else if w.inOp[ixR] == SOP_FADD && o1 >= 0 && intDepth[o1] >= 0 && c0 >= 0 && c0 <= 4095 {
+              w.inOp[ixR] = SOP_I64_ADDI; w.inAux[ixR] = 0; w.inIsI64[ixR] = 1
+              w.inImm0[ixR] = c0; w.inOpCount[ixR] = 1; w.opPool[rOb] = o1
+            } else {
+              lhsI = o0
+              if !(o0 >= 0 && intDepth[o0] >= 0) {
+                foundC = -1
+                for ck in 0..icCnt { if icVal[ck] == c0 { foundC = icId[ck]; break } }
+                if foundC < 0 {
+                  foundC = insertBeforeTerm(w, pre, SOP_CONST_I64, 1, true, c0, c0 < 0 ? -1 : 0, emptyO)
+                  if icCnt < 16 { icVal[icCnt] = c0; icId[icCnt] = foundC; icCnt += 1 }
+                }
+                lhsI = foundC
+              }
+              rhsI = o1
+              if !(o1 >= 0 && intDepth[o1] >= 0) {
+                foundC = -1
+                for ck in 0..icCnt { if icVal[ck] == c1 { foundC = icId[ck]; break } }
+                if foundC < 0 {
+                  foundC = insertBeforeTerm(w, pre, SOP_CONST_I64, 1, true, c1, c1 < 0 ? -1 : 0, emptyO)
+                  if icCnt < 16 { icVal[icCnt] = c1; icId[icCnt] = foundC; icCnt += 1 }
+                }
+                rhsI = foundC
+              }
+              newOp = w.inOp[ixR] == SOP_FADD ? SOP_I64_ADD : (w.inOp[ixR] == SOP_FSUB ? SOP_I64_SUB : SOP_I64_MUL)
+              w.inOp[ixR] = newOp; w.inAux[ixR] = 0; w.inIsI64[ixR] = 1
+              w.opPool[rOb] = lhsI; w.opPool[rOb + 1] = rhsI
+            }
+            w.tvOp[vid] = w.inOp[ixR]
+            w.tvAux[vid] = w.inAux[ixR]
+            w.tvIsI64[vid] = 1
+            w.tvImm0[vid] = w.inImm0[ixR]
+          }
+          ixR = w.inNext[ixR]
+        }
+
+        // Rewrite loop terminator to native i64 compare-and-branch!
+        w.inOp[termIdx] = SOP_CONDBR_I64_LT
+        w.inAux[termIdx] = 0
+        w.opPool[tOb] = ivEnd
+        w.opPool[tOb + 1] = endI64
+      }
+
+      // Step 6: Pack reachable RPO blocks & live SSA values into flat ExoSsaMod
+      bbToSsa = i32[nAllBb]
+      for b in 0..nAllBb { bbToSsa[b] = -1 }
+      mod.fnBlockBegin[fi] = mod.bbPhiBegin.len
+      for ri in 0..nRpo {
+        b = rpo[ri]
+        bbToSsa[b] = mod.bbPhiBegin.len
+        mod.bbPhiBegin.push(0); mod.bbPhiEnd.push(0)
+        mod.bbInstBegin.push(0); mod.bbInstEnd.push(0)
+        mod.bbSuccBegin.push(0); mod.bbSuccEnd.push(0)
+      }
+      mod.fnBlockEnd[fi] = mod.bbPhiBegin.len
+
+      nTvAll = w.tvOp.len
+      valToSsa = i32[nTvAll]
+      for k in 0..nTvAll { valToSsa[k] = -1 }
+
+      mod.fnArgBegin[fi] = mod.valOp.len
+      // Emit ctx arg + user param args
+      valToSsa[ctxVal] = mod.valOp.len
+      mod.valOp.push(SOP_ARG); mod.valAux.push(1); mod.valIsI64.push(1)
+      mod.valOpBegin.push(0); mod.valOpCount.push(0); mod.valImm0.push(0); mod.valImm1.push(0)
+      for p in 0..paramCount {
+        pv = paramVals[p]
+        valToSsa[pv] = mod.valOp.len
+        mod.valOp.push(SOP_ARG); mod.valAux.push(0); mod.valIsI64.push(0)
+        mod.valOpBegin.push(0); mod.valOpCount.push(0); mod.valImm0.push(p + 1); mod.valImm1.push(0)
+      }
+      mod.fnArgEnd[fi] = mod.valOp.len
+
+      // Allocate SSA value slots for live PHIs and instructions in RPO order
+      for ri in 0..nRpo {
+        b = rpo[ri]
+        sb = bbToSsa[b]
+        mod.bbPhiBegin[sb] = mod.valOp.len
+        pn = w.bbPhiHead[b]
+        while pn >= 0 {
+          pid = w.bpVal[pn]
+          if w.tvReplace[pid] < 0 {
+            valToSsa[pid] = mod.valOp.len
+            mod.valOp.push(SOP_PHI); mod.valAux.push(w.tvAux[pid]); mod.valIsI64.push(w.tvIsI64[pid])
+            mod.valOpBegin.push(0); mod.valOpCount.push(0); mod.valImm0.push(0); mod.valImm1.push(0)
+          }
+          pn = w.bpNext[pn]
+        }
+        mod.bbPhiEnd[sb] = mod.valOp.len
+
+        mod.bbInstBegin[sb] = mod.valOp.len
+        ix = w.bbInstHead[b]
+        while ix >= 0 {
+          iop = w.inOp[ix]; iaux = w.inAux[ix]
+          if !(iop == SOP_PHI && iaux >= MARK_LOCAL_GET) {
+            sid = mod.valOp.len
+            if w.inValId[ix] >= 0 { valToSsa[w.inValId[ix]] = sid }
+            mod.valOp.push(iop); mod.valAux.push(iaux); mod.valIsI64.push(w.inIsI64[ix])
+            mod.valOpBegin.push(0); mod.valOpCount.push(0)
+            mod.valImm0.push(w.inImm0[ix]); mod.valImm1.push(w.inImm1[ix])
+          }
+          ix = w.inNext[ix]
+        }
+        mod.bbInstEnd[sb] = mod.valOp.len
+      }
+
+      // Second pass: populate PHI incoming [val0..valK-1, bb0..bbK-1], inst operands, remapped branch targets, & succs
+      for ri in 0..nRpo {
+        b = rpo[ri]
+        sb = bbToSsa[b]
+        pn = w.bbPhiHead[b]
+        while pn >= 0 {
+          pid = w.bpVal[pn]
+          if w.tvReplace[pid] < 0 {
+            sid = valToSsa[pid]
+            // Count incoming edges
+            kCnt = 0
+            pe = w.phiHead[pid]
+            while pe >= 0 { kCnt += 1; pe = w.phiEdgeNext[pe] }
+            mod.valOpBegin[sid] = mod.operands.len
+            mod.valOpCount[sid] = kCnt
+            pe = w.phiHead[pid]
+            while pe >= 0 {
+              rv = resolveVal(w, w.phiEdgeVal[pe])
+              mod.operands.push(valToSsa[rv])
+              pe = w.phiEdgeNext[pe]
+            }
+            pe = w.phiHead[pid]
+            while pe >= 0 {
+              mod.operands.push(bbToSsa[w.phiEdgeBb[pe]])
+              pe = w.phiEdgeNext[pe]
+            }
+          }
+          pn = w.bpNext[pn]
+        }
+
+        curSsa = mod.bbInstBegin[sb]
+        ix = w.bbInstHead[b]
+        while ix >= 0 {
+          iop = w.inOp[ix]; iaux = w.inAux[ix]
+          if !(iop == SOP_PHI && iaux >= MARK_LOCAL_GET) {
+            mod.valOpBegin[curSsa] = mod.operands.len
+            cnt = w.inOpCount[ix]
+            mod.valOpCount[curSsa] = cnt
+            ob2 = w.inOpBegin[ix]
+            for oi in 0..cnt {
+              rv = resolveVal(w, w.opPool[ob2 + oi])
+              mod.operands.push(valToSsa[rv])
+            }
+            if iop == SOP_BR {
+              mod.valImm0[curSsa] = bbToSsa[mod.valImm0[curSsa]]
+            } else if opIsTwoWayBr(iop) {
+              mod.valImm0[curSsa] = bbToSsa[mod.valImm0[curSsa]]
+              mod.valImm1[curSsa] = bbToSsa[mod.valImm1[curSsa]]
+            }
+            curSsa += 1
+          }
+          ix = w.inNext[ix]
+        }
+
+        mod.bbSuccBegin[sb] = mod.operands.len
+        for sk in 0..succCount[b] {
+          s = sk == 0 ? succ0[b] : succ1[b]
+          mod.operands.push(bbToSsa[s])
+        }
+        mod.bbSuccEnd[sb] = mod.operands.len
+      }
+    }
+
+    return mod
+  }
+
+  fn serializeExo2 {
+    out = u8[](cap: 256)
+    // Header: "EXO2" + fnCount(u16) + mainFnIdx(i16) + staticMem(u32) + nBlocks(u32) + nVals(u32) + nOps(u32)
+    out.push(69); out.push(88); out.push(79); out.push(50)
+    pushU16(out, m.fnCount)
+    pushU16(out, m.mainFnIdx)
+    pushU32(out, m.staticMemBytes)
+    pushU32(out, m.bbPhiBegin.len)
+    pushU32(out, m.valOp.len)
+    pushU32(out, m.operands.len)
+    for fi in 0..m.fnCount {
+      pushU16(out, m.fnParamCount[fi])
+      out.push(m.fnHasCall[fi])
+      out.push(0)
+      pushU32(out, m.fnArgBegin[fi]); pushU32(out, m.fnArgEnd[fi])
+      pushU32(out, m.fnBlockBegin[fi]); pushU32(out, m.fnBlockEnd[fi])
+    }
+    for b in 0..m.bbPhiBegin.len {
+      pushU32(out, m.bbPhiBegin[b]); pushU32(out, m.bbPhiEnd[b])
+      pushU32(out, m.bbInstBegin[b]); pushU32(out, m.bbInstEnd[b])
+      pushU32(out, m.bbSuccBegin[b]); pushU32(out, m.bbSuccEnd[b])
+    }
+    for v in 0..m.valOp.len {
+      out.push(m.valOp[v]); out.push(m.valAux[v]); out.push(m.valIsI64[v]); out.push(0)
+      pushU32(out, m.valOpBegin[v]); pushU32(out, m.valOpCount[v])
+      pushU32(out, m.valImm0[v]); pushU32(out, m.valImm1[v])
+    }
+    for i in 0..m.operands.len {
+      pushU32(out, m.operands[i])
+    }
+    return out
+  }
+
+  fn compileModuleExo2 {
+    raw = exo_ir.compileModuleRaw(ast)
+    m = buildFromExo1(raw.bin, maxMemBytes)
+    if !m.ok {
+      return "{\"status\":\"faulted\",\"stage\":\"ssa\",\"message\":" + builtins.jsonQuote(m.err) + "}"
+    }
+    bin2 = serializeExo2(m)
+    hexOut = bytesToHex(bin2)
+    sb = str.builder(cap: 256 + hexOut.len)
+    sb.push("{\"status\":\"completed\",\"target\":\"exo2\",\"hasMain\":")
+    sb.push(raw.hasMain ? "true" : "false")
+    sb.push(",\"staticMemBytes\":")
+    sb.push(builtins.formatNum(raw.staticMemBytes + 0.0))
+    sb.push(",\"exported\":[")
+    sb.push(raw.exportedJson)
+    sb.push("],\"skipped\":[")
+    sb.push(raw.skippedJson)
+    sb.push("],\"exo2Bytes\":")
+    sb.push(builtins.formatNum(bin2.len + 0.0))
+    sb.push(",\"exo2Hex\":")
+    sb.push(builtins.jsonQuote(hexOut))
+    sb.push("}")
+    return sb.str()
+  }
+}

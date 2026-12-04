@@ -1,0 +1,1403 @@
+/// Pure-Verin x86-64 Machine-Code Emitter (SSE2/SSE4.1 + 3-Operand VEX AVX).
+///
+/// Emits position-independent SysV x86-64 native code directly from `ExoSsaMod`
+/// + `FnRegPlan` into a flat `u8[]` buffer — zero TPDE, zero fadec, zero LLVM,
+/// zero ELF relocations, zero ambient capabilities (`caps: none`).
+unit exo_emit_x64
+
+use ./exo_ssa
+use ./exo_regalloc
+
+interface {
+  /// Emitted x86-64 native module code buffer + entrypoint offset.
+  struct X64Module {
+    ok: bool
+    err: str
+    entryOffset: int
+    code: u8[]
+  }
+
+  /// Compile an `ExoSsaMod` directly into position-independent x86-64 machine code.
+  /// Set `useAvx = true` for pure 3-operand VEX AVX codegen (zero SSE/AVX mixing).
+  pure fn emitModule(m: exo_ssa.ExoSsaMod, useAvx: bool): X64Module
+}
+
+impl {
+  // x86-64 GP register indices
+  const RAX: int = 0
+  const RCX: int = 1
+  const RDX: int = 2
+  const RBX: int = 3
+  const RSP: int = 4
+  const RBP: int = 5
+  const RSI: int = 6
+  const RDI: int = 7
+  const R8: int = 8
+  const R9: int = 9
+  const R10: int = 10
+  const R11: int = 11
+  const R12: int = 12
+  const R13: int = 13
+  const R14: int = 14
+  const R15: int = 15
+
+  // Reserved scratch FP regs (xmm0..xmm12 allocatable)
+  const X13: int = 13
+  const X14: int = 14
+  const X15: int = 15
+
+  // x86-64 Jcc condition codes (low 4 bits of 0F 8x / 7x / 0F 9x)
+  const CC_B: int = 2    // unsigned <  (CF=1)
+  const CC_AE: int = 3   // unsigned >= (CF=0)
+  const CC_E: int = 4    // ==          (ZF=1)
+  const CC_NE: int = 5   // !=          (ZF=0)
+  const CC_BE: int = 6   // unsigned <= (CF=1 | ZF=1)
+  const CC_A: int = 7    // unsigned >  (CF=0 & ZF=0)
+  const CC_P: int = 10   // parity even (PF=1, NaN)
+  const CC_NP: int = 11  // parity odd  (PF=0, ordered)
+  const CC_L: int = 12   // signed <
+  const CC_GE: int = 13  // signed >=
+  const CC_LE: int = 14  // signed <=
+  const CC_G: int = 15   // signed >
+
+  // ExoCtx field byte offsets
+  const OFF_FUEL: int = 0
+  const OFF_DEPTH: int = 8
+  const OFF_TRAP: int = 16
+  const OFF_SCRATCH: int = 24
+  const OFF_HELPERS: int = 32
+
+  /// Light-OOP x86-64 byte assembler with label fixups & embedded RIP-relative f64 constant pool.
+  struct X64Asm {
+    useAvx: bool
+    code: u8[]
+    // Local label offsets (-1 = unbound) & rel32 patch list
+    lblOff: i32[]
+    fixPos: i32[]
+    fixLbl: i32[]
+    // Embedded 8-byte f64 constant pool (deduplicated per function)
+    cpLo: i32[]
+    cpHi: i32[]
+    cpFixPos: i32[]
+    cpFixIdx: i32[]
+    // Intra-module user function call patches
+    callFixPos: i32[]
+    callFixFn: i32[]
+  }
+
+  fn newAsm(useAvx: bool): X64Asm {
+    return X64Asm {
+      useAvx: useAvx,
+      code: u8[](cap: 1024),
+      lblOff: i32[](cap: 64),
+      fixPos: i32[](cap: 64),
+      fixLbl: i32[](cap: 64),
+      cpLo: i32[](cap: 32),
+      cpHi: i32[](cap: 32),
+      cpFixPos: i32[](cap: 64),
+      cpFixIdx: i32[](cap: 64),
+      callFixPos: i32[](cap: 16),
+      callFixFn: i32[](cap: 16),
+    }
+  }
+
+  fn b1(a: X64Asm, x: int) { a.code.push(x.and(255)) }
+  fn b2(a: X64Asm, x: int, y: int) { a.code.push(x.and(255)); a.code.push(y.and(255)) }
+  fn b3(a: X64Asm, x: int, y: int, z: int) { a.code.push(x.and(255)); a.code.push(y.and(255)); a.code.push(z.and(255)) }
+
+  fn u32le(a: X64Asm, v: int) {
+    a.code.push(v.and(255))
+    a.code.push(v.shr.u(8).and(255))
+    a.code.push(v.shr.u(16).and(255))
+    a.code.push(v.shr.u(24).and(255))
+  }
+
+  fn patchU32(a: X64Asm, pos: int, v: int) {
+    a.code[pos] = v.and(255)
+    a.code[pos + 1] = v.shr.u(8).and(255)
+    a.code[pos + 2] = v.shr.u(16).and(255)
+    a.code[pos + 3] = v.shr.u(24).and(255)
+  }
+
+  fn newLabel(a: X64Asm): int {
+    id = a.lblOff.len
+    a.lblOff.push(-1)
+    return id
+  }
+
+  fn bindLabel(a: X64Asm, lbl: int) {
+    a.lblOff[lbl] = a.code.len
+  }
+
+  fn modrm(mod: int, reg: int, rm: int): int {
+    return mod.shl(6).or(reg.and(7).shl(3)).or(rm.and(7))
+  }
+
+  fn rex(a: X64Asm, w: int, r: int, x: int, b: int) {
+    v = w.shl(3).or(r.shr.u(3).and(1).shl(2)).or(x.shr.u(3).and(1).shl(1)).or(b.shr.u(3).and(1))
+    if v != 0 { b1(a, 64.or(v)) }
+  }
+
+  fn rexForce(a: X64Asm, w: int, r: int, x: int, b: int) {
+    v = w.shl(3).or(r.shr.u(3).and(1).shl(2)).or(x.shr.u(3).and(1).shl(1)).or(b.shr.u(3).and(1))
+    b1(a, 64.or(v))
+  }
+
+  /// Emit 3-byte VEX prefix (C4): mapSel (1=0F, 2=0F38, 3=0F3A), pp (0=none, 1=66, 2=F3, 3=F2).
+  fn vex3(a: X64Asm, r: int, x: int, b: int, mapSel: int, w: int, vvvv: int, pp: int) {
+    rInv = 1 - r.shr.u(3).and(1)
+    xInv = 1 - x.shr.u(3).and(1)
+    bInv = 1 - b.shr.u(3).and(1)
+    b1Val = rInv.shl(7).or(xInv.shl(6)).or(bInv.shl(5)).or(mapSel)
+    b2Val = w.shl(7).or((15 - vvvv.and(15)).shl(3)).or(pp)
+    b3(a, 0xC4, b1Val, b2Val)
+  }
+
+  /// Emit ModRM + optional SIB + disp for `[base + disp]` with register field `reg`.
+  fn emitMemBaseDisp(a: X64Asm, reg: int, base: int, disp: int) {
+    bLow = base.and(7)
+    if disp == 0 && bLow != 5 {
+      b1(a, modrm(0, reg, bLow))
+      if bLow == 4 { b1(a, 0x24) }
+    } else if disp >= -128 && disp <= 127 {
+      b1(a, modrm(1, reg, bLow))
+      if bLow == 4 { b1(a, 0x24) }
+      b1(a, disp.and(255))
+    } else {
+      b1(a, modrm(2, reg, bLow))
+      if bLow == 4 { b1(a, 0x24) }
+      u32le(a, disp)
+    }
+  }
+
+  /// Emit ModRM + SIB for `[base + idx*(1<<scale)]` (idx != RSP).
+  fn emitMemIdx(a: X64Asm, reg: int, base: int, idx: int, scale: int) {
+    bLow = base.and(7)
+    iLow = idx.and(7)
+    sib = scale.shl(6).or(iLow.shl(3)).or(bLow)
+    if bLow == 5 {
+      b2(a, modrm(1, reg, 4), sib)
+      b1(a, 0)
+    } else {
+      b2(a, modrm(0, reg, 4), sib)
+    }
+  }
+
+  // ---- GP Instructions ----
+  fn pushR(a: X64Asm, r: int) {
+    if r >= 8 { b1(a, 0x41) }
+    b1(a, 0x50 + r.and(7))
+  }
+  fn popR(a: X64Asm, r: int) {
+    if r >= 8 { b1(a, 0x41) }
+    b1(a, 0x58 + r.and(7))
+  }
+  fn mov64rr(a: X64Asm, dst: int, src: int) {
+    if dst == src { return }
+    rex(a, 1, src, 0, dst)
+    b2(a, 0x89, modrm(3, src, dst))
+  }
+  fn mov32rr(a: X64Asm, dst: int, src: int) {
+    // Note: always emit even if dst==src to zero-extend 32->64!
+    rex(a, 0, src, 0, dst)
+    b2(a, 0x89, modrm(3, src, dst))
+  }
+  fn mov64imm(a: X64Asm, dst: int, lo: int, hi: int) {
+    if hi == 0 && lo >= 0 {
+      // Zero-extended 32-bit mov (5-6 bytes instead of 10!)
+      if lo == 0 {
+        rex(a, 0, dst, 0, dst)
+        b2(a, 0x31, modrm(3, dst, dst))
+      } else {
+        rex(a, 0, 0, 0, dst)
+        b1(a, 0xB8 + dst.and(7))
+        u32le(a, lo)
+      }
+      return
+    }
+    rex(a, 1, 0, 0, dst)
+    b1(a, 0xB8 + dst.and(7))
+    u32le(a, lo)
+    u32le(a, hi)
+  }
+  fn mov64rm(a: X64Asm, dst: int, base: int, disp: int) {
+    rex(a, 1, dst, 0, base)
+    b1(a, 0x8B)
+    emitMemBaseDisp(a, dst, base, disp)
+  }
+  fn mov64mr(a: X64Asm, base: int, disp: int, src: int) {
+    rex(a, 1, src, 0, base)
+    b1(a, 0x89)
+    emitMemBaseDisp(a, src, base, disp)
+  }
+  fn mov32mi(a: X64Asm, base: int, disp: int, imm: int) {
+    rex(a, 0, 0, 0, base)
+    b1(a, 0xC7)
+    emitMemBaseDisp(a, 0, base, disp)
+    u32le(a, imm)
+  }
+  fn add64rr(a: X64Asm, dst: int, src: int) {
+    rex(a, 1, src, 0, dst)
+    b2(a, 0x01, modrm(3, src, dst))
+  }
+  fn sub64rr(a: X64Asm, dst: int, src: int) {
+    rex(a, 1, src, 0, dst)
+    b2(a, 0x29, modrm(3, src, dst))
+  }
+  fn add64ri(a: X64Asm, dst: int, imm: int) {
+    if imm == 0 { return }
+    rex(a, 1, 0, 0, dst)
+    if imm >= -128 && imm <= 127 {
+      b3(a, 0x83, modrm(3, 0, dst), imm.and(255))
+    } else {
+      b2(a, 0x81, modrm(3, 0, dst))
+      u32le(a, imm)
+    }
+  }
+  fn sub64ri(a: X64Asm, dst: int, imm: int) {
+    if imm == 0 { return }
+    rex(a, 1, 0, 0, dst)
+    if imm >= -128 && imm <= 127 {
+      b3(a, 0x83, modrm(3, 5, dst), imm.and(255))
+    } else {
+      b2(a, 0x81, modrm(3, 5, dst))
+      u32le(a, imm)
+    }
+  }
+  fn sub64mi(a: X64Asm, base: int, disp: int, imm: int) {
+    rex(a, 1, 0, 0, base)
+    if imm >= -128 && imm <= 127 {
+      b1(a, 0x83); emitMemBaseDisp(a, 5, base, disp); b1(a, imm.and(255))
+    } else {
+      b1(a, 0x81); emitMemBaseDisp(a, 5, base, disp); u32le(a, imm)
+    }
+  }
+  fn sub64mr(a: X64Asm, base: int, disp: int, src: int) {
+    rex(a, 1, src, 0, base)
+    b1(a, 0x29)
+    emitMemBaseDisp(a, src, base, disp)
+  }
+  fn add32mi(a: X64Asm, base: int, disp: int, imm: int) {
+    rex(a, 0, 0, 0, base)
+    b1(a, 0x83); emitMemBaseDisp(a, 0, base, disp); b1(a, imm.and(255))
+  }
+  fn sub32mi(a: X64Asm, base: int, disp: int, imm: int) {
+    rex(a, 0, 0, 0, base)
+    b1(a, 0x83); emitMemBaseDisp(a, 5, base, disp); b1(a, imm.and(255))
+  }
+  fn cmp32mi(a: X64Asm, base: int, disp: int, imm: int) {
+    rex(a, 0, 0, 0, base)
+    b1(a, 0x83); emitMemBaseDisp(a, 7, base, disp); b1(a, imm.and(255))
+  }
+  fn cmp64rr(a: X64Asm, lhs: int, rhs: int) {
+    rex(a, 1, rhs, 0, lhs)
+    b2(a, 0x39, modrm(3, rhs, lhs))
+  }
+  fn test64rr(a: X64Asm, r: int) {
+    rex(a, 1, r, 0, r)
+    b2(a, 0x85, modrm(3, r, r))
+  }
+  fn cmova64rr(a: X64Asm, dst: int, src: int) {
+    rex(a, 1, dst, 0, src)
+    b3(a, 0x0F, 0x47, modrm(3, dst, src))
+  }
+  fn and64rr(a: X64Asm, dst: int, src: int) { rex(a, 1, src, 0, dst); b2(a, 0x21, modrm(3, src, dst)) }
+  fn or64rr(a: X64Asm, dst: int, src: int) { rex(a, 1, src, 0, dst); b2(a, 0x09, modrm(3, src, dst)) }
+  fn xor64rr(a: X64Asm, dst: int, src: int) { rex(a, 1, src, 0, dst); b2(a, 0x31, modrm(3, src, dst)) }
+  fn and32rr(a: X64Asm, dst: int, src: int) { rex(a, 0, src, 0, dst); b2(a, 0x21, modrm(3, src, dst)) }
+  fn or32rr(a: X64Asm, dst: int, src: int) { rex(a, 0, src, 0, dst); b2(a, 0x09, modrm(3, src, dst)) }
+  fn xor32rr(a: X64Asm, dst: int, src: int) { rex(a, 0, src, 0, dst); b2(a, 0x31, modrm(3, src, dst)) }
+  fn not32r(a: X64Asm, r: int) { rex(a, 0, 0, 0, r); b2(a, 0xF7, modrm(3, 2, r)) }
+  fn imul32rr(a: X64Asm, dst: int, src: int) { rex(a, 0, dst, 0, src); b3(a, 0x0F, 0xAF, modrm(3, dst, src)) }
+  fn imul64rr(a: X64Asm, dst: int, src: int) { rex(a, 1, dst, 0, src); b3(a, 0x0F, 0xAF, modrm(3, dst, src)) }
+  fn shift32cl(a: X64Asm, subOp: int, dst: int) { rex(a, 0, 0, 0, dst); b2(a, 0xD3, modrm(3, subOp, dst)) }
+  fn setcc8(a: X64Asm, cc: int, r: int) {
+    if r >= 4 { rexForce(a, 0, 0, 0, r) }
+    b3(a, 0x0F, 0x90 + cc, modrm(3, 0, r))
+  }
+
+  // ---- Branches & Calls ----
+  fn jmpLbl(a: X64Asm, lbl: int) {
+    b1(a, 0xE9)
+    a.fixPos.push(a.code.len)
+    a.fixLbl.push(lbl)
+    u32le(a, 0)
+  }
+  fn jccLbl(a: X64Asm, cc: int, lbl: int) {
+    b2(a, 0x0F, 0x80 + cc)
+    a.fixPos.push(a.code.len)
+    a.fixLbl.push(lbl)
+    u32le(a, 0)
+  }
+  fn callUserFn(a: X64Asm, fnIdx: int) {
+    b1(a, 0xE8)
+    a.callFixPos.push(a.code.len)
+    a.callFixFn.push(fnIdx)
+    u32le(a, 0)
+  }
+  fn callHelperIdx(a: X64Asm, ctxReg: int, hid: int) {
+    // mov rax, [ctx + 32]; call qword [rax + hid*8]
+    mov64rm(a, RAX, ctxReg, OFF_HELPERS)
+    b1(a, 0xFF)
+    emitMemBaseDisp(a, 2, RAX, hid * 8)
+  }
+  fn vzeroupper(a: X64Asm) {
+    if a.useAvx { b3(a, 0xC5, 0xF8, 0x77) }
+  }
+
+  // ---- Unified SSE2 / 3-Operand VEX AVX Scalar FP Ops ----
+  fn fpMovrr(a: X64Asm, dst: int, src: int) {
+    if dst == src { return }
+    if a.useAvx {
+      vex3(a, dst, 0, src, 1, 0, dst, 3); b2(a, 0x10, modrm(3, dst, src))
+    } else {
+      b1(a, 0xF2); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x10, modrm(3, dst, src))
+    }
+  }
+  fn fpMovrm(a: X64Asm, dst: int, base: int, disp: int) {
+    if a.useAvx {
+      vex3(a, dst, 0, base, 1, 0, 0, 3); b1(a, 0x10); emitMemBaseDisp(a, dst, base, disp)
+    } else {
+      b1(a, 0xF2); rex(a, 0, dst, 0, base); b2(a, 0x0F, 0x10); emitMemBaseDisp(a, dst, base, disp)
+    }
+  }
+  fn fpMovmr(a: X64Asm, base: int, disp: int, src: int) {
+    if a.useAvx {
+      vex3(a, src, 0, base, 1, 0, 0, 3); b1(a, 0x11); emitMemBaseDisp(a, src, base, disp)
+    } else {
+      b1(a, 0xF2); rex(a, 0, src, 0, base); b2(a, 0x0F, 0x11); emitMemBaseDisp(a, src, base, disp)
+    }
+  }
+  fn fpLoadConst(a: X64Asm, dst: int, lo: int, hi: int) {
+    if lo == 0 && hi == 0 {
+      fpZero(a, dst)
+      return
+    }
+    // Deduplicate in per-function constant pool
+    idx = -1
+    for i in 0..a.cpLo.len {
+      if a.cpLo[i] == lo && a.cpHi[i] == hi { idx = i; break }
+    }
+    if idx < 0 {
+      idx = a.cpLo.len
+      a.cpLo.push(lo)
+      a.cpHi.push(hi)
+    }
+    if a.useAvx {
+      vex3(a, dst, 0, 0, 1, 0, 0, 3)
+      b2(a, 0x10, modrm(0, dst, 5))
+    } else {
+      b1(a, 0xF2); rex(a, 0, dst, 0, 0)
+      b3(a, 0x0F, 0x10, modrm(0, dst, 5))
+    }
+    a.cpFixPos.push(a.code.len)
+    a.cpFixIdx.push(idx)
+    u32le(a, 0)
+  }
+  fn fpZero(a: X64Asm, dst: int) {
+    if a.useAvx {
+      vex3(a, dst, 0, dst, 1, 0, dst, 1); b2(a, 0x57, modrm(3, dst, dst))
+    } else {
+      b1(a, 0x66); rex(a, 0, dst, 0, dst); b3(a, 0x0F, 0x57, modrm(3, dst, dst))
+    }
+  }
+  /// 3-operand FP binop: opByte = 0x58(add), 0x5C(sub), 0x59(mul), 0x5E(div), 0x5F(max), 0x5D(min).
+  fn fpBin3(a: X64Asm, opByte: int, dst: int, lhs: int, rhs: int) {
+    if a.useAvx {
+      vex3(a, dst, 0, rhs, 1, 0, lhs, 3)
+      b2(a, opByte, modrm(3, dst, rhs))
+    } else {
+      if dst == rhs && dst != lhs {
+        // Avoid clobbering rhs before reading it (save rhs in X15)
+        fpMovrr(a, X15, rhs)
+        fpMovrr(a, dst, lhs)
+        b1(a, 0xF2); rex(a, 0, dst, 0, X15); b3(a, 0x0F, opByte, modrm(3, dst, X15))
+      } else {
+        fpMovrr(a, dst, lhs)
+        b1(a, 0xF2); rex(a, 0, dst, 0, rhs); b3(a, 0x0F, opByte, modrm(3, dst, rhs))
+      }
+    }
+  }
+  fn fpSqrt(a: X64Asm, dst: int, src: int) {
+    if a.useAvx {
+      vex3(a, dst, 0, src, 1, 0, dst, 3); b2(a, 0x51, modrm(3, dst, src))
+    } else {
+      b1(a, 0xF2); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x51, modrm(3, dst, src))
+    }
+  }
+  fn fpRound(a: X64Asm, dst: int, src: int, mode: int) {
+    if a.useAvx {
+      vex3(a, dst, 0, src, 3, 0, dst, 1); b3(a, 0x0B, modrm(3, dst, src), mode)
+    } else {
+      b1(a, 0x66); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x3A, 0x0B); b2(a, modrm(3, dst, src), mode)
+    }
+  }
+  fn fpUcomisd(a: X64Asm, lhs: int, rhs: int) {
+    if a.useAvx {
+      vex3(a, lhs, 0, rhs, 1, 0, 0, 1); b2(a, 0x2E, modrm(3, lhs, rhs))
+    } else {
+      b1(a, 0x66); rex(a, 0, lhs, 0, rhs); b3(a, 0x0F, 0x2E, modrm(3, lhs, rhs))
+    }
+  }
+  fn fpMovX2G(a: X64Asm, gpr: int, xmm: int) {
+    if a.useAvx {
+      vex3(a, xmm, 0, gpr, 1, 1, 0, 1); b2(a, 0x7E, modrm(3, xmm, gpr))
+    } else {
+      b1(a, 0x66); rex(a, 1, xmm, 0, gpr); b3(a, 0x0F, 0x7E, modrm(3, xmm, gpr))
+    }
+  }
+  fn fpMovG2X(a: X64Asm, xmm: int, gpr: int) {
+    if a.useAvx {
+      vex3(a, xmm, 0, gpr, 1, 1, 0, 1); b2(a, 0x6E, modrm(3, xmm, gpr))
+    } else {
+      b1(a, 0x66); rex(a, 1, xmm, 0, gpr); b3(a, 0x0F, 0x6E, modrm(3, xmm, gpr))
+    }
+  }
+  fn fpCvttsd2si64(a: X64Asm, gpr: int, xmm: int) {
+    if a.useAvx {
+      vex3(a, gpr, 0, xmm, 1, 1, 0, 3); b2(a, 0x2C, modrm(3, gpr, xmm))
+    } else {
+      b1(a, 0xF2); rex(a, 1, gpr, 0, xmm); b3(a, 0x0F, 0x2C, modrm(3, gpr, xmm))
+    }
+  }
+  fn fpCvtsi2sd32(a: X64Asm, xmm: int, gpr: int) {
+    if a.useAvx {
+      vex3(a, xmm, 0, gpr, 1, 0, xmm, 3); b2(a, 0x2A, modrm(3, xmm, gpr))
+    } else {
+      b1(a, 0xF2); rex(a, 0, xmm, 0, gpr); b3(a, 0x0F, 0x2A, modrm(3, xmm, gpr))
+    }
+  }
+  fn fpCvtsi2sd64(a: X64Asm, xmm: int, gpr: int) {
+    if a.useAvx {
+      vex3(a, xmm, 0, gpr, 1, 1, xmm, 3); b2(a, 0x2A, modrm(3, xmm, gpr))
+    } else {
+      b1(a, 0xF2); rex(a, 1, xmm, 0, gpr); b3(a, 0x0F, 0x2A, modrm(3, xmm, gpr))
+    }
+  }
+  fn fpCvtsd2ss(a: X64Asm, dst: int, src: int) {
+    if a.useAvx {
+      vex3(a, dst, 0, src, 1, 0, dst, 3); b2(a, 0x5A, modrm(3, dst, src))
+    } else {
+      b1(a, 0xF2); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x5A, modrm(3, dst, src))
+    }
+  }
+  fn fpCvtss2sd(a: X64Asm, dst: int, src: int) {
+    if a.useAvx {
+      vex3(a, dst, 0, src, 1, 0, dst, 2); b2(a, 0x5A, modrm(3, dst, src))
+    } else {
+      b1(a, 0xF3); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x5A, modrm(3, dst, src))
+    }
+  }
+
+  // Indexed TypedArray memory ops: `[base + idx*(1<<scale)]`
+  fn fpLoadIdxF64(a: X64Asm, dst: int, base: int, idx: int) {
+    if a.useAvx {
+      vex3(a, dst, idx, base, 1, 0, 0, 3); b1(a, 0x10); emitMemIdx(a, dst, base, idx, 3)
+    } else {
+      b1(a, 0xF2); rex(a, 0, dst, idx, base); b2(a, 0x0F, 0x10); emitMemIdx(a, dst, base, idx, 3)
+    }
+  }
+  fn fpStoreIdxF64(a: X64Asm, base: int, idx: int, src: int) {
+    if a.useAvx {
+      vex3(a, src, idx, base, 1, 0, 0, 3); b1(a, 0x11); emitMemIdx(a, src, base, idx, 3)
+    } else {
+      b1(a, 0xF2); rex(a, 0, src, idx, base); b2(a, 0x0F, 0x11); emitMemIdx(a, src, base, idx, 3)
+    }
+  }
+  fn fpLoadIdxF32(a: X64Asm, dst: int, base: int, idx: int) {
+    if a.useAvx {
+      vex3(a, dst, idx, base, 1, 0, 0, 2); b1(a, 0x10); emitMemIdx(a, dst, base, idx, 2)
+    } else {
+      b1(a, 0xF3); rex(a, 0, dst, idx, base); b2(a, 0x0F, 0x10); emitMemIdx(a, dst, base, idx, 2)
+    }
+  }
+  fn fpStoreIdxF32(a: X64Asm, base: int, idx: int, src: int) {
+    if a.useAvx {
+      vex3(a, src, idx, base, 1, 0, 0, 2); b1(a, 0x11); emitMemIdx(a, src, base, idx, 2)
+    } else {
+      b1(a, 0xF3); rex(a, 0, src, idx, base); b2(a, 0x0F, 0x11); emitMemIdx(a, src, base, idx, 2)
+    }
+  }
+  fn gpLoadIdxI32(a: X64Asm, dst: int, base: int, idx: int) {
+    rex(a, 0, dst, idx, base); b1(a, 0x8B); emitMemIdx(a, dst, base, idx, 2)
+  }
+  fn gpStoreIdxI32(a: X64Asm, base: int, idx: int, src: int) {
+    rex(a, 0, src, idx, base); b1(a, 0x89); emitMemIdx(a, src, base, idx, 2)
+  }
+  fn gpLoadIdxU8(a: X64Asm, dst: int, base: int, idx: int) {
+    rex(a, 0, dst, idx, base); b2(a, 0x0F, 0xB6); emitMemIdx(a, dst, base, idx, 0)
+  }
+  fn gpStoreIdxU8(a: X64Asm, base: int, idx: int, src: int) {
+    if src >= 4 || base >= 8 || idx >= 8 { rexForce(a, 0, src, idx, base) }
+    b1(a, 0x88); emitMemIdx(a, src, base, idx, 0)
+  }
+
+  // ---- Spill Slot Addressing: [rbp - (csrCount + 1 + slot) * 8] ----
+  pure fn spillDisp(csrCount: int, slot: int): int {
+    return 0 - (csrCount + 1 + slot) * 8
+  }
+
+  /// Load SSA value `vid` into its allocated reg (if in reg) or into `scratchReg` (if spilled).
+  fn loadGpVal(a: X64Asm, plan: exo_regalloc.FnRegPlan, csrCnt: int, vid: int, scratch: int): int {
+    r = plan.regOf(vid)
+    if r >= 0 { return r }
+    s = plan.spillOf(vid)
+    mov64rm(a, scratch, RBP, spillDisp(csrCnt, s))
+    return scratch
+  }
+
+  fn loadFpVal(a: X64Asm, plan: exo_regalloc.FnRegPlan, csrCnt: int, vid: int, scratch: int): int {
+    r = plan.regOf(vid)
+    if r >= 0 { return r }
+    s = plan.spillOf(vid)
+    fpMovrm(a, scratch, RBP, spillDisp(csrCnt, s))
+    return scratch
+  }
+
+  fn storeGpVal(a: X64Asm, plan: exo_regalloc.FnRegPlan, csrCnt: int, vid: int, srcReg: int) {
+    r = plan.regOf(vid)
+    if r >= 0 {
+      mov64rr(a, r, srcReg)
+    } else {
+      s = plan.spillOf(vid)
+      if s >= 0 { mov64mr(a, RBP, spillDisp(csrCnt, s), srcReg) }
+    }
+  }
+
+  fn storeFpVal(a: X64Asm, plan: exo_regalloc.FnRegPlan, csrCnt: int, vid: int, srcReg: int) {
+    r = plan.regOf(vid)
+    if r >= 0 {
+      fpMovrr(a, r, srcReg)
+    } else {
+      s = plan.spillOf(vid)
+      if s >= 0 { fpMovmr(a, RBP, spillDisp(csrCnt, s), srcReg) }
+    }
+  }
+
+  /// Emit cycle-safe parallel register/spill moves for PHI resolution along edge `fromBb -> toBb`.
+  /// Returns true if any move was actually emitted (0 moves when coalesced!).
+  fn emitPhiEdgeMoves(a: X64Asm, m: exo_ssa.ExoSsaMod, plan: exo_regalloc.FnRegPlan, csrCnt: int, fromBb: int, toBb: int): bool {
+    pBeg = m.bbPhiBegin[toBb]
+    pEnd = m.bbPhiEnd[toBb]
+    if pBeg >= pEnd { return false }
+
+    // Collect non-trivial moves (dstVid, srcVid)
+    dstReg = i32[](cap: 8); dstSp = i32[](cap: 8)
+    srcReg = i32[](cap: 8); srcSp = i32[](cap: 8)
+    is64Arr = u8[](cap: 8)
+
+    for pv in pBeg..pEnd {
+      pOb = m.valOpBegin[pv]
+      pCnt = m.valOpCount[pv]
+      sv = -1
+      for pk in 0..pCnt {
+        if m.operands[pOb + pCnt + pk] == fromBb {
+          sv = m.operands[pOb + pk]
+          break
+        }
+      }
+      if sv < 0 || sv == pv { continue }
+      dr = plan.regOf(pv); ds = plan.spillOf(pv)
+      sr = plan.regOf(sv); ss = plan.spillOf(sv)
+      if dr >= 0 && dr == sr { continue } // Coalesced — ZERO moves!!
+      if dr < 0 && sr < 0 && ds == ss { continue }
+      dstReg.push(dr); dstSp.push(ds)
+      srcReg.push(sr); srcSp.push(ss)
+      is64Arr.push(m.valIsI64[pv])
+    }
+    n = dstReg.len
+    if n == 0 { return false }
+
+    // Cycle-safe parallel move resolution (GP and FP independent)
+    done = u8[n]
+    rem = n
+    while rem > 0 {
+      progressed = false
+      for i in 0..n {
+        if done[i] != 0 { continue }
+        dr = dstReg[i]; ds = dstSp[i]; k64 = is64Arr[i]
+        blocked = false
+        for j in 0..n {
+          if j == i || done[j] != 0 || is64Arr[j] != k64 { continue }
+          if (dr >= 0 && srcReg[j] == dr) || (dr < 0 && srcReg[j] < 0 && srcSp[j] == ds) {
+            blocked = true; break
+          }
+        }
+        if !blocked {
+          if k64 != 0 {
+            if srcReg[i] >= 0 && dr >= 0 { mov64rr(a, dr, srcReg[i]) }
+            else if srcReg[i] >= 0 { mov64mr(a, RBP, spillDisp(csrCnt, ds), srcReg[i]) }
+            else if dr >= 0 { mov64rm(a, dr, RBP, spillDisp(csrCnt, srcSp[i])) }
+            else { mov64rm(a, R11, RBP, spillDisp(csrCnt, srcSp[i])); mov64mr(a, RBP, spillDisp(csrCnt, ds), R11) }
+          } else {
+            if srcReg[i] >= 0 && dr >= 0 { fpMovrr(a, dr, srcReg[i]) }
+            else if srcReg[i] >= 0 { fpMovmr(a, RBP, spillDisp(csrCnt, ds), srcReg[i]) }
+            else if dr >= 0 { fpMovrm(a, dr, RBP, spillDisp(csrCnt, srcSp[i])) }
+            else { fpMovrm(a, X15, RBP, spillDisp(csrCnt, srcSp[i])); fpMovmr(a, RBP, spillDisp(csrCnt, ds), X15) }
+          }
+          done[i] = 1; rem -= 1; progressed = true
+        }
+      }
+      if !progressed {
+        // Break cycle using R11 (GP) or X15 (FP)
+        for i in 0..n {
+          if done[i] != 0 { continue }
+          dr = dstReg[i]; ds = dstSp[i]; k64 = is64Arr[i]
+          if k64 != 0 {
+            if dr >= 0 { mov64rr(a, R11, dr) } else { mov64rm(a, R11, RBP, spillDisp(csrCnt, ds)) }
+            for j in 0..n {
+              if done[j] == 0 && is64Arr[j] != 0 && ((dr >= 0 && srcReg[j] == dr) || (dr < 0 && srcReg[j] < 0 && srcSp[j] == ds)) {
+                srcReg[j] = R11; srcSp[j] = -1
+              }
+            }
+          } else {
+            if dr >= 0 { fpMovrr(a, X15, dr) } else { fpMovrm(a, X15, RBP, spillDisp(csrCnt, ds)) }
+            for j in 0..n {
+              if done[j] == 0 && is64Arr[j] == 0 && ((dr >= 0 && srcReg[j] == dr) || (dr < 0 && srcReg[j] < 0 && srcSp[j] == ds)) {
+                srcReg[j] = X15; srcSp[j] = -1
+              }
+            }
+          }
+          break
+        }
+      }
+    }
+    return true
+  }
+
+  /// Check if edge `fromBb -> toBb` requires any non-nop PHI moves.
+  pure fn edgeNeedsPhiMoves(m: exo_ssa.ExoSsaMod, plan: exo_regalloc.FnRegPlan, fromBb: int, toBb: int): bool {
+    pBeg = m.bbPhiBegin[toBb]
+    pEnd = m.bbPhiEnd[toBb]
+    for pv in pBeg..pEnd {
+      pOb = m.valOpBegin[pv]
+      pCnt = m.valOpCount[pv]
+      for pk in 0..pCnt {
+        if m.operands[pOb + pCnt + pk] == fromBb {
+          sv = m.operands[pOb + pk]
+          if sv >= 0 && sv != pv {
+            dr = plan.regOf(pv); sr = plan.regOf(sv)
+            if dr >= 0 && dr == sr { break }
+            if dr < 0 && sr < 0 && plan.spillOf(pv) == plan.spillOf(sv) { break }
+            return true
+          }
+          break
+        }
+      }
+    }
+    return false
+  }
+
+  /// Emit a two-way conditional branch on `cc` (true -> trueBb, false -> falseBb) with fallthrough & zero-stub coalescing!
+  fn emitCondBr(a: X64Asm, m: exo_ssa.ExoSsaMod, plan: exo_regalloc.FnRegPlan, csrCnt: int,
+                curBb: int, nextBb: int, cc: int, trueBb: int, falseBb: int, bbLbls: i32[], bbBase: int) {
+    tMoves = edgeNeedsPhiMoves(m, plan, curBb, trueBb)
+    fMoves = edgeNeedsPhiMoves(m, plan, curBb, falseBb)
+    tLbl = bbLbls[trueBb - bbBase]
+    fLbl = bbLbls[falseBb - bbBase]
+    invCc = cc.xor(1)
+
+    if !tMoves && !fMoves {
+      // ZERO PHI moves (coalesced hot loop backedge!): 1 single branch!
+      if trueBb == nextBb {
+        jccLbl(a, invCc, fLbl)
+      } else if falseBb == nextBb {
+        jccLbl(a, cc, tLbl)
+      } else {
+        jccLbl(a, cc, tLbl)
+        jmpLbl(a, fLbl)
+      }
+      return
+    }
+    // Emit moves on edge(s) that need them
+    skipLbl = newLabel(a)
+    jccLbl(a, invCc, skipLbl)
+    emitPhiEdgeMoves(a, m, plan, csrCnt, curBb, trueBb)
+    jmpLbl(a, tLbl)
+    bindLabel(a, skipLbl)
+    emitPhiEdgeMoves(a, m, plan, csrCnt, curBb, falseBb)
+    if falseBb != nextBb { jmpLbl(a, fLbl) }
+  }
+
+  fn emitModule {
+    if !m.ok || m.mainFnIdx < 0 {
+      return X64Module { ok: false, err: "Invalid ExoSsaMod or missing __exo_main", entryOffset: 0, code: u8[] }
+    }
+    a = newAsm(useAvx)
+    fnOffsets = i32[m.fnCount]
+
+    for fi in 0..m.fnCount {
+      // Align each function to 16 bytes
+      while a.code.len.and(15) != 0 { b1(a, 0x90) }
+      fnOffsets[fi] = a.code.len
+
+      plan = exo_regalloc.allocateFn(m, fi, useAvx ? exo_regalloc.ARCH_X64_AVX : exo_regalloc.ARCH_X64)
+      argB = m.fnArgBegin[fi]
+      argE = m.fnArgEnd[fi]
+      bbB = m.fnBlockBegin[fi]
+      bbE = m.fnBlockEnd[fi]
+      nBb = bbE - bbB
+
+      // Reset per-function label & constant-pool tables
+      a.lblOff = i32[](cap: nBb + 16)
+      a.fixPos = i32[](cap: 64)
+      a.fixLbl = i32[](cap: 64)
+      a.cpLo = i32[](cap: 16)
+      a.cpHi = i32[](cap: 16)
+      a.cpFixPos = i32[](cap: 32)
+      a.cpFixIdx = i32[](cap: 32)
+
+      bbLbls = i32[](cap: nBb)
+      for bi in 0..nBb {
+        lblId = newLabel(a)
+        bbLbls.push(lblId)
+      }
+
+      // Collect callee-saved GP regs to push/pop (rbx, r12, r13, r14, r15)
+      csrList = i32[](cap: 5)
+      allCsr = i32[5]
+      allCsr[0] = RBX; allCsr[1] = R12; allCsr[2] = R13; allCsr[3] = R14; allCsr[4] = R15
+      for ci in 0..5 {
+        r = allCsr[ci]
+        if plan.usedCsrGpMask.and(1.shl(r)) != 0 { csrList.push(r) }
+      }
+      csrCnt = csrList.len
+      spillBytes = plan.spillCount * 8
+      // Ensure (csrCnt*8 + subBytes) % 16 == 0 (after push rbp, rsp % 16 == 0!)
+      subBytes = spillBytes
+      if ((csrCnt * 8 + subBytes).and(15)) != 0 { subBytes += 8 }
+
+      // Function Prologue
+      pushR(a, RBP)
+      mov64rr(a, RBP, RSP)
+      for ci in 0..csrCnt { pushR(a, csrList[ci]) }
+      if subBytes > 0 { sub64ri(a, RSP, subBytes) }
+
+      // Move incoming SysV ABI args: arg 0 (ctx) in RDI -> RBX; user f64 args in XMM0..XMM7 -> assigned locs!
+      mov64rr(a, RBX, RDI)
+      nParams = argE - argB - 1
+      if nParams > 0 {
+        // Save incoming XMM0..nParams-1 carefully (move spilled params first, then parallel reg moves!)
+        pDst = i32[](cap: nParams); pSrc = i32[](cap: nParams)
+        for p in 0..nParams {
+          pVid = argB + 1 + p
+          pr = plan.regOf(pVid)
+          if pr < 0 {
+            fpMovmr(a, RBP, spillDisp(csrCnt, plan.spillOf(pVid)), p)
+          } else if pr != p {
+            pDst.push(pr); pSrc.push(p)
+          }
+        }
+        // Resolve incoming FP param register moves
+        pDone = u8[pDst.len]
+        pRem = pDst.len
+        while pRem > 0 {
+          prog = false
+          for i in 0..pDst.len {
+            if pDone[i] != 0 { continue }
+            blk = false
+            for j in 0..pDst.len {
+              if j != i && pDone[j] == 0 && pSrc[j] == pDst[i] { blk = true; break }
+            }
+            if !blk {
+              fpMovrr(a, pDst[i], pSrc[i])
+              pDone[i] = 1; pRem -= 1; prog = true
+            }
+          }
+          if !prog {
+            for i in 0..pDst.len {
+              if pDone[i] != 0 { continue }
+              fpMovrr(a, X15, pDst[i])
+              for j in 0..pDst.len { if pDone[j] == 0 && pSrc[j] == pDst[i] { pSrc[j] = X15 } }
+              break
+            }
+          }
+        }
+      }
+
+      // Emit each RPO basic block
+      for bi in 0..nBb {
+        b = bbB + bi
+        nextBb = (bi + 1 < nBb) ? (bbB + bi + 1) : -1
+        bindLabel(a, bbLbls[bi])
+
+        for iv in m.bbInstBegin[b]..m.bbInstEnd[b] {
+          op = m.valOp[iv]
+          aux = m.valAux[iv]
+          ob = m.valOpBegin[iv]
+          oc = m.valOpCount[iv]
+          imm0 = m.valImm0[iv]
+          imm1 = m.valImm1[iv]
+
+          match op {
+            2 => { // SOP_CONST_F64
+              dr = plan.regOf(iv)
+              if dr >= 0 || plan.spillOf(iv) >= 0 {
+                dst = dr >= 0 ? dr : X14
+                fpLoadConst(a, dst, imm0, imm1)
+                if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+              }
+            }
+            3, 4, 5, 6 => { // FADD, FSUB, FMUL, FDIV
+              lr = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              rr = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+              dr = plan.regOf(iv)
+              dst = dr >= 0 ? dr : X14
+              opB = op == 3 ? 0x58 : (op == 4 ? 0x5C : (op == 5 ? 0x59 : 0x5E))
+              fpBin3(a, opB, dst, lr, rr)
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            7 => { // SOP_FREM_HW: inline fmod(a, b)
+              lr = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              rr = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+              dr = plan.regOf(iv)
+              dst = dr >= 0 ? dr : X15
+              // q in X15 (if dst==X15 we still keep lr/rr intact; wait: if dst==lr or dst==rr use X15 for q!)
+              q = X15
+              fpBin3(a, 0x5E, q, lr, rr) // q = a / b
+              lblSpec = newLabel(a); lblNan = newLabel(a); lblDone = newLabel(a)
+              mov64imm(a, R11, -1, 0x7FFFFFFF) // 0x7FFFFFFFFFFFFFFF
+              fpMovX2G(a, RAX, rr); and64rr(a, RAX, R11)
+              mov64imm(a, R10, 0, 0x7FF00000)  // +Inf
+              cmp64rr(a, RAX, R10); jccLbl(a, CC_AE, lblSpec)
+              fpMovX2G(a, RAX, q); and64rr(a, RAX, R11)
+              mov64imm(a, R10, 0, 0x43300000)  // 2^52
+              cmp64rr(a, RAX, R10); jccLbl(a, CC_AE, lblSpec)
+              // Fast path: dst = lr - trunc(q) * rr
+              fpRound(a, q, q, 11)
+              fpBin3(a, 0x59, q, q, rr)
+              fpBin3(a, 0x5C, dst, lr, q)
+              jmpLbl(a, lblDone)
+
+              bindLabel(a, lblSpec)
+              fpMovX2G(a, RAX, rr); and64rr(a, RAX, R11)
+              mov64imm(a, R10, 0, 0x7FF00000)
+              cmp64rr(a, RAX, R10)
+              lblNotInfB = newLabel(a)
+              jccLbl(a, CC_NE, lblNotInfB)
+              fpMovX2G(a, RAX, lr); and64rr(a, RAX, R11)
+              cmp64rr(a, RAX, R10); jccLbl(a, CC_AE, lblNan)
+              fpMovrr(a, dst, lr); jmpLbl(a, lblDone)
+
+              bindLabel(a, lblNotInfB)
+              cmp64rr(a, RAX, R10); jccLbl(a, CC_A, lblNan)
+              test64rr(a, RAX); jccLbl(a, CC_E, lblNan)
+              fpMovX2G(a, RAX, lr); and64rr(a, RAX, R11)
+              cmp64rr(a, RAX, R10); jccLbl(a, CC_AE, lblNan)
+              fpRound(a, q, q, 11)
+              fpBin3(a, 0x59, q, q, rr)
+              fpBin3(a, 0x5C, dst, lr, q)
+              jmpLbl(a, lblDone)
+
+              bindLabel(a, lblNan)
+              fpLoadConst(a, dst, 0, 0x7FF80000)
+              bindLabel(a, lblDone)
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            8 => { // SOP_FNEG
+              ar = loadFpVal(a, plan, csrCnt, m.operands[ob], X14)
+              dr = plan.regOf(iv)
+              dst = dr >= 0 ? dr : X14
+              fpMovX2G(a, RAX, ar)
+              mov64imm(a, R10, 0, 0x80000000.or(0))
+              xor64rr(a, RAX, R10)
+              fpMovG2X(a, dst, RAX)
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            9 => { // SOP_FCMP
+              lr = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              rr = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+              xor32rr(a, RAX, RAX); xor32rr(a, R10, R10)
+              match aux {
+                0 => { fpUcomisd(a, lr, rr); setcc8(a, CC_E, RAX); setcc8(a, CC_NP, R10); and32rr(a, RAX, R10) }
+                1 => { fpUcomisd(a, lr, rr); setcc8(a, CC_NE, RAX); setcc8(a, CC_P, R10); or32rr(a, RAX, R10) }
+                2 => { fpUcomisd(a, rr, lr); setcc8(a, CC_A, RAX) }
+                3 => { fpUcomisd(a, rr, lr); setcc8(a, CC_AE, RAX) }
+                4 => { fpUcomisd(a, lr, rr); setcc8(a, CC_A, RAX) }
+                _ => { fpUcomisd(a, lr, rr); setcc8(a, CC_AE, RAX) }
+              }
+              dr = plan.regOf(iv)
+              dst = dr >= 0 ? dr : X14
+              fpCvtsi2sd32(a, dst, RAX)
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            10 => { // SOP_BIT_BIN
+              lr = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              rr = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+              fpCvttsd2si64(a, RAX, lr)
+              if aux == 3 || aux == 4 || aux == 5 {
+                fpCvttsd2si64(a, RCX, rr)
+                if aux == 3 { shift32cl(a, 4, RAX) }
+                else if aux == 4 { shift32cl(a, 7, RAX) }
+                else { shift32cl(a, 5, RAX) }
+              } else {
+                fpCvttsd2si64(a, R10, rr)
+                if aux == 0 { and32rr(a, RAX, R10) }
+                else if aux == 1 { or32rr(a, RAX, R10) }
+                else if aux == 2 { xor32rr(a, RAX, R10) }
+                else { imul32rr(a, RAX, R10) }
+              }
+              dr = plan.regOf(iv)
+              dst = dr >= 0 ? dr : X14
+              if aux == 5 {
+                mov32rr(a, RAX, RAX)
+                fpCvtsi2sd64(a, dst, RAX)
+              } else {
+                fpCvtsi2sd32(a, dst, RAX)
+              }
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            11 => { // SOP_BIT_NOT
+              ar = loadFpVal(a, plan, csrCnt, m.operands[ob], X14)
+              fpCvttsd2si64(a, RAX, ar); not32r(a, RAX)
+              dr = plan.regOf(iv); dst = dr >= 0 ? dr : X14
+              fpCvtsi2sd32(a, dst, RAX)
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            12 => { // SOP_LNOT
+              ar = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              fpZero(a, X14); xor32rr(a, RAX, RAX)
+              fpUcomisd(a, ar, X14); setcc8(a, CC_E, RAX)
+              dr = plan.regOf(iv); dst = dr >= 0 ? dr : X14
+              fpCvtsi2sd32(a, dst, RAX)
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            13 => { // SOP_MATH1_HW
+              ar = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              dr = plan.regOf(iv); dst = dr >= 0 ? dr : X14
+              match aux {
+                0 => { // abs
+                  fpMovX2G(a, RAX, ar); mov64imm(a, R10, -1, 0x7FFFFFFF)
+                  and64rr(a, RAX, R10); fpMovG2X(a, dst, RAX)
+                }
+                1 => { fpSqrt(a, dst, ar) }
+                2 => { fpRound(a, dst, ar, 9) }
+                3 => { fpRound(a, dst, ar, 10) }
+                4 => { fpRound(a, dst, ar, 11) }
+                5 => { // Exact ECMA-262 Math.round
+                  lblSelf = newLabel(a); lblNegZ = newLabel(a); lblNoInc = newLabel(a); lblDone = newLabel(a)
+                  fpMovX2G(a, RAX, ar); mov64imm(a, R10, -1, 0x7FFFFFFF); and64rr(a, RAX, R10)
+                  mov64imm(a, R10, 0, 0x43300000); cmp64rr(a, RAX, R10); jccLbl(a, CC_AE, lblSelf)
+                  fpRound(a, X14, ar, 9) // fl = floor(x)
+                  fpBin3(a, 0x5C, X15, ar, X14) // diff = x - fl
+                  fpLoadConst(a, X13, 0, 0x3FE00000) // 0.5 (note: ar might be in X13 if spilled -> reload? No, we only need ar in lblSelf, and if spilled reload in lblSelf!)
+                  fpUcomisd(a, X15, X13); jccLbl(a, CC_B, lblNoInc)
+                  fpLoadConst(a, X13, 0, 0xBFF00000) // -1.0
+                  fpUcomisd(a, X14, X13); jccLbl(a, CC_E, lblNegZ)
+                  fpLoadConst(a, X13, 0, 0x3FF00000) // 1.0
+                  fpBin3(a, 0x58, X14, X14, X13)
+                  bindLabel(a, lblNoInc)
+                  fpMovrr(a, dst, X14); jmpLbl(a, lblDone)
+                  bindLabel(a, lblNegZ)
+                  fpLoadConst(a, dst, 0, 0x80000000.or(0)); jmpLbl(a, lblDone)
+                  bindLabel(a, lblSelf)
+                  ar2 = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+                  fpMovrr(a, dst, ar2)
+                  bindLabel(a, lblDone)
+                }
+                8 => { fpCvtsd2ss(a, dst, ar); fpCvtss2sd(a, dst, dst) }
+                18 => { // isNaN
+                  xor32rr(a, RAX, RAX); fpUcomisd(a, ar, ar); setcc8(a, CC_P, RAX); fpCvtsi2sd32(a, dst, RAX)
+                }
+                _ => { // 19: isFinite
+                  fpMovX2G(a, RAX, ar); mov64imm(a, R10, -1, 0x7FFFFFFF); and64rr(a, RAX, R10)
+                  mov64imm(a, R10, 0, 0x7FF00000); cmp64rr(a, RAX, R10)
+                  xor32rr(a, RAX, RAX); setcc8(a, CC_B, RAX); fpCvtsi2sd32(a, dst, RAX)
+                }
+              }
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            14 => { // SOP_FMINMAX_HW (exact IEEE-754-2019 min/max)
+              lr = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              rr = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+              dr = plan.regOf(iv); dst = dr >= 0 ? dr : X15
+              lblSlow = newLabel(a); lblNan = newLabel(a); lblDone = newLabel(a)
+              fpUcomisd(a, lr, rr); jccLbl(a, CC_E, lblSlow)
+              fpBin3(a, aux == 1 ? 0x5F : 0x5D, dst, lr, rr)
+              jmpLbl(a, lblDone)
+              bindLabel(a, lblSlow)
+              jccLbl(a, CC_P, lblNan)
+              fpMovX2G(a, RAX, lr); fpMovX2G(a, R10, rr)
+              if aux == 1 { and64rr(a, RAX, R10) } else { or64rr(a, RAX, R10) }
+              fpMovG2X(a, dst, RAX); jmpLbl(a, lblDone)
+              bindLabel(a, lblNan)
+              fpLoadConst(a, dst, 0, 0x7FF80000)
+              bindLabel(a, lblDone)
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            15 => { // SOP_HYPOT_HW (zero-divide fast path + overflow-safe fallback)
+              lr = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              rr = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+              dr = plan.regOf(iv); dst = dr >= 0 ? dr : X15
+              lblSlow = newLabel(a); lblInf = newLabel(a); lblZero = newLabel(a); lblDone = newLabel(a)
+              mov64imm(a, R11, -1, 0x7FFFFFFF)
+              fpMovX2G(a, RAX, lr); and64rr(a, RAX, R11); fpMovG2X(a, X13, RAX) // ax in X13, |a| in RAX
+              fpMovX2G(a, RCX, rr); and64rr(a, RCX, R11); fpMovG2X(a, X14, RCX) // ay in X14, |b| in RCX
+              // Range check max(|a|, |b|) in [2^-400, 2^400)
+              mov64rr(a, R10, RAX); cmp64rr(a, RCX, RAX); cmova64rr(a, R10, RCX)
+              mov64imm(a, R11, 0, 0x26F00000); sub64rr(a, R10, R11)
+              mov64imm(a, R11, 0, 0x32000000); cmp64rr(a, R10, R11)
+              jccLbl(a, CC_AE, lblSlow)
+              // Zero-divide fast path: sqrt(ax*ax + ay*ay)
+              fpBin3(a, 0x59, X13, X13, X13)
+              fpBin3(a, 0x59, X14, X14, X14)
+              fpBin3(a, 0x58, X13, X13, X14)
+              fpSqrt(a, dst, X13)
+              jmpLbl(a, lblDone)
+
+              bindLabel(a, lblSlow)
+              mov64imm(a, R11, 0, 0x7FF00000)
+              cmp64rr(a, RAX, R11); jccLbl(a, CC_E, lblInf)
+              cmp64rr(a, RCX, R11); jccLbl(a, CC_E, lblInf)
+              fpBin3(a, 0x5F, X15, X13, X14) // sc = max(ax, ay)
+              fpZero(a, X14)
+              fpUcomisd(a, X15, X14); jccLbl(a, CC_E, lblZero)
+              // Reload ay into X14 from RCX
+              fpMovG2X(a, X14, RCX)
+              fpBin3(a, 0x5E, X13, X13, X15)
+              fpBin3(a, 0x5E, X14, X14, X15)
+              fpBin3(a, 0x59, X13, X13, X13)
+              fpBin3(a, 0x59, X14, X14, X14)
+              fpBin3(a, 0x58, X13, X13, X14)
+              fpSqrt(a, X13, X13)
+              fpBin3(a, 0x59, dst, X13, X15)
+              jmpLbl(a, lblDone)
+
+              bindLabel(a, lblZero)
+              fpZero(a, dst)
+              jccLbl(a, CC_NP, lblDone)
+              fpLoadConst(a, dst, 0, 0x7FF80000)
+              jmpLbl(a, lblDone)
+
+              bindLabel(a, lblInf)
+              fpLoadConst(a, dst, 0, 0x7FF00000)
+              bindLabel(a, lblDone)
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            16, 18 => { // SOP_ARR_LOAD / SOP_ARR_LOAD_INBOUNDS
+              ek = aux.and(127)
+              hasBase = aux.and(128) != 0
+              checked = op == 16
+              idxVid = m.operands[ob + 1]
+              baseOrCtx = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
+              idxR = RAX
+              if m.valIsI64[idxVid] != 0 {
+                idxR = loadGpVal(a, plan, csrCnt, idxVid, RAX)
+              } else {
+                idxF = loadFpVal(a, plan, csrCnt, idxVid, X14)
+                fpCvttsd2si64(a, RAX, idxF)
+              }
+              dr = plan.regOf(iv); dst = dr >= 0 ? dr : X14
+              lblOob = newLabel(a); lblDone = newLabel(a)
+              if checked {
+                mov64imm(a, R11, imm1, 0)
+                cmp64rr(a, idxR, R11)
+                jccLbl(a, CC_AE, lblOob)
+              }
+              ptrR = baseOrCtx
+              if !hasBase {
+                mov64rm(a, R10, baseOrCtx, OFF_SCRATCH)
+                if imm0 != 0 { add64ri(a, R10, imm0) }
+                ptrR = R10
+              }
+              if ek == 1 { fpLoadIdxF64(a, dst, ptrR, idxR) }
+              else if ek == 2 { gpLoadIdxI32(a, R11, ptrR, idxR); fpCvtsi2sd32(a, dst, R11) }
+              else if ek == 3 { gpLoadIdxU8(a, R11, ptrR, idxR); fpCvtsi2sd32(a, dst, R11) }
+              else { fpLoadIdxF32(a, dst, ptrR, idxR); fpCvtss2sd(a, dst, dst) }
+              if checked {
+                jmpLbl(a, lblDone)
+                bindLabel(a, lblOob)
+                fpLoadConst(a, dst, 0, 0x7FF80000)
+                bindLabel(a, lblDone)
+              }
+              if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
+            }
+            17, 19 => { // SOP_ARR_STORE / SOP_ARR_STORE_INBOUNDS
+              ek = aux.and(127)
+              hasBase = aux.and(128) != 0
+              checked = op == 17
+              idxVid = m.operands[ob + 1]
+              valVid = m.operands[ob + 2]
+              baseOrCtx = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
+              idxR = RAX
+              if m.valIsI64[idxVid] != 0 {
+                idxR = loadGpVal(a, plan, csrCnt, idxVid, RAX)
+              } else {
+                idxF = loadFpVal(a, plan, csrCnt, idxVid, X13)
+                fpCvttsd2si64(a, RAX, idxF)
+              }
+              lblDone = newLabel(a)
+              if checked {
+                mov64imm(a, R11, imm1, 0)
+                cmp64rr(a, idxR, R11)
+                jccLbl(a, CC_AE, lblDone)
+              }
+              ptrR = baseOrCtx
+              if !hasBase {
+                mov64rm(a, R10, baseOrCtx, OFF_SCRATCH)
+                if imm0 != 0 { add64ri(a, R10, imm0) }
+                ptrR = R10
+              }
+              if ek == 1 {
+                vf = loadFpVal(a, plan, csrCnt, valVid, X14)
+                fpStoreIdxF64(a, ptrR, idxR, vf)
+              } else if ek == 2 {
+                if m.valIsI64[valVid] != 0 {
+                  vr = loadGpVal(a, plan, csrCnt, valVid, R11)
+                  gpStoreIdxI32(a, ptrR, idxR, vr)
+                } else {
+                  vf = loadFpVal(a, plan, csrCnt, valVid, X14)
+                  fpCvttsd2si64(a, R11, vf)
+                  gpStoreIdxI32(a, ptrR, idxR, R11)
+                }
+              } else if ek == 3 {
+                if m.valIsI64[valVid] != 0 {
+                  vr = loadGpVal(a, plan, csrCnt, valVid, R11)
+                  gpStoreIdxU8(a, ptrR, idxR, vr)
+                } else {
+                  vf = loadFpVal(a, plan, csrCnt, valVid, X14)
+                  fpCvttsd2si64(a, R11, vf)
+                  gpStoreIdxU8(a, ptrR, idxR, R11)
+                }
+              } else {
+                vf = loadFpVal(a, plan, csrCnt, valVid, X14)
+                fpCvtsd2ss(a, X15, vf)
+                fpStoreIdxF32(a, ptrR, idxR, X15)
+              }
+              if checked { bindLabel(a, lblDone) }
+            }
+            20 => { // SOP_SCRATCH_BASE
+              dr = plan.regOf(iv)
+              if dr >= 0 || plan.spillOf(iv) >= 0 {
+                ctxR = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
+                dst = dr >= 0 ? dr : RAX
+                mov64rm(a, dst, ctxR, OFF_SCRATCH)
+                if imm0 != 0 { add64ri(a, dst, imm0) }
+                if dr < 0 { storeGpVal(a, plan, csrCnt, iv, dst) }
+              }
+            }
+            21 => { // SOP_CONST_I64
+              dr = plan.regOf(iv)
+              if dr >= 0 || plan.spillOf(iv) >= 0 {
+                dst = dr >= 0 ? dr : RAX
+                mov64imm(a, dst, imm0, imm1)
+                if dr < 0 { storeGpVal(a, plan, csrCnt, iv, dst) }
+              }
+            }
+            22 => { // SOP_I64_ADDI
+              lr = loadGpVal(a, plan, csrCnt, m.operands[ob], RAX)
+              dr = plan.regOf(iv); dst = dr >= 0 ? dr : RAX
+              mov64rr(a, dst, lr)
+              add64ri(a, dst, imm0)
+              if dr < 0 { storeGpVal(a, plan, csrCnt, iv, dst) }
+            }
+            23, 24, 25 => { // SOP_I64_ADD, SUB, MUL
+              lr = loadGpVal(a, plan, csrCnt, m.operands[ob], RAX)
+              rr = loadGpVal(a, plan, csrCnt, m.operands[ob + 1], R10)
+              dr = plan.regOf(iv); dst = dr >= 0 ? dr : RAX
+              if dst == rr && dst != lr {
+                mov64rr(a, R11, rr); mov64rr(a, dst, lr)
+                if op == 23 { add64rr(a, dst, R11) } else if op == 24 { sub64rr(a, dst, R11) } else { imul64rr(a, dst, R11) }
+              } else {
+                mov64rr(a, dst, lr)
+                if op == 23 { add64rr(a, dst, rr) } else if op == 24 { sub64rr(a, dst, rr) } else { imul64rr(a, dst, rr) }
+              }
+              if dr < 0 { storeGpVal(a, plan, csrCnt, iv, dst) }
+            }
+            26 => { // SOP_CONDBR_I64_LT
+              lr = loadGpVal(a, plan, csrCnt, m.operands[ob], RAX)
+              rr = loadGpVal(a, plan, csrCnt, m.operands[ob + 1], R10)
+              cmp64rr(a, lr, rr)
+              emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_L, imm0, imm1, bbLbls, bbB)
+            }
+            27 => { // SOP_CALL (user fn if imm0 < fnCount, else allowlisted helper via [ctx+32]!)
+              // SysV ABI: GP args -> RDI (only ctx!), FP args -> XMM0..XMM7
+              fpIdx = 0
+              cDst = i32[](cap: 8); cSrcR = i32[](cap: 8); cSrcS = i32[](cap: 8)
+              hasCtxArg = false
+              ctxArgVid = -1
+              for ai in 0..oc {
+                av = m.operands[ob + ai]
+                if m.valIsI64[av] != 0 {
+                  hasCtxArg = true; ctxArgVid = av
+                } else {
+                  ar = plan.regOf(av); asp = plan.spillOf(av)
+                  if ar != fpIdx {
+                    cDst.push(fpIdx); cSrcR.push(ar); cSrcS.push(asp)
+                  }
+                  fpIdx += 1
+                }
+              }
+              // Resolve FP arg register moves safely (handle swaps/cycles before loading spilled args!)
+              cn = cDst.len
+              cDone = u8[cn]; cRem = cn
+              // First do reg->reg moves safely
+              while cRem > 0 {
+                prog = false
+                for i in 0..cn {
+                  if cDone[i] != 0 { continue }
+                  if cSrcR[i] < 0 { continue }
+                  blk = false
+                  for j in 0..cn {
+                    if j != i && cDone[j] == 0 && cSrcR[j] == cDst[i] { blk = true; break }
+                  }
+                  if !blk {
+                    fpMovrr(a, cDst[i], cSrcR[i])
+                    cDone[i] = 1; cRem -= 1; prog = true
+                  }
+                }
+                if !prog {
+                  // Check if any reg->reg cycle remains
+                  cycled = false
+                  for i in 0..cn {
+                    if cDone[i] != 0 || cSrcR[i] < 0 { continue }
+                    fpMovrr(a, X15, cDst[i])
+                    for j in 0..cn { if cDone[j] == 0 && cSrcR[j] == cDst[i] { cSrcR[j] = X15 } }
+                    cycled = true; break
+                  }
+                  if !cycled { break }
+                }
+              }
+              // Now load any spilled FP args directly into their target XMM regs
+              for i in 0..cn {
+                if cDone[i] == 0 && cSrcR[i] < 0 {
+                  fpMovrm(a, cDst[i], RBP, spillDisp(csrCnt, cSrcS[i]))
+                  cDone[i] = 1
+                }
+              }
+              if hasCtxArg {
+                cr = loadGpVal(a, plan, csrCnt, ctxArgVid, RAX)
+                mov64rr(a, RDI, cr)
+              }
+              if imm0 < m.fnCount {
+                callUserFn(a, imm0)
+              } else {
+                callHelperIdx(a, RBX, imm0 - m.fnCount)
+              }
+              // Return value is in XMM0 -> store into iv's assigned location
+              storeFpVal(a, plan, csrCnt, iv, 0)
+            }
+            28 => { // SOP_SET_TRAP
+              ctxR = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
+              mov32mi(a, ctxR, OFF_TRAP, imm0)
+            }
+            29 => { // SOP_EPILOGUE_POP (++remDepth)
+              ctxR = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
+              add32mi(a, ctxR, OFF_DEPTH, 1)
+            }
+            30 => { // SOP_DEPTH_BR (--remDepth < 0 -> trapStackBb)
+              ctxR = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
+              sub32mi(a, ctxR, OFF_DEPTH, 1)
+              emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_L, imm0, imm1, bbLbls, bbB)
+            }
+            31 => { // SOP_FUEL_BR
+              ctxR = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
+              sub64mi(a, ctxR, OFF_FUEL, aux)
+              emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_LE, imm0, imm1, bbLbls, bbB)
+            }
+            32 => { // SOP_FUEL_DYN_BR
+              ctxR = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
+              tf = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+              fpCvttsd2si64(a, RAX, tf)
+              sub64mr(a, ctxR, OFF_FUEL, RAX)
+              emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_LE, imm0, imm1, bbLbls, bbB)
+            }
+            33 => { // SOP_CHECK_TRAP_BR
+              ctxR = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
+              cmp32mi(a, ctxR, OFF_TRAP, 0)
+              emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_NE, imm0, imm1, bbLbls, bbB)
+            }
+            34 => { // SOP_BR
+              emitPhiEdgeMoves(a, m, plan, csrCnt, b, imm0)
+              if imm0 != nextBb { jmpLbl(a, bbLbls[imm0 - bbB]) }
+            }
+            35 => { // SOP_CONDBR_F64 (truthy iff ordered & != 0.0 -> ZF==0)
+              cr = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              fpZero(a, X14)
+              fpUcomisd(a, cr, X14)
+              emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_NE, imm0, imm1, bbLbls, bbB)
+            }
+            36 => { // SOP_CONDBR_FCMP
+              lr = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
+              rr = loadFpVal(a, plan, csrCnt, m.operands[ob + 1], X14)
+              if aux == 0 {
+                // EQ: ordered (PF=0 && ZF=1) -> if PF=1 jump false
+                fpUcomisd(a, lr, rr)
+                lblOrd = newLabel(a)
+                jccLbl(a, CC_NP, lblOrd)
+                emitPhiEdgeMoves(a, m, plan, csrCnt, b, imm1)
+                jmpLbl(a, bbLbls[imm1 - bbB])
+                bindLabel(a, lblOrd)
+                emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_E, imm0, imm1, bbLbls, bbB)
+              } else if aux == 1 {
+                // NE: unordered (PF=1 || ZF=0) -> if PF=1 jump true
+                fpUcomisd(a, lr, rr)
+                lblOrd = newLabel(a)
+                jccLbl(a, CC_NP, lblOrd)
+                emitPhiEdgeMoves(a, m, plan, csrCnt, b, imm0)
+                jmpLbl(a, bbLbls[imm0 - bbB])
+                bindLabel(a, lblOrd)
+                emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_NE, imm0, imm1, bbLbls, bbB)
+              } else if aux == 2 {
+                fpUcomisd(a, rr, lr)
+                emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_A, imm0, imm1, bbLbls, bbB)
+              } else if aux == 3 {
+                fpUcomisd(a, rr, lr)
+                emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_AE, imm0, imm1, bbLbls, bbB)
+              } else if aux == 4 {
+                fpUcomisd(a, lr, rr)
+                emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_A, imm0, imm1, bbLbls, bbB)
+              } else {
+                fpUcomisd(a, lr, rr)
+                emitCondBr(a, m, plan, csrCnt, b, nextBb, CC_AE, imm0, imm1, bbLbls, bbB)
+              }
+            }
+            37 => { // SOP_RET
+              rr = loadFpVal(a, plan, csrCnt, m.operands[ob], 0)
+              fpMovrr(a, 0, rr)
+              if subBytes > 0 { add64ri(a, RSP, subBytes) }
+              ci = csrCnt - 1
+              while ci >= 0 { popR(a, csrList[ci]); ci -= 1 }
+              popR(a, RBP)
+              b1(a, 0xC3) // ret
+            }
+            _ => {
+              return X64Module { ok: false, err: "Unsupported SSA op in x64 emitter", entryOffset: 0, code: u8[] }
+            }
+          }
+        }
+      }
+
+      // Append 8-byte-aligned embedded f64 constant pool for this function & patch RIP-relative loads!
+      if a.cpLo.len > 0 {
+        while a.code.len.and(7) != 0 { b1(a, 0x90) }
+        cpBase = a.code.len
+        for i in 0..a.cpLo.len {
+          u32le(a, a.cpLo[i])
+          u32le(a, a.cpHi[i])
+        }
+        for fi2 in 0..a.cpFixPos.len {
+          fp = a.cpFixPos[fi2]
+          targetOff = cpBase + a.cpFixIdx[fi2] * 8
+          patchU32(a, fp, targetOff - (fp + 4))
+        }
+      }
+
+      // Patch all intra-function branch labels
+      for fi2 in 0..a.fixPos.len {
+        fp = a.fixPos[fi2]
+        targetOff = a.lblOff[a.fixLbl[fi2]]
+        patchU32(a, fp, targetOff - (fp + 4))
+      }
+    }
+
+    // Patch all intra-module user function calls
+    for ci in 0..a.callFixPos.len {
+      cp = a.callFixPos[ci]
+      targetOff = fnOffsets[a.callFixFn[ci]]
+      patchU32(a, cp, targetOff - (cp + 4))
+    }
+
+    return X64Module { ok: true, err: "", entryOffset: fnOffsets[m.mainFnIdx], code: a.code }
+  }
+}

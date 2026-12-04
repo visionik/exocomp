@@ -40,6 +40,18 @@ interface {
   const OP_ARR_STORE_INBOUNDS: int = 28
   const OP_FUEL_CHECK_DYN: int = 29
 
+  /// Raw binary EXO1 output + module metadata (zero-copy handoff to pure-Verin SSA/JIT).
+  struct Exo1Out {
+    hasMain: bool
+    staticMemBytes: int
+    exportedJson: str
+    skippedJson: str
+    bin: u8[]
+  }
+
+  /// Compile all eligible functions and optional `__exo_main` in `ast` into raw `EXO1` bytes.
+  pure fn compileModuleRaw(ast: parser.AstPool): Exo1Out
+
   /// Compile all eligible functions and optional `__exo_main` in `ast` into hex-encoded `EXO1` binary IR.
   pure fn compileModule(ast: parser.AstPool): str
 }
@@ -1464,7 +1476,7 @@ impl {
     return sb.str()
   }
 
-  fn compileModule {
+  fn compileModuleRaw {
     tbl = guard.buildModTableForTarget(ast, true)
     rootOff = ast.a[ast.rootNode]
     rootLen = ast.b[ast.rootNode]
@@ -1559,18 +1571,29 @@ impl {
       serializeFn(bin, "__exo_main", 0, fbM)
     }
 
-    hexOut = bytesToHex(bin)
+    return Exo1Out {
+      hasMain: hasMain,
+      staticMemBytes: staticMemBytes,
+      exportedJson: exportedJson.str(),
+      skippedJson: skippedJson.str(),
+      bin: bin,
+    }
+  }
+
+  fn compileModule {
+    r = compileModuleRaw(ast)
+    hexOut = bytesToHex(r.bin)
     sb = str.builder(cap: 256 + hexOut.len)
     sb.push("{\"status\":\"completed\",\"target\":\"jit\",\"hasMain\":")
-    sb.push(hasMain ? "true" : "false")
+    sb.push(r.hasMain ? "true" : "false")
     sb.push(",\"staticMemBytes\":")
-    sb.push(builtins.formatNum(staticMemBytes + 0.0))
+    sb.push(builtins.formatNum(r.staticMemBytes + 0.0))
     sb.push(",\"exported\":[")
-    sb.push(exportedJson.str())
+    sb.push(r.exportedJson)
     sb.push("],\"skipped\":[")
-    sb.push(skippedJson.str())
+    sb.push(r.skippedJson)
     sb.push("],\"exoIrBytes\":")
-    sb.push(builtins.formatNum(bin.len + 0.0))
+    sb.push(builtins.formatNum(r.bin.len + 0.0))
     sb.push(",\"exoIrHex\":")
     sb.push(builtins.jsonQuote(hexOut))
     sb.push("}")

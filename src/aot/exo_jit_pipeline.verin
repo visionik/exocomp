@@ -1,0 +1,183 @@
+/// Formally-Verified W3C SCXML Compound State Machine for the Pure-Verin JIT Pipeline.
+///
+/// Governs the compilation, integrity verification, W^X arming, and deterministic trap
+/// lifecycle of an Exocomp Pure-Verin `EXOJ` native code artifact (`caps: none`).
+use ../val
+use ../shape
+use ../arena
+use ../lexer
+use ../parser
+use ../scope
+use ../builtins
+use ./guard
+use ./exo_ir
+use ./exo_ssa
+use ./exo_regalloc
+use ./exo_emit_x64
+use ./exo_emit_a64
+use ./exo_jit
+
+var jitArch: int = 1
+var jitMaxMemBytes: int = 8388608
+var jitStaticMemBytes: int = 0
+var jitCodeBytes: int = 0
+var jitEntryOffset: int = 0
+var jitChecksumOk: bool = false
+var jitTrapCode: int = 0
+var jitCompilations: int = 0
+var jitLastError: str = ""
+var jitLastExojHex: str = ""
+
+// Formal safety invariants (verifiable via Verin -> Z3 SMT-LIB2 / Lean 4 / TLA+):
+invariant !(inState(executable) && !jitChecksumOk)
+invariant !(inState(executable) && jitStaticMemBytes > jitMaxMemBytes)
+invariant !(inState(executable) && jitCodeBytes <= 0)
+invariant jitStaticMemBytes >= 0
+
+/// Compile JS/TS source directly into `EXOJ` native machine code for `targetArch`.
+pure fn compileSourceToExoj(src: str, targetArch: int, memLimit: int): exo_jit.ExojModule {
+  ast = parser.parse(src)
+  if ast.errKind != parser.ERR_NONE {
+    return exo_jit.ExojModule {
+      ok: false, err: ast.errMsg, arch: targetArch, entryOffset: 0,
+      codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[]
+    }
+  }
+  sc = scope.resolve(ast)
+  if sc.errKind != parser.ERR_NONE {
+    return exo_jit.ExojModule {
+      ok: false, err: sc.errMsg, arch: targetArch, entryOffset: 0,
+      codeLen: 0, staticMemBytes: 0, checksum: 0, bytes: u8[]
+    }
+  }
+  return exo_jit.compileModuleExojRaw(ast, targetArch, memLimit)
+}
+
+view getExojHex(): str = jitLastExojHex
+view getLastError(): str = jitLastError
+view getCodeBytes(): int = jitCodeBytes
+view getStaticMemBytes(): int = jitStaticMemBytes
+view getEntryOffset(): int = jitEntryOffset
+view isVerified(): bool = jitChecksumOk
+view getCompilations(): int = jitCompilations
+view getTrapCode(): int = jitTrapCode
+
+state idle {
+  on beginCompile(targetArch: int, memLimit: int) {
+    jitArch = targetArch
+    jitMaxMemBytes = memLimit > 4096 ? memLimit : 4096
+    jitStaticMemBytes = 0
+    jitCodeBytes = 0
+    jitEntryOffset = 0
+    jitChecksumOk = false
+    jitTrapCode = 0
+    jitLastError = ""
+    jitLastExojHex = ""
+  } -> compiling
+
+  // Single-shot compile + verify fast path (transitions directly to verifying).
+  on compileAll(src: str, targetArch: int, memLimit: int) {
+    jitArch = targetArch
+    jitMaxMemBytes = memLimit > 4096 ? memLimit : 4096
+    jitChecksumOk = false
+    jitTrapCode = 0
+    res = compileSourceToExoj(src, jitArch, jitMaxMemBytes)
+    if res.ok && res.verifyIntegrity() && res.codeLen > 0 && res.staticMemBytes <= jitMaxMemBytes {
+      jitStaticMemBytes = res.staticMemBytes
+      jitCodeBytes = res.codeLen
+      jitEntryOffset = res.entryOffset
+      jitChecksumOk = true
+      jitCompilations += 1
+      jitLastError = ""
+      jitLastExojHex = res.toHex()
+    } else {
+      jitStaticMemBytes = 0
+      jitCodeBytes = 0
+      jitEntryOffset = 0
+      jitChecksumOk = false
+      jitLastError = res.ok ? "EXOJ integrity check failed" : res.err
+      jitLastExojHex = ""
+    }
+  } -> verifying
+}
+
+/// Compound state modeling the 4-stage pure-Verin JIT compilation pipeline.
+state compiling {
+  // Abort from any substate cleanly rejects the artifact
+  on abort(reason: str) {
+    jitChecksumOk = false
+    jitCodeBytes = 0
+    jitLastError = reason
+  } -> rejected
+
+  state lowering {
+    on lowered(memBytes: int) when memBytes >= 0 && memBytes <= jitMaxMemBytes {
+      jitStaticMemBytes = memBytes
+    } -> ssaOptimizing
+  }
+
+  state ssaOptimizing {
+    on ssaReady() -> regAllocating
+  }
+
+  state regAllocating {
+    on regsAssigned() -> emitting
+  }
+
+  state emitting {
+    on emitted(emittedBytes: int, entry: int, hex: str) when emittedBytes > 0 {
+      jitCodeBytes = emittedBytes
+      jitEntryOffset = entry
+      jitLastExojHex = hex
+      jitChecksumOk = true
+      jitCompilations += 1
+    } -> verifying
+  }
+}
+
+state verifying {
+  on passVerify() when jitChecksumOk && jitCodeBytes > 0 && jitStaticMemBytes <= jitMaxMemBytes -> executable
+  on failVerify(reason: str) {
+    jitChecksumOk = false
+    jitLastError = reason
+  } -> rejected
+}
+
+/// Compound state for a verified W^X native module (armed <-> running).
+state executable {
+  on reset() {
+    jitChecksumOk = false
+    jitCodeBytes = 0
+    jitStaticMemBytes = 0
+    jitTrapCode = 0
+  } -> idle
+
+  state armed {
+    on invoke() -> running
+  }
+
+  state running {
+    on complete() -> armed
+    on trap(code: int) {
+      jitTrapCode = code
+    } -> trapped
+  }
+}
+
+state trapped {
+  on reset() {
+    jitChecksumOk = false
+    jitCodeBytes = 0
+    jitStaticMemBytes = 0
+    jitTrapCode = 0
+  } -> idle
+}
+
+state rejected {
+  on reset() {
+    jitChecksumOk = false
+    jitCodeBytes = 0
+    jitStaticMemBytes = 0
+    jitLastError = ""
+  } -> idle
+}

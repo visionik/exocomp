@@ -21,6 +21,8 @@ use ./aot/guard
 use ./aot/wasm_aot
 use ./aot/llvm_aot
 use ./aot/exo_ir
+use ./aot/exo_ssa
+use ./aot/exo_jit
 
 pure fn runGuest(src: str, fuel: int, maxMem: int): str {
   memCap = maxMem > 4096 ? maxMem : 4096
@@ -194,6 +196,21 @@ pure fn aotGuest(src: str, target: str): str {
   }
   if target == "jit" || target == "exoir" {
     return exo_ir.compileModule(ast)
+  }
+  if target == "exo2" {
+    return exo_ssa.compileModuleExo2(ast, 8388608)
+  }
+  if target == "exoj" || target == "exoj-native" {
+    return exo_jit.compileModuleExoj(ast, exo_jit.defaultNativeArch(), 8388608)
+  }
+  if target == "exoj-x64" || target == "exoj-x64-sse2" {
+    return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_X64_SSE2, 8388608)
+  }
+  if target == "exoj-x64-avx" || target == "exoj-avx" {
+    return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_X64_AVX, 8388608)
+  }
+  if target == "exoj-arm64" || target == "exoj-a64" {
+    return exo_jit.compileModuleExoj(ast, exo_jit.ARCH_ARM64, 8388608)
   }
   return wasm_aot.compileModule(ast)
 }
