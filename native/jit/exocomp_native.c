@@ -311,7 +311,30 @@ static void run_stdio_daemon(VerinMachine *m, bool defaultStrict) {
   while ((line = read_line_dyn(stdin, &lineLen)) != NULL) {
     if (lineLen == 0) { free(line); continue; }
     if (strcmp(line, "QUIT") == 0) { free(line); break; }
-    if (strncmp(line, "EVAL ", 5) == 0) {
+    if (strncmp(line, "EVALX ", 6) == 0) {
+      char rMode[32] = "auto";
+      int rStrict = 0, rIters = 1, rWarm = 0;
+      long long rFuel = 10000000LL;
+      unsigned long long rMem = 8ULL * 1024 * 1024;
+      unsigned int rDepth = 512;
+      size_t rLen = 0;
+      if (sscanf(line, "EVALX %31s %d %d %d %lld %llu %u %zu",
+                 rMode, &rStrict, &rIters, &rWarm, &rFuel, &rMem, &rDepth, &rLen) != 8) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad EVALX header\"}\n", stdout);
+        fflush(stdout);
+        free(line);
+        continue;
+      }
+      char *payload = (char *)malloc(rLen + 1);
+      size_t got = payload ? fread(payload, 1, rLen, stdin) : 0;
+      if (payload) payload[got] = '\0';
+      int rc = 0;
+      char *res = dispatch_eval_json(m, payload ? payload : "", got, rMode, rStrict != 0,
+                                     rIters < 1 ? 1 : rIters, rWarm < 0 ? 0 : rWarm,
+                                     rFuel, (uint32_t)rMem, rDepth, &rc);
+      fputs(res, stdout); fputc('\n', stdout); fflush(stdout);
+      free(res); free(payload);
+    } else if (strncmp(line, "EVAL ", 5) == 0) {
       char rMode[32] = "auto";
       int rIters = 1, rWarm = 0;
       long long rFuel = 10000000LL;

@@ -534,10 +534,14 @@ static uint32_t rd_u32le(const uint8_t *p) {
        | ((uint32_t)p[3] << 24);
 }
 
-static uint32_t fnv1a_32(const uint8_t *buf, size_t len) {
+static uint32_t fnv1a_32_exoj(const uint8_t *data, size_t codeLen) {
   uint32_t h = 2166136261u;
-  for (size_t i = 0; i < len; ++i) {
-    h ^= (uint32_t)buf[i];
+  for (size_t i = 0; i < 20; ++i) {
+    h ^= (uint32_t)data[i];
+    h *= 16777619u;
+  }
+  for (size_t i = 0; i < codeLen; ++i) {
+    h ^= (uint32_t)data[24 + i];
     h *= 16777619u;
   }
   return h;
@@ -549,6 +553,9 @@ static double now_sec(void) {
   return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
 static ExoJitResult exo_run_exoj(
     const uint8_t *data, size_t len,
     int iters, int warmup, int64_t fuelBudget, uint32_t maxMem, uint32_t maxDepth) {
@@ -604,7 +611,7 @@ static ExoJitResult exo_run_exoj(
     return out;
   }
 
-  uint32_t actualChk = fnv1a_32(data + 24, codeLen);
+  uint32_t actualChk = fnv1a_32_exoj(data, codeLen);
   if (actualChk != expectedChk) {
     snprintf(out.error, sizeof(out.error), "EXOJ FNV-1a checksum mismatch (expected 0x%08x, got 0x%08x)", expectedChk, actualChk);
     return out;

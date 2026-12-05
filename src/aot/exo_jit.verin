@@ -81,12 +81,23 @@ impl {
     }
   }
 
+  pure fn fnv1aExoj(buf: u8[], codeLen: int): int {
+    h = FNV1A_BASIS
+    for i in 0..20 {
+      h = (h ^ buf[i]) *% 16777619
+    }
+    for i in 24..(24 + codeLen) {
+      h = (h ^ buf[i]) *% 16777619
+    }
+    return h >>> 0
+  }
+
   fn ExojModule.verifyIntegrity {
-    if !self.ok || self.bytes.len < 24 + self.codeLen { return false }
+    if !self.ok || self.bytes.len != 24 + self.codeLen { return false }
     if self.bytes[0] != 69 || self.bytes[1] != 88 || self.bytes[2] != 79 || self.bytes[3] != 74 {
       return false
     }
-    actual = fnv1aHash(self.bytes, 24, 24 + self.codeLen)
+    actual = fnv1aExoj(self.bytes, self.codeLen)
     return (actual >>> 0) == (self.checksum >>> 0)
   }
 
@@ -96,7 +107,6 @@ impl {
 
   fn packExoj(arch: int, entryOffset: int, staticMemBytes: int, code: u8[]): ExojModule {
     codeLen = code.len
-    chk = fnv1aHash(code, 0, codeLen)
     out = u8[](cap: 24 + codeLen)
     // Magic "EXOJ"
     out.push(69); out.push(88); out.push(79); out.push(74)
@@ -106,10 +116,12 @@ impl {
     out.push.u32le(entryOffset)
     out.push.u32le(codeLen)
     out.push.u32le(staticMemBytes)
-    out.push.u32le(chk)
+    out.push.u32le(0) // checksum placeholder (patched after covering header + code)
     for i in 0..codeLen {
       out.push(code[i])
     }
+    chk = fnv1aExoj(out, codeLen)
+    out.write.u32le(20, chk)
     return ExojModule {
       ok: true,
       err: "",

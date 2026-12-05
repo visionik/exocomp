@@ -8,14 +8,84 @@
  *   const agent = await sb.runAgent(code, { "kv.get": async (k) => 21 });
  *   sb.close();
  */
-import { execFileSync } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { explainCode, loadExocompEngine, renderToolsDts, type ExocompEnvelope } from "../bin/exocomp.ts";
 
 const SDK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** Persistent warm `exocomp-native --stdio` daemon using lossless `EVALX` framing (<0.5 ms round-trip). */
+class NativeJitDaemon {
+  private readonly binPath: string;
+  private proc: ChildProcess | null = null;
+  private queue: Array<{ resolve: (v: ExocompEnvelope) => void; reject: (e: Error) => void }> = [];
+  private closed = false;
+
+  constructor(binPath: string) {
+    this.binPath = binPath;
+  }
+
+  private ensureStarted(): ChildProcess {
+    if (this.closed) throw new Error("NativeJitDaemon is closed");
+    if (this.proc && this.proc.exitCode === null && !this.proc.killed) {
+      return this.proc;
+    }
+    const child = spawn(this.binPath, ["--stdio"], { stdio: ["pipe", "pipe", "ignore"] });
+    const rl = createInterface({ input: child.stdout! });
+    rl.on("line", (line) => {
+      const next = this.queue.shift();
+      if (!next) return;
+      try {
+        next.resolve(JSON.parse(line));
+      } catch (err: any) {
+        next.reject(new Error(`Invalid JSON from exocomp-native: ${err?.message ?? err}`));
+      }
+    });
+    const failAll = (msg: string) => {
+      if (this.proc === child) this.proc = null;
+      rl.close();
+      while (this.queue.length > 0) {
+        this.queue.shift()!.reject(new Error(msg));
+      }
+    };
+    child.on("error", (err) => failAll(`exocomp-native spawn error: ${err.message}`));
+    child.on("exit", (code) => failAll(`exocomp-native exited unexpectedly (code=${code})`));
+    this.proc = child;
+    return child;
+  }
+
+  eval(code: string, opts: { mode: string; strictMath: boolean; iters: number; warmup: number; fuel: number; maxMem: number; maxDepth: number }): Promise<ExocompEnvelope> {
+    const child = this.ensureStarted();
+    const payload = Buffer.from(code, "utf8");
+    const hdr = `EVALX ${opts.mode} ${opts.strictMath ? 1 : 0} ${opts.iters} ${opts.warmup} ${opts.fuel} ${opts.maxMem} ${opts.maxDepth} ${payload.length}\n`;
+    return new Promise((resolve, reject) => {
+      this.queue.push({ resolve, reject });
+      child.stdin!.write(hdr);
+      if (payload.length > 0) child.stdin!.write(payload);
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    const child = this.proc;
+    this.proc = null;
+    while (this.queue.length > 0) {
+      this.queue.shift()!.reject(new Error("ExocompSandbox closed"));
+    }
+    if (child && child.exitCode === null && !child.killed) {
+      try {
+        child.stdin?.write("QUIT\n");
+        child.stdin?.end();
+      } catch {}
+      child.kill();
+    }
+  }
+}
 
 export type { ExocompEnvelope };
 
@@ -225,6 +295,7 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
   let aotCacheHits = 0;
   let cumulativeFuel = 0;
   let closed = false;
+  let nativeDaemon: NativeJitDaemon | null = null;
 
   function cacheHybridPut(key: string, entry: CachedHybridEntry) {
     if (hybridCache.size >= HYBRID_CACHE_MAX) {
@@ -824,26 +895,30 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
       if (!existsSync(nativeBin)) {
         return sandbox.evalHybrid(code, opts);
       }
-      const cliArgs = ["eval", "-e", code, "--mode", opts?.mode ?? "auto"];
-      if (opts?.strictMath) cliArgs.push("--strict-math");
-      if (opts?.fuel != null) cliArgs.push("--fuel", String(opts.fuel));
-      if (opts?.maxMem != null) cliArgs.push("--max-mem", String(opts.maxMem));
-      if (opts?.iters != null) cliArgs.push("--iters", String(opts.iters));
-      if (opts?.warmup != null) cliArgs.push("--warmup", String(opts.warmup));
-      if (opts?.maxDepth != null) cliArgs.push("--max-depth", String(opts.maxDepth));
-      let raw = "";
-      try {
-        raw = execFileSync(nativeBin, cliArgs, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }).trim();
-      } catch (err: any) {
-        raw = String(err?.stdout ?? "").trim();
-        if (!raw) throw err;
+      if (!nativeDaemon) {
+        nativeDaemon = new NativeJitDaemon(nativeBin);
       }
-      return JSON.parse(raw);
+      const env = await nativeDaemon.eval(code, {
+        mode: opts?.mode ?? "auto",
+        strictMath: opts?.strictMath ?? false,
+        iters: Math.max(1, Math.floor(opts?.iters ?? 1)),
+        warmup: Math.max(0, Math.floor(opts?.warmup ?? 0)),
+        fuel: Math.max(1, Math.floor(opts?.fuel ?? Math.max(defaultFuel, 10_000_000))),
+        maxMem: Math.max(4096, Math.floor(opts?.maxMem ?? Math.max(defaultMaxMem, 8 * 1024 * 1024))),
+        maxDepth: Math.max(1, Math.floor(opts?.maxDepth ?? 512)),
+      });
+      totalEvals += 1;
+      if ((env as any).backend === "pure-verin-jit") tier1Evals += 1;
+      else tier0Evals += 1;
+      cumulativeFuel += env.fuelUsed ?? 0;
+      return env;
     },
 
     close(): void {
       if (!closed) {
         closed = true;
+        nativeDaemon?.close();
+        nativeDaemon = null;
         eng.close();
       }
     },
@@ -873,6 +948,7 @@ export interface ExocompPool {
   withWorker<T>(fn: (sandbox: ExocompSandbox) => T | Promise<T>): Promise<T>;
   eval(code: string, opts?: EvalOptions): Promise<ExocompEnvelope>;
   evalHybrid(code: string, opts?: EvalOptions): Promise<HybridEvalResult>;
+  evalNativeJit(code: string, opts?: NativeJitEvalOptions): Promise<ExocompEnvelope>;
   runAgent(
     code: string,
     handlers: Record<string, ToolHandler>,
@@ -954,6 +1030,10 @@ export async function createExocompPool(opts?: ExocompPoolOptions): Promise<Exoc
 
     evalHybrid(code: string, evalOpts?: EvalOptions): Promise<HybridEvalResult> {
       return pool.withWorker((sb) => sb.evalHybrid(code, evalOpts));
+    },
+
+    evalNativeJit(code: string, evalOpts?: NativeJitEvalOptions): Promise<ExocompEnvelope> {
+      return pool.withWorker((sb) => sb.evalNativeJit(code, evalOpts));
     },
 
     runAgent(
