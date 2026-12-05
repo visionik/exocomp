@@ -1,6 +1,6 @@
 # Exocomp
 
-> A safer, native-TypeScript JavaScript runtime built for AI Agent **Code Mode**, written in [Verin](https://github.com/visionik/verin), with a pure-Verin TypeScript-guided Tier 1 AOT compiler (WebAssembly 1.0 + LLVM IR).
+> A safer, native-TypeScript JavaScript runtime built for AI Agent **Code Mode**, written in [Verin](https://github.com/visionik/verin), with a **100% Pure-Verin native JIT** (`x86-64` SSE2/AVX/AVX2+FMA & `ARM64` NEON) plus WebAssembly 1.0 + LLVM IR AOT compilers.
 
 Named after the small autonomous repair drones in *Star Trek: The Next Generation* that synthesize the exact custom tool they need inside sealed conduits, **Exocomp** lets AI agents synthesize and run TypeScript programs safely inside a hardened, sub-millisecond, zero-`eval()`, zero-capability (`caps: none`) sandbox.
 
@@ -9,7 +9,7 @@ Named after the small autonomous repair drones in *Star Trek: The Next Generatio
 - **Safer QuickJS + Native TypeScript:** Runs strict ES2023+ and TypeScript directly with zero `tsc` or `esbuild` step, compile-time rejection of `eval()` / `new Function()` / `with` / `__proto__` mutation / dynamic `import()`, frozen shared ROM intrinsics (`bit 31 == 1`), mandatory static pre-execution Bytecode Verifier, and Thompson-NFA linear-time ReDoS-proof `RegExp`.
 - **Built in Verin (Triple-Target Output):** Written in strict TP7 `unit` modules with `u32` arena slab handles (zero raw C pointers), compiling from one codebase under `--allow-cap ""` to **LLVM Native** (`dist/libexocomp.a` + `dist/exocomp.h`), **Fast i64 WASM** (`dist/exocomp.wasm`, ~1.7 MB), and **Safe WASM** — verified 100% 4-way bit-identical against Node.js (V8) across 61 test suites (**100-program standalone `.ts` corpus**, 108-program diff suite, 210-program differential AST fuzzer) + ASAN/UBSAN.
 - **Built for AI Agent Code Mode:** First-class `async`/`await` flat heap state machines, `function*` generators, `Promise.all`/`race`/`allSettled` parallel host tool batching (SPEC 5.3.2), static pre-execution `tools.*` manifest auditing (SPEC 5.2), deterministic fuel & memory caps, SPEC Section 12 SHA-256 tamper-evident `EXOC` binary snapshots, bounded-concurrency `createExocompPool()` SDK worker pool, CORE-style `--stdio` NDJSON bridge (with `op: "profile"` completing 5-surface `profile` parity), a 12-tool `--mcp` JSON-RPC 2.0 server (with `exocomp_profile`, `exocomp://capabilities`, & `exocomp://stats` resources), and a 14-route HTTP JSON server (`exocomp serve`, with OpenAPI 3.1.0 at `GET /openapi.json`, `POST /inspect`, & `POST /profile`).
-- **Bytecode Today, Fast AOT Today:** Unified 3-address Register IR + preserved TypeScript Type Sidecar powers both the Tier 0 Register Bytecode VM (4-way PIC, verified superinstructions) and the Phase 5 Tier 1 AOT compiler (`wasm` 1.0 + 128-bit `v128` SIMD & `llvm` IR targets) — supporting zero-annotation closed-script JS inference, call-site TypedArray param inference, top-level arrow/funcExpr helpers, local `new TypedArray(N)` & dense numeric JS arrays (`[...]` / `new Array(N).fill(v)`), `for..of` SIMD loops, static `.reduce()` / `.indexOf()` / `.includes()` / `.some()` / `.every()` 32B/iter SIMD, numeric object literal SROA + destructuring, exact `Math.round`/`hypot` & `Number.is*`/`Number.*` constants, LLVM transcendental `Math.*` intrinsics, `switch` `br_table`, and 141+ WASM 128-bit SIMD kernels with sound Tier 0 fallback.
+- **Pure-Verin Native JIT + Fast AOT Today:** Unified 3-address Register IR + preserved TypeScript Type Sidecar powers the Tier 0 Register Bytecode VM (4-way PIC, verified superinstructions), the **100% Pure-Verin Native JIT** (`src/aot/exo_ir` $\rightarrow$ `exo_ssa` $\rightarrow$ `exo_regalloc` $\rightarrow$ `exo_emit_x64`/`exo_emit_a64` $\rightarrow$ `EXOJ` binary container + `35–39 KB` plain-C11 W^X trampoline; zero C++, zero TPDE, zero LLVM, zero-copy `VerinBytesView` handoff, `--strict-math` IEEE-754 toggle), and the Phase 5 Tier 1 AOT compiler (`wasm` 1.0 + 128-bit `v128` SIMD & `llvm` IR) — supporting zero-annotation closed-script JS inference, call-site TypedArray param inference, top-level arrow/funcExpr helpers, local `new TypedArray(N)` & dynamic numeric JS arrays (`[...]` / `new Array(N).fill(expr)`), compound bitwise/modulo assignments (`%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=`), static ASCII string `s.length`/`s.charCodeAt(i)` fast-paths, `for..of` SIMD loops, static `.reduce()` / `.indexOf()` / `.includes()` / `.some()` / `.every()` 32B/iter SIMD, numeric object literal SROA + destructuring, exact `Math.round`/`hypot` & `Number.is*`/`Number.*` constants, LLVM transcendental `Math.*` intrinsics, `switch` `br_table`, and 141+ WASM 128-bit SIMD kernels with sound Tier 0 fallback.
 
 ## 4-Engine Execution Spectrum (`dyn | wasm | jit | aot`)
 
@@ -19,22 +19,24 @@ All four engines share one Verin frontend (unified JS/TS Pratt parser, compile-t
 | --- | --- | --- | --- | --- |
 | **`dyn`** | Verin Bytecode VM (`src/vm.verin`) | `<1 ms` | Full JS/TS, `Proxy`, NFA `RegExp`, `async`/`await`, durable `.exoc` snapshots | `caps: none`, deterministic fuel, `maxMem`, verified bytecode |
 | **`wasm`** | Zero-Import WASM 128-bit SIMD (`src/aot/wasm_aot.verin`) | `~1–4 ms` in-proc | **5×–315× vs V8** on 141+ `v128` SIMD kernels | **Strongest isolation:** separate WASM linear memory + guard pages |
-| **`jit`** | **Zero-LLVM Direct TPDE Core** (`src/aot/exo_ir.verin` + `native/tpde-jit/`) | **`0.02–0.23 ms` JIT**, **`~3–6 ms` OS cold** | **1.4×–6× vs Node/Bun cold**, inline IEEE-754 math + SSE2/NEON SIMD | **Tiny TCB (~237 KB macOS / 2.3 MB Linux):** zero `libLLVM`, zero `dlsym`, baked-in fuel, stack-depth & bounds checks |
+| **`jit`** | **100% Pure-Verin Native JIT** (`src/aot/exo_ssa` + `exo_emit_x64`/`a64` + `native/jit/`) | **`~0.3–1.4 ms` Verin compile**, **`~2–6 ms` OS cold** | **2.74× geomean vs Bun**, **3.06× vs Node**, **47.2× vs QuickJS** (ARM64); **1.84× vs TPDE**, **5.47× vs V8** (x86-64) | **Tiny C11 TCB (`35 KB` macOS / `39 KB` Linux trampoline):** **96.9% Verin**, zero C++, zero `libLLVM`, zero `dlsym`, `caps: none`, baked-in fuel, stack-depth & bounds checks, FNV-1a integrity, `--strict-math` |
 | **`aot`** | Full Optimizing LLVM `-O3` (`src/aot/llvm_aot.verin` → cached `clang -O3`) | `~200 ms` once (cached) | **Peak wall clock** (full AVX2/NEON auto-vec, inlining, unrolling) | Content-addressed `.exocomp-cache/` native artifacts |
 
-### Standalone Native Binary (`exocomp-native`, Zero Node.js, Zero `libLLVM`)
+### Standalone Pure-Verin + C11 Native Binary (`exocomp-native`, Zero Node.js, Zero C++, Zero LLVM)
 
-Fuse `dist/libexocomp.a` (`caps: none`, `ambientSyscalls: 0`) + Zero-LLVM TPDE Core into one ~5.6 MB native binary for Linux x86-64 or Apple Silicon macOS (`MAP_JIT` + `x18`):
+Fuse `dist/libexocomp.a` (`caps: none`, `ambientSyscalls: 0`) + our 1,094-LOC plain-C11 W^X trampoline (`native/jit/exocomp_jit.c` + `exocomp_native.c`) with zero-copy `VerinBytesView` `EXOJ` handoff into one ~4.2 MB standalone native binary for Linux x86-64 or Apple Silicon macOS (`MAP_JIT` + `x18`):
 
 ```bash
-npm run build:jit      # Zero-LLVM TPDE Core (~237 KB macOS ARM64 / 2.3 MB Linux x64)
-npm run build:native   # Single fused native CLI/daemon (`exocomp-native`, ~5.6 MB)
+npm run build:dist                           # dist/exocomp.wasm + dist/libexocomp.a (caps: none, ambientSyscalls: 0)
+bash native/jit/build-jit.sh --with-native   # Pure-C11 exocomp-jit (39 KB) + standalone exocomp-native (~4.2 MB)
 
-# ~6 ms OS cold start on Linux (~3 ms on Apple Silicon), automatic jit -> dyn fallback:
-./native/tpde-jit/build/exocomp-native run -e 'function fib(n: number): number { return n <= 1 ? n : fib(n-1)+fib(n-2); } return fib(26);'
-./native/tpde-jit/build/exocomp-native check -e 'const r = await tools.fetch("https://x"); return r;'
-./native/tpde-jit/build/exocomp-native --mcp    # Zero-Node MCP JSON-RPC 2.0 server
-./native/tpde-jit/build/exocomp-native --stdio  # Zero-Node NDJSON / framed Code Mode daemon
+# Automatic pure-Verin JIT -> dyn VM fallback with zero-copy EXOJ handoff:
+./native/jit/exocomp-native eval -e 'function fib(n: number): number { return n <= 1 ? n : fib(n-1)+fib(n-2); } return fib(26);'
+./native/jit/exocomp-native eval script.ts --mode jit --strict-math   # Strict per-op IEEE-754 (disables FMA contraction)
+./native/jit/exocomp-native check -e 'const r = await tools.fetch("https://x"); return r;'
+
+# Differential & performance oracle against the retained C++20 TPDE Core (`native/tpde-jit/`):
+npm run oracle:jit
 ```
 
 ### Verified End-to-End Cold-Start Benchmarks (vs Node.js V8 & Bun JSC)
@@ -143,22 +145,26 @@ Every performance optimization is gated by fixed-`n=15` paired testing (`experim
 - **32B/Iter Shifts, Threshold Counts, Clamps, Elementwise Min/Max & Early-Exit Float Search (`n=4096`):** `min3U8` **`41.27x`**, `maxBufU8` **`30.59x`**, `clampI32` **`17.94x`**, `maxBufI32` **`14.22x`**, `replaceI32` **`10.46x`**, `eqF32` **`10.00x`**, `countRangeI32` **`9.30x`**, `arraysEqualI32` **`9.28x`**, `countEqI32` **`7.52x`**, `min3F32` **`7.40x`**, `countLeF32` **`6.13x`**, `indexOfF32` **`4.69x`** vs V8 JIT
 - `Float32Array` ReLU+dot & `Uint8Array` XOR checksum (`reluDotF32(256)`): `6.86 ms -> 0.00353 ms` (**`1,942x`**, 435B `.wasm`)
 
-### Zero-LLVM Direct TPDE Core JIT (`jit`) vs Bun `1.3.11` & Node `v26.4.0`
+### Pure-Verin Native JIT (`jit`) vs Bun, Node, Deno, QuickJS-ng & TPDE Core
 
-Zero `libLLVM`, zero `dlsym` (`269 KB` ARM64 macOS / `2.3 MB` x86-64 Linux standalone binary, **`0.07–0.32 ms` compile time**), with baked-in deterministic fuel metering, recursion depth caps, and proven-safe arena bounds checking:
+Zero C++, zero `libLLVM`, zero `dlsym` (`35 KB` ARM64 macOS / `39 KB` x86-64 Linux plain-C11 W^X trampoline; **96.9% Verin** core), with baked-in deterministic fuel metering, recursion depth caps, frameless leaf shrink-wrapping, scalar FMA + guarded coupled-FMA recurrence substitution (`--strict-math` disables FMA contraction), inline NEON / AVX2+FMA SIMD, and FNV-1a integrity verification:
 
-| Workload (Apple Silicon ARM64, Warm) | Exocomp `jit` | Bun `1.3.11` | vs Bun | Node `v26.4.0` | vs Node | Compile |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `reduceU8_16K` (hoisted base + `i64` IV + NEON `max`) | **`5.0 µs`** | `14.0 µs` | **`2.82×`** | `10.9 µs` | **`2.19×`** | `0.07 ms` |
-| `xorSumU8_16K_SIMD` (4× unrolled `i64` + NEON) | **`5.1 µs`** | `13.8 µs` | **`2.73×`** | `15.3 µs` | **`3.01×`** | `0.08 ms` |
-| `mathHypot4096` (inline `FREM` + zero-div `hypot`) | **`8.8 µs`** | `21.7 µs` | **`2.46×`** | `31.4 µs` | **`3.56×`** | `0.08 ms` |
-| `dotF64_4096_SIMD` (TypedArray param + NEON) | **`4.8 µs`** | `10.1 µs` | **`2.12×`** | `8.7 µs` | **`1.82×`** | `0.09 ms` |
-| `softmax4096` (NEON `<1 ULP` `exp` + `log`) | **`12.6 µs`** | `23.1 µs` | **`1.83×`** | `25.9 µs` | **`2.06×`** | `0.07 ms` |
-| `fib26` (1-level self-inlined + `remDepth` + fuel) | **`320.7 µs`** | `453.7 µs` | **`1.41×`** | `1,008.6 µs` | **`3.15×`** | `0.08 ms` |
-| `sroaPhysics100K` (4× unrolled `i64` counted loop) | **`175.2 µs`** | `174.5 µs` | **`1.00×`** | `175.4 µs` | **`1.00×`** | `0.08 ms` |
-| **Cold OS Process Start** (median of 5, 4 workloads) | **`1.70–2.31 ms`** | `8.04–8.81 ms` | **`3.8×–4.7×`** | `26.1–26.9 ms` | **`11.6×–15.3×`** | included |
+**Apple Silicon ARM64 (`arm64-apple-darwin`, head-to-head on same machine, 8/8 wins):**
+| Workload (ARM64, Warm) | Exocomp Pure-Verin JIT | Bun `1.3.11` | vs Bun | Node `v26.4.0` | vs Node | QuickJS-ng `0.18.0` | vs QuickJS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sumF64_4096_SIMD` (4-accum 64B/iter NEON) | **`1.30 µs`** | `5.80 µs` | **`4.46×`** | `6.10 µs` | **`4.69×`** | `160.2 µs` | **`123.2×`** |
+| `dotF64_4096_SIMD` (4-accum 64B/iter NEON) | **`1.61 µs`** | `9.20 µs` | **`5.71×`** | `8.50 µs` | **`5.28×`** | `241.5 µs` | **`150.0×`** |
+| `reduceU8_16K` (pure-NEON `uaddlp`/`uadalp`) | **`4.25 µs`** | `14.10 µs` | **`3.32×`** | `10.80 µs` | **`2.54×`** | `591.3 µs` | **`139.1×`** |
+| `xorSumU8_16K_SIMD` (post-indexed `ldp`/`stp q`) | **`4.50 µs`** | `13.60 µs` | **`3.02×`** | `14.90 µs` | **`3.31×`** | `754.0 µs` | **`167.6×`** |
+| `mathHypot4096` (inline `FREM` + `csel` `hypot`) | **`6.26 µs`** | `21.20 µs` | **`3.39×`** | `30.40 µs` | **`4.86×`** | `172.5 µs` | **`27.6×`** |
+| `softmax4096` (NEON `<1 ULP` `exp` + `log`) | **`11.68 µs`** | `22.90 µs` | **`1.96×`** | `25.80 µs` | **`2.21×`** | `254.0 µs` | **`21.7×`** |
+| `sroaPhysics100K` (coupled-FMA; `--strict-math`: `174.5 µs`) | **`105.35 µs`** | `174.0 µs` | **`1.65×`** | `174.9 µs` | **`1.66×`** | `4,290.0 µs` | **`40.7×`** |
+| `fib26` (frameless leaf shrink-wrap + `cbnz`) | **`332.3 µs`** | `449.5 µs` | **`1.35×`** | `1,004.0 µs` | **`3.02×`** | `2,998.0 µs` | **`9.0×`** |
+| **8-Test Geometric Mean** *(9-test incl. `tailEdge_37`: `3.02×` Bun / `3.71×` Node / `3.81×` Deno)* | — | — | **`2.74×`** | — | **`3.06×`** | — | **`47.2×`** |
 
-On Linux x86-64, Exocomp `jit` similarly beats Node V8 on 6 of 7 workloads (`xorSumU8_16K_SIMD` **`10.71×`**, `reduceU8_16K` **`7.16×`**, `fib26` **`3.44×`**, `dotF64_4096_SIMD` **`3.36×`**, `softmax4096` **`2.79×`**, `mathHypot4096` **`2.19×`**, `sroaPhysics100K` `0.87×`).
+**Linux x86-64 (`npm run oracle:jit`, Pure-Verin AVX2+FMA vs retained C++20 TPDE Core & Node `v22.23.5` V8, 8/8 wins + 6/6 safety/trap parity):**
+- **Geometric Mean:** **`1.84×` faster than C++20 TPDE Core**, **`5.47×` faster than Node.js V8**!
+- Highlights: `xorSumU8_16K_SIMD` **`8.9 µs`** (`1.43×` TPDE, `12.82×` V8), `sumF64_4096_SIMD` **`4.6 µs`** (`2.72×` TPDE, `8.38×` V8), `reduceU8_16K` **`8.8 µs`** (`1.15×` TPDE, `7.80×` V8), `mathHypot4096` **`31.9 µs`** (`3.29×` TPDE, `7.36×` V8, 40-bit Barrett magic `remi`), `dotF64_4096_SIMD` **`7.3 µs`** (`2.78×` TPDE, `5.72×` V8), `fib26` **`863.2 µs`** (`1.26×` TPDE, `4.33×` V8), `softmax4096` **`61.0 µs`** (`1.18×` TPDE, `3.28×` V8), `sroaPhysics100K` **`195.6 µs`** (`2.65×` TPDE, `2.31×` V8).
 
 ## TypeScript Embedding SDK
 
