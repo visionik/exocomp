@@ -17,6 +17,14 @@ use ./exo_emit_x64
 use ./exo_emit_a64
 
 interface {
+  /// Explicit-discriminant EXOJ target architecture enum (matches wire header byte 4).
+  enum ExojArch : u8 {
+    X64Sse2 = 1
+    X64Avx = 2
+    Arm64 = 3
+    X64Avx2 = 4
+  }
+
   const ARCH_X64_SSE2: int = 1
   const ARCH_X64_AVX: int = 2
   const ARCH_ARM64: int = 3
@@ -54,32 +62,22 @@ interface {
 }
 
 impl {
-  const FNV1A_BASIS: int = -2128831035 // 0x811C9DC5 signed i32
+  const FNV1A_BASIS: int = 2166136261 // 0x811C9DC5
 
-  /// Tier 1 pure inline WebAssembly FNV-1a round (`caps: none`, bit-exact across Safe/Fast WASM & LLVM).
-  pure fn fnv1aStep(h: int, b: int): int {
-    return wasm {
-      local.get $h
-      local.get $b
-      i32.xor
-      i32.const 16777619
-      i32.mul
-    }
-  }
-
+  /// Exact 32-bit FNV-1a hash over a byte slice using Verin wrapping `*%` (3-engine bit-exact, zero inline wasm).
   fn fnv1aHash {
     h = FNV1A_BASIS
     for i in start..end {
-      h = fnv1aStep(h, buf[i])
+      h = (h ^ buf[i]) *% 16777619
     }
-    return h
+    return h >>> 0
   }
 
   fn defaultNativeArch {
     return match target.arch {
-      "arm64" => ARCH_ARM64
-      "x86_64" => ARCH_X64_AVX
-      _ => ARCH_X64_SSE2
+      "arm64" => int(ExojArch.Arm64)
+      "x86_64" => int(ExojArch.X64Avx)
+      _ => int(ExojArch.X64Sse2)
     }
   }
 
@@ -89,7 +87,7 @@ impl {
       return false
     }
     actual = fnv1aHash(self.bytes, 24, 24 + self.codeLen)
-    return actual & -1 == self.checksum & -1
+    return (actual >>> 0) == (self.checksum >>> 0)
   }
 
   fn ExojModule.toHex {

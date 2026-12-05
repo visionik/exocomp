@@ -1227,14 +1227,14 @@ impl {
       bbE = m.fnBlockEnd[fi]
       nBb = bbE - bbB
 
-      // Reset per-function label & constant-pool tables
-      a.lblOff = i32[](cap: nBb + 16)
-      a.fixPos = i32[](cap: 64)
-      a.fixLbl = i32[](cap: 64)
-      a.cpLo = i32[](cap: 16)
-      a.cpHi = i32[](cap: 16)
-      a.cpFixPos = i32[](cap: 32)
-      a.cpFixIdx = i32[](cap: 32)
+      // Reset per-function label & constant-pool tables in-place (zero reallocs via `.clear()`)
+      a.lblOff.clear()
+      a.fixPos.clear()
+      a.fixLbl.clear()
+      a.cpLo.clear()
+      a.cpHi.clear()
+      a.cpFixPos.clear()
+      a.cpFixIdx.clear()
 
       bbLbls = i32[](cap: nBb)
       for bi in 0..nBb {

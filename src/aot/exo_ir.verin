@@ -130,14 +130,28 @@ impl {
   pure fn arrElemKind(vt: int): int {
     if vt == guard.VT_F64_ARR { return 1 }
     if vt == guard.VT_I32_ARR { return 2 }
-    if vt == guard.VT_U8_ARR { return 3 }
+    if vt == guard.VT_U8_ARR || vt == guard.VT_STR { return 3 }
     return 4
   }
 
   pure fn arrElemBytes(vt: int): int {
     if vt == guard.VT_F64_ARR { return 8 }
-    if vt == guard.VT_U8_ARR { return 1 }
+    if vt == guard.VT_U8_ARR || vt == guard.VT_STR { return 1 }
     return 4
+  }
+
+  fn emitCompoundAssign(fb: FnBuf, opTok: int, lhsV: int, rhsV: int): int {
+    if opTok == lexer.TK_PLUSEQ { return emitOp(fb, OP_FADD, 0, 0, lhsV, rhsV, 0) }
+    if opTok == lexer.TK_MINUSEQ { return emitOp(fb, OP_FSUB, 0, 0, lhsV, rhsV, 0) }
+    if opTok == lexer.TK_STAREQ { return emitOp(fb, OP_FMUL, 0, 0, lhsV, rhsV, 0) }
+    if opTok == lexer.TK_SLASHEQ { return emitOp(fb, OP_FDIV, 0, 0, lhsV, rhsV, 0) }
+    if opTok == lexer.TK_PERCENTEQ { return emitOp(fb, OP_FREM, 0, 0, lhsV, rhsV, 0) }
+    if opTok == lexer.TK_AMPEQ { return emitOp(fb, OP_BIT_BIN, 0, 0, lhsV, rhsV, 0) }
+    if opTok == lexer.TK_PIPEEQ { return emitOp(fb, OP_BIT_BIN, 1, 0, lhsV, rhsV, 0) }
+    if opTok == lexer.TK_CARETEQ { return emitOp(fb, OP_BIT_BIN, 2, 0, lhsV, rhsV, 0) }
+    if opTok == lexer.TK_SHLEQ { return emitOp(fb, OP_BIT_BIN, 3, 0, lhsV, rhsV, 0) }
+    if opTok == lexer.TK_SHREQ { return emitOp(fb, OP_BIT_BIN, 4, 0, lhsV, rhsV, 0) }
+    return emitOp(fb, OP_BIT_BIN, 5, 0, lhsV, rhsV, 0)
   }
 
   pure fn math1Code(mathOp: int): int {
@@ -258,8 +272,7 @@ impl {
           offV = emitOp(fb, OP_LOCAL_GET, 0, arrSl, 0, 0, 0)
           if a != lexer.TK_ASSIGN {
             oldV = emitOp(fb, OP_DYN_ARR_LOAD, ek, 0, offV, 0, idxV)
-            aop = a == lexer.TK_PLUSEQ ? OP_FADD : (a == lexer.TK_MINUSEQ ? OP_FSUB : (a == lexer.TK_STAREQ ? OP_FMUL : OP_FDIV))
-            res = emitOp(fb, aop, 0, 0, oldV, rhs, 0)
+            res = emitCompoundAssign(fb, a, oldV, rhs)
           }
           exIdx = fb.extra.len
           fb.extra.push(offV)
@@ -274,8 +287,7 @@ impl {
         isBceA = fb.st[3] >= 0 && ast.kind[idxNodeA] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[idxNodeA]) == fb.st[3] && fb.st[4] <= lenA
         if a != lexer.TK_ASSIGN {
           oldV = emitOp(fb, isBceA ? OP_ARR_LOAD_INBOUNDS : OP_ARR_LOAD, ek, 0, offA, lenA, idxV)
-          aop = a == lexer.TK_PLUSEQ ? OP_FADD : (a == lexer.TK_MINUSEQ ? OP_FSUB : (a == lexer.TK_STAREQ ? OP_FMUL : OP_FDIV))
-          res = emitOp(fb, aop, 0, 0, oldV, rhs, 0)
+          res = emitCompoundAssign(fb, a, oldV, rhs)
         }
         exIdx = fb.extra.len
         fb.extra.push(idxV)
@@ -288,8 +300,7 @@ impl {
       res = rhs
       if a != lexer.TK_ASSIGN {
         oldV = emitOp(fb, OP_LOCAL_GET, 0, sl, 0, 0, 0)
-        aop = a == lexer.TK_PLUSEQ ? OP_FADD : (a == lexer.TK_MINUSEQ ? OP_FSUB : (a == lexer.TK_STAREQ ? OP_FMUL : OP_FDIV))
-        res = emitOp(fb, aop, 0, 0, oldV, rhs, 0)
+        res = emitCompoundAssign(fb, a, oldV, rhs)
       }
       emitOp(fb, OP_LOCAL_SET, 0, sl, res, 0, 0)
       return res
@@ -331,6 +342,45 @@ impl {
       return emitOp(fb, OP_LOCAL_GET, 0, tmpSl, 0, 0, 0)
     }
     if k == parser.NK_CALL {
+      strSl = guard.matchStrCharCodeAt(ast, nodeId, plan.varNameIds, plan.varTypes)
+      if strSl >= 0 {
+        offS = plan.varStaticOff[strSl]
+        sLenS = plan.varStaticLen[strSl]
+        arg0 = ast.children[b]
+        idxV = emitExpr(ast, tbl, plan, fnMap, arg0, fb)
+        if sLenS == 0 {
+          return emitConstF64(fb, f64.fromHalves(0, 2146959360))
+        }
+        isBceS = fb.st[3] >= 0 && ast.kind[arg0] == parser.NK_IDENT && guard.resolveVarSlot(ast, plan, ast.a[arg0]) == fb.st[3] && fb.st[4] <= sLenS
+        if isBceS {
+          return emitOp(fb, OP_ARR_LOAD_INBOUNDS, 3, 0, offS, sLenS, idxV)
+        }
+        tmpSlS = newSlot(fb)
+        nanVS = emitConstF64(fb, f64.fromHalves(0, 2146959360))
+        emitOp(fb, OP_LOCAL_SET, 0, tmpSlS, nanVS, 0, 0)
+        isNanS = emitOp(fb, OP_MATH1, 18, 0, idxV, 0, 0)
+        bbNanS = newBb(fb); bbChkS = newBb(fb); bbLdS = newBb(fb); bbDoneS = newBb(fb)
+        emitOp(fb, OP_CONDBR, 0, 0, isNanS, bbNanS, bbChkS)
+        fb.st[0] = bbNanS
+        zCS = emitConstF64(fb, 0.0)
+        v0S = emitOp(fb, OP_ARR_LOAD_INBOUNDS, 3, 0, offS, sLenS, zCS)
+        emitOp(fb, OP_LOCAL_SET, 0, tmpSlS, v0S, 0, 0)
+        emitOp(fb, OP_BR, 0, 0, bbDoneS, 0, 0)
+        fb.st[0] = bbChkS
+        trVS = emitOp(fb, OP_MATH1, 4, 0, idxV, 0, 0)
+        zCS2 = emitConstF64(fb, 0.0)
+        ge0S = emitOp(fb, OP_FCMP, 5, 0, trVS, zCS2, 0)
+        lenCS = emitConstF64(fb, sLenS + 0.0)
+        ltNS = emitOp(fb, OP_FCMP, 2, 0, trVS, lenCS, 0)
+        inRngS = emitOp(fb, OP_FMUL, 0, 0, ge0S, ltNS, 0)
+        emitOp(fb, OP_CONDBR, 0, 0, inRngS, bbLdS, bbDoneS)
+        fb.st[0] = bbLdS
+        chVS = emitOp(fb, OP_ARR_LOAD_INBOUNDS, 3, 0, offS, sLenS, trVS)
+        emitOp(fb, OP_LOCAL_SET, 0, tmpSlS, chVS, 0, 0)
+        emitOp(fb, OP_BR, 0, 0, bbDoneS, 0, 0)
+        fb.st[0] = bbDoneS
+        return emitOp(fb, OP_LOCAL_GET, 0, tmpSlS, 0, 0, 0)
+      }
       rOp = guard.matchArrayReduce(ast, nodeId, plan.varNameIds, plan.varStaticLen)
       if rOp != guard.RED_NONE {
         accSlR = guard.resolveReduceAccSlot(plan, nodeId)
@@ -1096,7 +1146,17 @@ impl {
         offA = plan.varStaticOff[sl]
         sLen = plan.varStaticLen[sl]
         byteLen = sLen * arrElemBytes(vtA)
-        if ast.kind[c] == parser.NK_ARRAY_LIT {
+        if vtA == guard.VT_STR {
+          sid = ast.a[c]
+          nOff = ast.nameOff[sid]
+          for si in 0..sLen {
+            chV = emitConstF64(fb, ast.nameBytes[nOff + si] + 0.0)
+            idxS = emitConstF64(fb, si + 0.0)
+            exS = fb.extra.len
+            fb.extra.push(idxS); fb.extra.push(chV)
+            emitOp(fb, OP_ARR_STORE_INBOUNDS, 3, 0, offA, sLen, exS)
+          }
+        } else if ast.kind[c] == parser.NK_ARRAY_LIT {
           elOff = ast.a[c]
           for ei in 0..sLen {
             ev = emitExpr(ast, tbl, plan, fnMap, ast.children[elOff + ei], fb)

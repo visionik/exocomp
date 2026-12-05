@@ -14,6 +14,7 @@ interface {
   const VT_U8_ARR: int = 3
   const VT_F32_ARR: int = 4
   const VT_OBJ: int = 5
+  const VT_STR: int = 6
 
   // Supported native hardware Math.* intrinsics (lowered to WASM f64.* & LLVM intrinsics)
   const MATH_NONE: int = 0
@@ -157,6 +158,9 @@ interface {
 
   /// Match global IEEE-754 numeric identifier (`Infinity` -> 1, `NaN` -> 2, else 0).
   pure fn matchGlobalNumConst(ast: parser.AstPool, nameId: int): int
+
+  /// Match `s.charCodeAt(idx)` on a static ASCII string variable (`VT_STR`), returning var slot or -1.
+  pure fn matchStrCharCodeAt(ast: parser.AstPool, nodeId: int, vars: u32[], vTypes: u8[]): int
 
   /// Match `new Float64Array|Float32Array|Int32Array|Uint8Array(constLen)` (returns VT_*_ARR or -1).
   pure fn matchNewTypedArr(ast: parser.AstPool, tbl: AotModTable, nodeId: int, vars: u32[]): int
@@ -701,6 +705,34 @@ impl {
     return int(fv)
   }
 
+  pure fn isAsciiStrLit(ast: parser.AstPool, nodeId: int): bool {
+    if (nodeId == parser.NO_NODE || ast.kind[nodeId] != parser.NK_STR_LIT) { return false }
+    sid = ast.a[nodeId]
+    sOff = ast.nameOff[sid]
+    sLen = ast.nameLen[sid]
+    if sLen > 4096 { return false }
+    for i in 0..sLen {
+      if ast.nameBytes[sOff + i] >= 128 { return false }
+    }
+    return true
+  }
+
+  fn matchStrCharCodeAt {
+    if (nodeId == parser.NO_NODE || ast.kind[nodeId] != parser.NK_CALL || ast.c[nodeId] != 1) { return -1 }
+    cal = ast.a[nodeId]
+    if (cal == parser.NO_NODE || ast.kind[cal] != parser.NK_MEMBER || ast.c[cal] != 0 || ast.d[cal] != 0) { return -1 }
+    if !astNameEqStr(ast, ast.b[cal], "charCodeAt") { return -1 }
+    objN = ast.a[cal]
+    if (objN == parser.NO_NODE || ast.kind[objN] != parser.NK_IDENT) { return -1 }
+    sl = resolveSlotList(ast, vars, ast.a[objN])
+    if (sl < 0 || sl >= vTypes.len || vTypes[sl] != VT_STR) { return -1 }
+    return sl
+  }
+
+  pure fn isCompoundAssignOp(op: int): bool {
+    return op == lexer.TK_ASSIGN || op == lexer.TK_PLUSEQ || op == lexer.TK_MINUSEQ || op == lexer.TK_STAREQ || op == lexer.TK_SLASHEQ || op == lexer.TK_PERCENTEQ || op == lexer.TK_AMPEQ || op == lexer.TK_PIPEEQ || op == lexer.TK_CARETEQ || op == lexer.TK_SHLEQ || op == lexer.TK_SHREQ || op == lexer.TK_USHREQ
+  }
+
   fn matchNewTypedArr {
     if (nodeId == parser.NO_NODE) { return -1 }
     k = ast.kind[nodeId]
@@ -904,7 +936,7 @@ impl {
       return checkExpr(ast, tbl, a, vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1) && checkExpr(ast, tbl, b, vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1) && checkExpr(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1)
     }
     if k == parser.NK_ASSIGN {
-      if a != lexer.TK_ASSIGN && a != lexer.TK_PLUSEQ && a != lexer.TK_MINUSEQ && a != lexer.TK_STAREQ && a != lexer.TK_SLASHEQ { return false }
+      if !isCompoundAssignOp(a) { return false }
       if ast.kind[b] == parser.NK_IDENT {
         sl = resolveSlotList(ast, vars, ast.a[b])
         if sl < 0 || vTypes[sl] != VT_F64 { return false }
@@ -916,8 +948,14 @@ impl {
       return checkExpr(ast, tbl, c, vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1)
     }
     if k == parser.NK_CALL {
+      strSl = matchStrCharCodeAt(ast, nodeId, vars, vTypes)
+      if strSl >= 0 {
+        return checkExpr(ast, tbl, ast.children[b], vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1)
+      }
       rOp = matchArrayReduce(ast, nodeId, vars, vLens)
       if rOp != RED_NONE {
+        rArrSl = resolveSlotList(ast, vars, ast.a[ast.a[a]])
+        if rArrSl < 0 || vTypes[rArrSl] == VT_STR { return false }
         if !checkExpr(ast, tbl, ast.children[b + 1], vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1) { return false }
         accSlR = vars.len
         vars.push(parser.NO_NODE)
@@ -934,6 +972,8 @@ impl {
       }
       qOp = matchArrayQuery(ast, nodeId, vars, vLens)
       if qOp != QRY_NONE {
+        qArrSl = resolveSlotList(ast, vars, ast.a[ast.a[a]])
+        if qArrSl < 0 || vTypes[qArrSl] == VT_STR { return false }
         rhsQ = queryPredRhs(ast, nodeId)
         if !checkExpr(ast, tbl, rhsQ, vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1) { return false }
         rhsSlQ = vars.len
@@ -1032,7 +1072,7 @@ impl {
           pLenA = ast.b[d]
           if ast.kind[c] == parser.NK_IDENT {
             arrSl = resolveSlotList(ast, vars, ast.a[c])
-            if (arrSl < 0 || arrSl >= vLens.len || vLens[arrSl] < pLenA) { return false }
+            if (arrSl < 0 || arrSl >= vLens.len || vLens[arrSl] < pLenA || vTypes[arrSl] == VT_STR) { return false }
           } else if ast.kind[c] == parser.NK_ARRAY_LIT {
             if ast.b[c] < pLenA { return false }
             elOff = ast.a[c]
@@ -1070,6 +1110,52 @@ impl {
           vTypes.push(arrTy)
           vLens.push(arrLen)
           return true
+        }
+        // Immutable ASCII string literal `const s = "..."` (`s.length`, `s.charCodeAt(i)`)
+        if a == 2 && isAsciiStrLit(ast, c) {
+          if existSl >= 0 { return false }
+          vars.push(b)
+          vTypes.push(VT_STR)
+          vLens.push(ast.nameLen[ast.a[c]])
+          return true
+        }
+        // Dynamic-expression dense numeric array literal `[e0, e1, ...]` (<= 256 elems)
+        if ast.kind[c] == parser.NK_ARRAY_LIT && ast.b[c] <= 256 {
+          if existSl >= 0 { return false }
+          elOffD = ast.a[c]
+          elLenD = ast.b[c]
+          okDynArr = true
+          for ei in 0..elLenD {
+            if !checkExpr(ast, tbl, ast.children[elOffD + ei], vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1) {
+              okDynArr = false
+              break
+            }
+          }
+          if okDynArr {
+            vars.push(b)
+            vTypes.push(VT_F64_ARR)
+            vLens.push(elLenD)
+            return true
+          }
+        }
+        // Dynamic-expression `new Array(constLen).fill(expr)`
+        if ast.kind[c] == parser.NK_CALL && ast.c[c] == 1 {
+          calF = ast.a[c]
+          if calF != parser.NO_NODE && ast.kind[calF] == parser.NK_MEMBER && ast.c[calF] == 0 && ast.d[calF] == 0 && astNameEqStr(ast, ast.b[calF], "fill") {
+            objF = ast.a[calF]
+            if objF != parser.NO_NODE && ast.kind[objF] == parser.NK_NEW && ast.c[objF] == 1 {
+              ctorF = ast.a[objF]
+              if ctorF != parser.NO_NODE && ast.kind[ctorF] == parser.NK_IDENT && astNameEqStr(ast, ast.a[ctorF], "Array") && resolveSlotList(ast, vars, ast.a[ctorF]) < 0 {
+                fillLen = matchConstArrLenArg(ast, tbl, ast.children[ast.b[objF]])
+                if fillLen >= 0 && existSl < 0 && checkExpr(ast, tbl, ast.children[ast.b[c]], vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1) {
+                  vars.push(b)
+                  vTypes.push(VT_F64_ARR)
+                  vLens.push(fillLen)
+                  return true
+                }
+              }
+            }
+          }
         }
       }
       // SROA: non-escaping local numeric object literal `const p = { x: e0, y: e1, ... }` (<= 16 static fields)
@@ -1161,7 +1247,7 @@ impl {
     if (k == parser.NK_FOR_OF) {
       if (c == parser.NO_NODE || ast.kind[c] != parser.NK_IDENT || b == parser.NO_NODE) { return false }
       arrSl = resolveSlotList(ast, vars, ast.a[c])
-      if (arrSl < 0 || arrSl >= vLens.len || vLens[arrSl] < 0) { return false }
+      if (arrSl < 0 || arrSl >= vLens.len || vLens[arrSl] < 0 || vTypes[arrSl] == VT_STR) { return false }
       exV = resolveSlotList(ast, vars, b)
       if exV >= 0 {
         if vTypes[exV] != VT_F64 { return false }
@@ -1914,7 +2000,7 @@ impl {
         usesMem = true
         memOff = (memOff + 15) & -16
         vOffs.push(memOff)
-        elemB = vTypes[v] == VT_F64_ARR ? 8 : (vTypes[v] == VT_U8_ARR ? 1 : 4)
+        elemB = vTypes[v] == VT_F64_ARR ? 8 : ((vTypes[v] == VT_U8_ARR || vTypes[v] == VT_STR) ? 1 : 4)
         memOff = memOff + vLens[v] * elemB
         if memOff > 8388608 {
           return AotFnPlan { eligible: false, reason: "static TypedArray allocation exceeds 8MB Tier 1 cap", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI, forOfNodes: empty, forOfIdxSlots: emptyI, redNodes: empty, redAccSlots: emptyI, redIdxSlots: emptyI }

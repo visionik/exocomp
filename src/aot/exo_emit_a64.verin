@@ -1088,15 +1088,15 @@ impl {
 
       plan = exo_regalloc.allocateFn(m, fi, exo_regalloc.ARCH_ARM64)
 
-      // Reset per-function labels & constant pool
-      a.lblOff = i32[](cap: 64)
-      a.fixPos = i32[](cap: 128)
-      a.fixLbl = i32[](cap: 128)
-      a.fixKind = u8[](cap: 128)
-      a.cpLo = i32[](cap: 32)
-      a.cpHi = i32[](cap: 32)
-      a.cpFixPos = i32[](cap: 64)
-      a.cpFixIdx = i32[](cap: 64)
+      // Reset per-function labels & constant pool in-place (zero reallocs via `.clear()`)
+      a.lblOff.clear()
+      a.fixPos.clear()
+      a.fixLbl.clear()
+      a.fixKind.clear()
+      a.cpLo.clear()
+      a.cpHi.clear()
+      a.cpFixPos.clear()
+      a.cpFixIdx.clear()
 
       bbB = m.fnBlockBegin[fi]
       bbE = m.fnBlockEnd[fi]

@@ -104,6 +104,25 @@ impl {
     }
   }
 
+  fn emitCompoundLlvmOp(op: int, oldV: str, rhs: str, sb: any, st: i32[]): str {
+    if op == lexer.TK_PLUSEQ || op == lexer.TK_MINUSEQ || op == lexer.TK_STAREQ || op == lexer.TK_SLASHEQ || op == lexer.TK_PERCENTEQ {
+      res = reg(nextId(st))
+      opS = op == lexer.TK_PLUSEQ ? "fadd" : (op == lexer.TK_MINUSEQ ? "fsub" : (op == lexer.TK_STAREQ ? "fmul" : (op == lexer.TK_SLASHEQ ? "fdiv" : "frem")))
+      sb.push("  "); sb.push(res); sb.push(" = "); sb.push(opS); sb.push(" double "); sb.push(oldV); sb.push(", "); sb.push(rhs); sb.push("\n")
+      return res
+    }
+    l1 = reg(nextId(st)); l2 = reg(nextId(st)); i1 = reg(nextId(st)); i2 = reg(nextId(st)); i3 = reg(nextId(st)); res = reg(nextId(st))
+    sb.push("  "); sb.push(l1); sb.push(" = fptosi double "); sb.push(oldV); sb.push(" to i64\n")
+    sb.push("  "); sb.push(i1); sb.push(" = trunc i64 "); sb.push(l1); sb.push(" to i32\n")
+    sb.push("  "); sb.push(l2); sb.push(" = fptosi double "); sb.push(rhs); sb.push(" to i64\n")
+    sb.push("  "); sb.push(i2); sb.push(" = trunc i64 "); sb.push(l2); sb.push(" to i32\n")
+    bop = op == lexer.TK_AMPEQ ? "and" : (op == lexer.TK_PIPEEQ ? "or" : (op == lexer.TK_CARETEQ ? "xor" : (op == lexer.TK_SHLEQ ? "shl" : (op == lexer.TK_SHREQ ? "ashr" : "lshr"))))
+    sb.push("  "); sb.push(i3); sb.push(" = "); sb.push(bop); sb.push(" i32 "); sb.push(i1); sb.push(", "); sb.push(i2); sb.push("\n")
+    conv = op == lexer.TK_USHREQ ? "uitofp" : "sitofp"
+    sb.push("  "); sb.push(res); sb.push(" = "); sb.push(conv); sb.push(" i32 "); sb.push(i3); sb.push(" to double\n")
+    return res
+  }
+
   fn emitExpr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, nodeId: int, sb: any, st: i32[], usedMath: u8[]): str {
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
@@ -192,9 +211,7 @@ impl {
         res = rhs
         if a != lexer.TK_ASSIGN {
           oldV = emitLlvmTypedLoad(vt, gep, sb, st)
-          res = reg(nextId(st))
-          opS = a == lexer.TK_PLUSEQ ? "fadd" : (a == lexer.TK_MINUSEQ ? "fsub" : (a == lexer.TK_STAREQ ? "fmul" : "fdiv"))
-          sb.push("  "); sb.push(res); sb.push(" = "); sb.push(opS); sb.push(" double "); sb.push(oldV); sb.push(", "); sb.push(rhs); sb.push("\n")
+          res = emitCompoundLlvmOp(a, oldV, rhs, sb, st)
         }
         emitLlvmTypedStore(vt, res, gep, sb, st)
         return res
@@ -204,10 +221,8 @@ impl {
       res = rhs
       if a != lexer.TK_ASSIGN {
         oldV = reg(nextId(st))
-        res = reg(nextId(st))
         sb.push("  "); sb.push(oldV); sb.push(" = load double, ptr "); sb.push(slotPtr(sl)); sb.push("\n")
-        opS = a == lexer.TK_PLUSEQ ? "fadd" : (a == lexer.TK_MINUSEQ ? "fsub" : (a == lexer.TK_STAREQ ? "fmul" : "fdiv"))
-        sb.push("  "); sb.push(res); sb.push(" = "); sb.push(opS); sb.push(" double "); sb.push(oldV); sb.push(", "); sb.push(rhs); sb.push("\n")
+        res = emitCompoundLlvmOp(a, oldV, rhs, sb, st)
       }
       sb.push("  store double "); sb.push(res); sb.push(", ptr "); sb.push(slotPtr(sl)); sb.push("\n")
       return res
@@ -259,6 +274,40 @@ impl {
       return res
     }
     if k == parser.NK_CALL {
+      strSl = guard.matchStrCharCodeAt(ast, nodeId, plan.varNameIds, plan.varTypes)
+      if strSl >= 0 {
+        sLenS = plan.varStaticLen[strSl]
+        idxV = emitExpr(ast, tbl, plan, ast.children[b], sb, st, usedMath)
+        if sLenS == 0 { return "0x7FF8000000000000" }
+        usedMath[guard.MATH_TRUNC] = 1
+        tmpP = reg(nextId(st))
+        sb.push("  "); sb.push(tmpP); sb.push(" = alloca double\n")
+        sb.push("  store double 0x7FF8000000000000, ptr "); sb.push(tmpP); sb.push("\n")
+        isNan = reg(nextId(st))
+        sb.push("  "); sb.push(isNan); sb.push(" = fcmp uno double "); sb.push(idxV); sb.push(", "); sb.push(idxV); sb.push("\n")
+        trV = reg(nextId(st)); kV = reg(nextId(st)); ge0 = reg(nextId(st)); ltN = reg(nextId(st)); inR = reg(nextId(st))
+        sb.push("  "); sb.push(trV); sb.push(" = call double @llvm.trunc.f64(double "); sb.push(idxV); sb.push(")\n")
+        sb.push("  "); sb.push(kV); sb.push(" = select i1 "); sb.push(isNan); sb.push(", double 0.000000e+00, double "); sb.push(trV); sb.push("\n")
+        sb.push("  "); sb.push(ge0); sb.push(" = fcmp oge double "); sb.push(kV); sb.push(", 0.000000e+00\n")
+        fLenS = sLenS + 0.0
+        sb.push("  "); sb.push(ltN); sb.push(" = fcmp olt double "); sb.push(kV); sb.push(", "); sb.push(formatF64Llvm(f64.bitsLo(fLenS), f64.bitsHi(fLenS))); sb.push("\n")
+        sb.push("  "); sb.push(inR); sb.push(" = and i1 "); sb.push(ge0); sb.push(", "); sb.push(ltN); sb.push("\n")
+        lblL = "L" + builtins.formatNum(nextId(st) + 0.0)
+        lblD = "L" + builtins.formatNum(nextId(st) + 0.0)
+        sb.push("  br i1 "); sb.push(inR); sb.push(", label %"); sb.push(lblL); sb.push(", label %"); sb.push(lblD); sb.push("\n")
+        sb.push(lblL); sb.push(":\n")
+        idxI = reg(nextId(st)); epS = reg(nextId(st)); bV = reg(nextId(st)); dV = reg(nextId(st))
+        sb.push("  "); sb.push(idxI); sb.push(" = fptosi double "); sb.push(kV); sb.push(" to i64\n")
+        sb.push("  "); sb.push(epS); sb.push(" = getelementptr inbounds i8, ptr "); sb.push(slotPtr(strSl)); sb.push(", i64 "); sb.push(idxI); sb.push("\n")
+        sb.push("  "); sb.push(bV); sb.push(" = load i8, ptr "); sb.push(epS); sb.push("\n")
+        sb.push("  "); sb.push(dV); sb.push(" = uitofp i8 "); sb.push(bV); sb.push(" to double\n")
+        sb.push("  store double "); sb.push(dV); sb.push(", ptr "); sb.push(tmpP); sb.push("\n")
+        sb.push("  br label %"); sb.push(lblD); sb.push("\n")
+        sb.push(lblD); sb.push(":\n")
+        resS = reg(nextId(st))
+        sb.push("  "); sb.push(resS); sb.push(" = load double, ptr "); sb.push(tmpP); sb.push("\n")
+        return resS
+      }
       rOp = guard.matchArrayReduce(ast, nodeId, plan.varNameIds, plan.varStaticLen)
       if rOp != guard.RED_NONE {
         accSlR = guard.resolveReduceAccSlot(plan, nodeId)
@@ -686,10 +735,18 @@ impl {
       }
       if plan.varTypes[sl] != guard.VT_F64 {
         vtA = plan.varTypes[sl]
-        elemB = vtA == guard.VT_F64_ARR ? 8 : (vtA == guard.VT_U8_ARR ? 1 : 4)
+        elemB = vtA == guard.VT_F64_ARR ? 8 : ((vtA == guard.VT_U8_ARR || vtA == guard.VT_STR) ? 1 : 4)
         sLen = plan.varStaticLen[sl]
         byteLen = sLen * elemB
-        if ast.kind[c] == parser.NK_ARRAY_LIT {
+        if vtA == guard.VT_STR {
+          sid = ast.a[c]
+          nOff = ast.nameOff[sid]
+          for si in 0..sLen {
+            epS = reg(nextId(st))
+            sb.push("  "); sb.push(epS); sb.push(" = getelementptr inbounds i8, ptr "); sb.push(slotPtr(sl)); sb.push(", i64 "); sb.push(builtins.formatNum(si + 0.0)); sb.push("\n")
+            sb.push("  store i8 "); sb.push(builtins.formatNum(ast.nameBytes[nOff + si] + 0.0)); sb.push(", ptr "); sb.push(epS); sb.push("\n")
+          }
+        } else if ast.kind[c] == parser.NK_ARRAY_LIT {
           elOff = ast.a[c]
           for ei in 0..sLen {
             ev = emitExpr(ast, tbl, plan, ast.children[elOff + ei], sb, st, usedMath)
@@ -998,7 +1055,7 @@ impl {
       for v in 0..mainPlan.localCount {
         if mainPlan.varTypes[v] != guard.VT_F64 && mainPlan.varTypes[v] != guard.VT_OBJ {
           vtV = mainPlan.varTypes[v]
-          elemTyV = vtV == guard.VT_F64_ARR ? "double" : (vtV == guard.VT_I32_ARR ? "i32" : (vtV == guard.VT_U8_ARR ? "i8" : "float"))
+          elemTyV = vtV == guard.VT_F64_ARR ? "double" : (vtV == guard.VT_I32_ARR ? "i32" : ((vtV == guard.VT_U8_ARR || vtV == guard.VT_STR) ? "i8" : "float"))
           allocLen = mainPlan.varStaticLen[v] > 0 ? mainPlan.varStaticLen[v] : 1
           bodyLl.push("  "); bodyLl.push(slotPtr(v)); bodyLl.push(" = alloca ["); bodyLl.push(builtins.formatNum(allocLen + 0.0)); bodyLl.push(" x "); bodyLl.push(elemTyV); bodyLl.push("], align 16\n")
         } else {

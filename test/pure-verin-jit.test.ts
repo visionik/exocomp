@@ -278,6 +278,74 @@ test("Standalone Pure-C11 `native/jit/exocomp-native` (zero C++, zero TPDE): aut
   assert.ok(approxEqual(rFma.value, runV8(physCode), 1e-11));
   assert.ok(approxEqual(rStrict.value, runV8(physCode), 1e-12));
   assert.notEqual(rFma.mappedBytes, rStrict.mappedBytes, "--strict-math should emit distinct non-FMA code");
+
+  // Expanded JIT coverage: compound bitwise/modulo assigns, ASCII string charCodeAt, dynamic array literals & fill
+  const compoundCode = `
+    let x = 2463534242;
+    const st = { acc: 0, mask: 0x0f0f0f0f };
+    const buf = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      x ^= x << 13;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      buf[i] = x & 255;
+      buf[i] ^= 0x5a;
+      buf[i] |= 1;
+      st.acc += buf[i];
+      st.acc %= 65521;
+      st.mask >>= 1;
+      st.mask <<= 1;
+      st.mask &= 0x7fffffff;
+    }
+    return (x >>> 0) + st.acc + st.mask;
+  `;
+  const rComp = JSON.parse(execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", compoundCode, "--mode", "jit"], { encoding: "utf8" }));
+  assert.equal(rComp.status, "completed");
+  assert.equal(rComp.backend, "pure-verin-jit");
+  assert.equal(rComp.value, runV8(compoundCode));
+
+  const strCode = `
+    const s = 'Exocomp-CodeMode-2026:{"ok":true}';
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const empty = "";
+    const edge = s.charCodeAt(NaN) + s.charCodeAt(-0.5) + s.charCodeAt(1.9)
+      + (Number.isNaN(s.charCodeAt(-1)) ? 1000 : 0)
+      + (Number.isNaN(s.charCodeAt(s.length)) ? 2000 : 0)
+      + (Number.isNaN(empty.charCodeAt(0)) ? 4000 : 0);
+    return (h >>> 0) + edge;
+  `;
+  const rStr = JSON.parse(execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", strCode, "--mode", "jit"], { encoding: "utf8" }));
+  assert.equal(rStr.status, "completed");
+  assert.equal(rStr.backend, "pure-verin-jit");
+  assert.equal(rStr.value, runV8(strCode));
+
+  // Non-ASCII strings must be rejected by JIT and fall back cleanly to dyn VM
+  const utf16Code = 'const s = "h\\u00e9llo"; return s.length;';
+  let utfJitOut = "";
+  try { execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", utf16Code, "--mode", "jit"], { encoding: "utf8" }); }
+  catch (e: any) { utfJitOut = String(e.stdout ?? "").trim(); }
+  assert.equal(JSON.parse(utfJitOut).kind, "JitNotEligible");
+  const rUtf = JSON.parse(execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", utf16Code, "--mode", "auto"], { encoding: "utf8" }));
+  assert.equal(rUtf.status, "completed");
+  assert.equal(rUtf.backend, undefined);
+
+  const dynArrCode = `
+    const seed = 7;
+    const vec = [seed + 1, seed * 2, seed ^ 3, seed - 4];
+    const filled = new Array(16).fill(seed + 0.5);
+    let sum = 0;
+    for (let i = 0; i < vec.length; i++) sum += vec[i];
+    for (let i = 0; i < filled.length; i++) sum += filled[i];
+    return sum;
+  `;
+  const rArr = JSON.parse(execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", dynArrCode, "--mode", "jit"], { encoding: "utf8" }));
+  assert.equal(rArr.status, "completed");
+  assert.equal(rArr.backend, "pure-verin-jit");
+  assert.equal(rArr.value, runV8(dynArrCode));
 });
 
 test("Pure-Verin JIT Compound State Machine (`exo_jit_pipeline.verin`): verified 10-state lifecycle & safety invariants", () => {

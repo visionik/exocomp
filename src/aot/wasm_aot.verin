@@ -287,6 +287,38 @@ impl {
     }
   }
 
+  pure fn emitCompoundWasmOp(buf: u8[], op: int, tmpSlot: int) {
+    if op == lexer.TK_PLUSEQ { buf.push(160); return }
+    if op == lexer.TK_MINUSEQ { buf.push(161); return }
+    if op == lexer.TK_STAREQ { buf.push(162); return }
+    if op == lexer.TK_SLASHEQ { buf.push(163); return }
+    if op == lexer.TK_PERCENTEQ {
+      buf.push(33); pushUleb(buf, tmpSlot + 1) // rhs
+      buf.push(34); pushUleb(buf, tmpSlot)     // lhs
+      buf.push(32); pushUleb(buf, tmpSlot + 1)
+      buf.push(163) // f64.div
+      buf.push(157) // f64.trunc
+      buf.push(32); pushUleb(buf, tmpSlot + 1)
+      buf.push(162) // f64.mul
+      buf.push(33); pushUleb(buf, tmpSlot + 1)
+      buf.push(32); pushUleb(buf, tmpSlot)
+      buf.push(32); pushUleb(buf, tmpSlot + 1)
+      buf.push(161) // f64.sub
+      return
+    }
+    // Bitwise compound assign: stack has [lhs: f64, rhs: f64]
+    buf.push(33); pushUleb(buf, tmpSlot + 1) // save rhs
+    emitToI32(buf)                           // lhs -> i32
+    buf.push(32); pushUleb(buf, tmpSlot + 1) // reload rhs
+    emitToI32(buf)                           // rhs -> i32
+    if op == lexer.TK_AMPEQ { buf.push(113); emitBoolToF64(buf) }
+    else if op == lexer.TK_PIPEEQ { buf.push(114); emitBoolToF64(buf) }
+    else if op == lexer.TK_CARETEQ { buf.push(115); emitBoolToF64(buf) }
+    else if op == lexer.TK_SHLEQ { buf.push(116); emitBoolToF64(buf) }
+    else if op == lexer.TK_SHREQ { buf.push(117); emitBoolToF64(buf) }
+    else { buf.push(118); buf.push(184) } // i32.shr_u + f64.convert_i32_u
+  }
+
   fn emitExpr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, nodeId: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int) {
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
@@ -385,10 +417,7 @@ impl {
           buf.push(32); pushUleb(buf, tmpAddrSlot)
           emitTypedLoad(buf, vt)
           emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
-          if a == lexer.TK_PLUSEQ { buf.push(160) }
-          else if a == lexer.TK_MINUSEQ { buf.push(161) }
-          else if a == lexer.TK_STAREQ { buf.push(162) }
-          else { buf.push(163) }
+          emitCompoundWasmOp(buf, a, tmpSlot)
         }
         buf.push(34); pushUleb(buf, tmpSlot) // local.tee $tmpSlot (save expression result)
         emitTypedStore(buf, vt)
@@ -401,10 +430,7 @@ impl {
       } else {
         buf.push(32); pushUleb(buf, sl)
         emitExpr(ast, tbl, plan, fnIdx, c, buf, tmpSlot, tmpAddrSlot)
-        if a == lexer.TK_PLUSEQ { buf.push(160) }
-        else if a == lexer.TK_MINUSEQ { buf.push(161) }
-        else if a == lexer.TK_STAREQ { buf.push(162) }
-        else { buf.push(163) }
+        emitCompoundWasmOp(buf, a, tmpSlot)
       }
       buf.push(34); pushUleb(buf, sl)
       return
@@ -441,6 +467,46 @@ impl {
       return
     }
     if k == parser.NK_CALL {
+      strSl = guard.matchStrCharCodeAt(ast, nodeId, plan.varNameIds, plan.varTypes)
+      if strSl >= 0 {
+        offS = plan.varStaticOff[strSl]
+        sLenS = plan.varStaticLen[strSl]
+        emitExpr(ast, tbl, plan, fnIdx, ast.children[b], buf, tmpSlot, tmpAddrSlot)
+        if sLenS == 0 {
+          buf.push(26) // drop
+          pushF64Const(buf, 0, 2146959360) // NaN
+          return
+        }
+        buf.push(34); pushUleb(buf, tmpSlot) // tee $idx
+        buf.push(32); pushUleb(buf, tmpSlot)
+        buf.push(98) // f64.ne (isNaN)
+        buf.push(4); buf.push(VAL_F64)
+        buf.push(65); pushSleb(buf, offS)
+        buf.push(45); buf.push(0); buf.push(0) // i32.load8_u
+        buf.push(184) // f64.convert_i32_u
+        buf.push(5) // else
+        buf.push(32); pushUleb(buf, tmpSlot)
+        buf.push(157) // f64.trunc
+        buf.push(34); pushUleb(buf, tmpSlot)
+        pushF64Const(buf, 0, 0)
+        buf.push(102) // f64.ge 0.0
+        buf.push(32); pushUleb(buf, tmpSlot)
+        pushF64Const(buf, f64.bitsLo(sLenS + 0.0), f64.bitsHi(sLenS + 0.0))
+        buf.push(99) // f64.lt sLenS
+        buf.push(113) // i32.and
+        buf.push(4); buf.push(VAL_F64)
+        buf.push(65); pushSleb(buf, offS)
+        buf.push(32); pushUleb(buf, tmpSlot)
+        buf.push(170) // i32.trunc_f64_s
+        buf.push(106) // i32.add
+        buf.push(45); buf.push(0); buf.push(0) // i32.load8_u
+        buf.push(184) // f64.convert_i32_u
+        buf.push(5) // else
+        pushF64Const(buf, 0, 2146959360) // NaN
+        buf.push(11)
+        buf.push(11)
+        return
+      }
       rOp = guard.matchArrayReduce(ast, nodeId, plan.varNameIds, plan.varStaticLen)
       if rOp != guard.RED_NONE {
         accSlR = guard.resolveReduceAccSlot(plan, nodeId)
@@ -3511,11 +3577,19 @@ impl {
         off = plan.varStaticOff[sl]
         sLen = plan.varStaticLen[sl]
         vtA = plan.varTypes[sl]
-        elemB = vtA == guard.VT_F64_ARR ? 8 : (vtA == guard.VT_U8_ARR ? 1 : 4)
+        elemB = vtA == guard.VT_F64_ARR ? 8 : ((vtA == guard.VT_U8_ARR || vtA == guard.VT_STR) ? 1 : 4)
         byteLen = sLen * elemB
         buf.push(65); pushSleb(buf, off)
         buf.push(33); pushUleb(buf, sl)
-        if ast.kind[c] == parser.NK_ARRAY_LIT {
+        if vtA == guard.VT_STR {
+          sid = ast.a[c]
+          nOff = ast.nameOff[sid]
+          for si in 0..sLen {
+            buf.push(65); pushSleb(buf, off + si)
+            buf.push(65); pushSleb(buf, ast.nameBytes[nOff + si])
+            buf.push(58); buf.push(0); buf.push(0) // i32.store8
+          }
+        } else if ast.kind[c] == parser.NK_ARRAY_LIT {
           elOff = ast.a[c]
           for ei in 0..sLen {
             buf.push(65); pushSleb(buf, off + ei * 8)
