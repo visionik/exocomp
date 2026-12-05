@@ -268,6 +268,8 @@ static char *dispatch_eval_json(VerinMachine *m, const char *src, size_t srcLen,
 
   // Fallback / explicit --mode dyn: run pure-Verin bytecode VM
   verin_rt_reset_step(hdr);
+  hdr->fuel_limit = 2147483647;
+  hdr->fuel_remaining = 2147483647;
   double t0 = now_sec();
   VerinVal vSrc = verin_str_lit(hdr, src, (uint32_t)srcLen);
   VerinVal vRes = exocomp_view_evalJs(m, vSrc, (double)fuel, (double)maxMem);
@@ -343,6 +345,45 @@ static void run_stdio_daemon(VerinMachine *m, bool defaultStrict) {
                                      rFuel, (uint32_t)rMem, rDepth, &rc);
       fputs(res, stdout); fputc('\n', stdout); fflush(stdout);
       free(res); free(payload);
+    } else if (strncmp(line, "EVALT ", 6) == 0) {
+      long long rFuel = 10000000LL;
+      unsigned long long rMem = 8ULL * 1024 * 1024;
+      size_t cLen = 0, tLen = 0;
+      if (sscanf(line, "EVALT %lld %llu %zu %zu", &rFuel, &rMem, &cLen, &tLen) != 4) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad EVALT header\"}\n", stdout);
+        fflush(stdout);
+        free(line);
+        continue;
+      }
+      char *cBuf = (char *)malloc(cLen + 1);
+      char *tBuf = (char *)malloc(tLen + 1);
+      size_t cGot = cBuf ? fread(cBuf, 1, cLen, stdin) : 0;
+      size_t tGot = tBuf ? fread(tBuf, 1, tLen, stdin) : 0;
+      if (cBuf) cBuf[cGot] = '\0';
+      if (tBuf) tBuf[tGot] = '\0';
+      VerinRtHeader *hdr = (VerinRtHeader *)m;
+      verin_rt_reset_step(hdr);
+      hdr->fuel_limit = 2147483647;
+      hdr->fuel_remaining = 2147483647;
+      double t0 = now_sec();
+      VerinVal vSrc = verin_str_lit(hdr, cBuf ? cBuf : "", (uint32_t)cGot);
+      VerinVal vTools = verin_str_lit(hdr, tBuf ? tBuf : "[]", (uint32_t)tGot);
+      VerinVal vRes = exocomp_view_evalWithTools(m, vSrc, vTools, (double)rFuel, (double)rMem);
+      double runUs = (now_sec() - t0) * 1e6;
+      size_t rLen = 0;
+      const char *rPtr = verin_str_ptr(vRes, &rLen);
+      StrBuf out; sb_init(&out, rLen + 96);
+      if (rLen >= 2 && rPtr[rLen - 1] == '}') {
+        sb_append(&out, rPtr, rLen - 1);
+        char tbuf[96];
+        snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
+        sb_puts(&out, tbuf);
+      } else {
+        sb_append(&out, rPtr, rLen);
+      }
+      verin_rt_reset_step(hdr);
+      fputs(out.data, stdout); fputc('\n', stdout); fflush(stdout);
+      sb_free(&out); free(cBuf); free(tBuf);
     } else if (strncmp(line, "EVAL ", 5) == 0) {
       char rMode[32] = "auto";
       int rIters = 1, rWarm = 0;

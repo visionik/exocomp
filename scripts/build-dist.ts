@@ -40,8 +40,8 @@ export function buildExocompDist(outDir = join(ROOT, "dist"), profile: "dev" | "
   mkdirSync(outDir, { recursive: true });
   const src = readFileSync(ENTRY, "utf8");
 
-  // 1. Standalone Fast i64 WebAssembly module (caps: none)
-  const fastCompiled = compile(src, { baseDir: SRC_DIR, mode: "fast", runtime: "wasm-rt" });
+  // 1. Standalone Fast i64 WebAssembly module (caps: none; Exocomp meters its own deterministic VM/JIT fuel)
+  const fastCompiled = compile(src, { baseDir: SRC_DIR, mode: "fast", runtime: "wasm-rt", fuelMetering: "off" });
   const wasmPath = join(outDir, "exocomp.wasm");
   writeFileSync(wasmPath, fastCompiled.wasm);
 
@@ -55,6 +55,7 @@ export function buildExocompDist(outDir = join(ROOT, "dist"), profile: "dev" | "
   if (tc.available) {
     buildNativeBinary(fastCompiled.checked, {
       mode: "fast",
+      fuelMetering: "off",
       kind: "static",
       outPath: libPath,
       headerOutPath: hdrPath,

@@ -713,21 +713,33 @@ impl {
     return false
   }
 
-  pure fn matchConstArrLenArg(ast: parser.AstPool, tbl: AotModTable, argN: int): int {
-    if (argN == parser.NO_NODE) { return -1 }
+  pure fn evalConstArrLenNum(ast: parser.AstPool, tbl: AotModTable, argN: int, depth: int): float {
+    if (argN == parser.NO_NODE || depth > 8) { return -1.0 }
     ak = ast.kind[argN]
-    fv = -1.0
     if (ak == parser.NK_NUM_LIT) {
       nIdx = ast.a[argN]
-      fv = f64.fromHalves(ast.numLo[nIdx], ast.numHi[nIdx])
-    } else if (ak == parser.NK_IDENT) {
-      ci = resolveModConst(ast, tbl, ast.a[argN])
-      if (ci < 0) { return -1 }
-      fv = f64.fromHalves(tbl.constLo[ci], tbl.constHi[ci])
-    } else {
-      return -1
+      return f64.fromHalves(ast.numLo[nIdx], ast.numHi[nIdx])
     }
-    if (fv < 0.0 || fv > 65536.0 || int(fv) + 0.0 != fv) { return -1 }
+    if (ak == parser.NK_IDENT) {
+      ci = resolveModConst(ast, tbl, ast.a[argN])
+      if (ci < 0) { return -1.0 }
+      return f64.fromHalves(tbl.constLo[ci], tbl.constHi[ci])
+    }
+    if (ak == parser.NK_BINARY) {
+      op = ast.a[argN]
+      lv = evalConstArrLenNum(ast, tbl, ast.b[argN], depth + 1)
+      rv = evalConstArrLenNum(ast, tbl, ast.c[argN], depth + 1)
+      if lv < 0.0 || rv < 0.0 { return -1.0 }
+      if op == lexer.TK_STAR { return lv * rv }
+      if op == lexer.TK_PLUS { return lv + rv }
+      if op == lexer.TK_MINUS { return lv - rv }
+    }
+    return -1.0
+  }
+
+  pure fn matchConstArrLenArg(ast: parser.AstPool, tbl: AotModTable, argN: int): int {
+    fv = evalConstArrLenNum(ast, tbl, argN, 0)
+    if (fv < 0.0 || fv > 262144.0 || int(fv) + 0.0 != fv) { return -1 }
     return int(fv)
   }
 
@@ -1518,6 +1530,132 @@ impl {
     }
   }
 
+  pure fn nodeMentionsName(ast: parser.AstPool, nid: int, targetNameId: int, depth: int): bool {
+    if nid == parser.NO_NODE || depth > 48 { return false }
+    k = ast.kind[nid]
+    if k == parser.NK_IDENT { return astNamesEq(ast, ast.a[nid], targetNameId) }
+    if k == parser.NK_NUM_LIT || k == parser.NK_STR_LIT || k == parser.NK_BOOL_LIT || k == parser.NK_NULL_LIT || k == parser.NK_EMPTY { return false }
+    if k == parser.NK_BLOCK {
+      off = ast.a[nid]; ln = ast.b[nid]
+      for i in 0..ln { if nodeMentionsName(ast, ast.children[off + i], targetNameId, depth + 1) { return true } }
+      return false
+    }
+    if k == parser.NK_VAR_DECL {
+      if ast.b[nid] != parser.NO_NODE && astNamesEq(ast, ast.b[nid], targetNameId) { return true }
+      return nodeMentionsName(ast, ast.c[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_EXPR_STMT || k == parser.NK_RETURN || k == parser.NK_THROW {
+      return nodeMentionsName(ast, ast.a[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_IF || k == parser.NK_COND {
+      return nodeMentionsName(ast, ast.a[nid], targetNameId, depth + 1) || nodeMentionsName(ast, ast.b[nid], targetNameId, depth + 1) || nodeMentionsName(ast, ast.c[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_WHILE || k == parser.NK_DO_WHILE {
+      return nodeMentionsName(ast, ast.a[nid], targetNameId, depth + 1) || nodeMentionsName(ast, ast.b[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_FOR {
+      return nodeMentionsName(ast, ast.a[nid], targetNameId, depth + 1) || nodeMentionsName(ast, ast.b[nid], targetNameId, depth + 1) || nodeMentionsName(ast, ast.c[nid], targetNameId, depth + 1) || nodeMentionsName(ast, ast.d[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_FOR_OF {
+      return nodeMentionsName(ast, ast.c[nid], targetNameId, depth + 1) || nodeMentionsName(ast, ast.d[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_BINARY || k == parser.NK_ASSIGN {
+      return nodeMentionsName(ast, ast.b[nid], targetNameId, depth + 1) || nodeMentionsName(ast, ast.c[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_UNARY || k == parser.NK_UPDATE {
+      return nodeMentionsName(ast, ast.b[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_MEMBER {
+      if nodeMentionsName(ast, ast.a[nid], targetNameId, depth + 1) { return true }
+      return ast.c[nid] == 1 && nodeMentionsName(ast, ast.b[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_CALL || k == parser.NK_NEW {
+      if nodeMentionsName(ast, ast.a[nid], targetNameId, depth + 1) { return true }
+      off = ast.b[nid]; ln = ast.c[nid]
+      for i in 0..ln { if nodeMentionsName(ast, ast.children[off + i], targetNameId, depth + 1) { return true } }
+      return false
+    }
+    if k == parser.NK_ARRAY_LIT {
+      off = ast.a[nid]; ln = ast.b[nid]
+      for i in 0..ln { if nodeMentionsName(ast, ast.children[off + i], targetNameId, depth + 1) { return true } }
+      return false
+    }
+    if k == parser.NK_FUNC_DECL || k == parser.NK_FUNC_EXPR || k == parser.NK_ARROW_FN {
+      return nodeMentionsName(ast, fnBodyNode(ast, nid), targetNameId, depth + 1)
+    }
+    return true
+  }
+
+  pure fn stmtHasAnyReturn(ast: parser.AstPool, nid: int, depth: int): bool {
+    if nid == parser.NO_NODE || depth > 32 { return false }
+    k = ast.kind[nid]
+    if k == parser.NK_RETURN { return true }
+    if k == parser.NK_BLOCK {
+      off = ast.a[nid]; ln = ast.b[nid]
+      for i in 0..ln { if stmtHasAnyReturn(ast, ast.children[off + i], depth + 1) { return true } }
+      return false
+    }
+    if k == parser.NK_IF { return stmtHasAnyReturn(ast, ast.b[nid], depth + 1) || stmtHasAnyReturn(ast, ast.c[nid], depth + 1) }
+    if k == parser.NK_WHILE { return stmtHasAnyReturn(ast, ast.b[nid], depth + 1) }
+    if k == parser.NK_DO_WHILE { return stmtHasAnyReturn(ast, ast.a[nid], depth + 1) }
+    if k == parser.NK_FOR || k == parser.NK_FOR_OF { return stmtHasAnyReturn(ast, ast.d[nid], depth + 1) }
+    return false
+  }
+
+  pure fn onlyVoidUsesInStmt(ast: parser.AstPool, nid: int, targetNameId: int, depth: int): bool {
+    if nid == parser.NO_NODE || depth > 48 { return true }
+    k = ast.kind[nid]
+    if k == parser.NK_EXPR_STMT {
+      e = ast.a[nid]
+      if e != parser.NO_NODE && ast.kind[e] == parser.NK_CALL {
+        cal = ast.a[e]
+        if cal != parser.NO_NODE && ast.kind[cal] == parser.NK_IDENT && astNamesEq(ast, ast.a[cal], targetNameId) {
+          off = ast.b[e]; ln = ast.c[e]
+          for i in 0..ln {
+            if nodeMentionsName(ast, ast.children[off + i], targetNameId, depth + 1) { return false }
+          }
+          return true
+        }
+      }
+      return !nodeMentionsName(ast, e, targetNameId, depth + 1)
+    }
+    if k == parser.NK_BLOCK {
+      off = ast.a[nid]; ln = ast.b[nid]
+      for i in 0..ln { if !onlyVoidUsesInStmt(ast, ast.children[off + i], targetNameId, depth + 1) { return false } }
+      return true
+    }
+    if k == parser.NK_IF {
+      return !nodeMentionsName(ast, ast.a[nid], targetNameId, depth + 1) && onlyVoidUsesInStmt(ast, ast.b[nid], targetNameId, depth + 1) && onlyVoidUsesInStmt(ast, ast.c[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_WHILE {
+      return !nodeMentionsName(ast, ast.a[nid], targetNameId, depth + 1) && onlyVoidUsesInStmt(ast, ast.b[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_DO_WHILE {
+      return onlyVoidUsesInStmt(ast, ast.a[nid], targetNameId, depth + 1) && !nodeMentionsName(ast, ast.b[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_FOR {
+      return !nodeMentionsName(ast, ast.a[nid], targetNameId, depth + 1) && !nodeMentionsName(ast, ast.b[nid], targetNameId, depth + 1) && !nodeMentionsName(ast, ast.c[nid], targetNameId, depth + 1) && onlyVoidUsesInStmt(ast, ast.d[nid], targetNameId, depth + 1)
+    }
+    if k == parser.NK_FOR_OF {
+      return !nodeMentionsName(ast, ast.c[nid], targetNameId, depth + 1) && onlyVoidUsesInStmt(ast, ast.d[nid], targetNameId, depth + 1)
+    }
+    return !nodeMentionsName(ast, nid, targetNameId, depth + 1)
+  }
+
+  pure fn isAlwaysCalledAsVoid(ast: parser.AstPool, rootOff: int, rootLen: int, declStmt: int, targetNameId: int): bool {
+    for i in 0..rootLen {
+      st = ast.children[rootOff + i]
+      if st == declStmt { continue }
+      fnN = topFnNode(ast, st)
+      if fnN != parser.NO_NODE {
+        if !onlyVoidUsesInStmt(ast, fnBodyNode(ast, fnN), targetNameId, 0) { return false }
+      } else {
+        if !onlyVoidUsesInStmt(ast, st, targetNameId, 0) { return false }
+      }
+    }
+    return true
+  }
+
   fn buildModTable {
     return buildModTableForTarget(ast, false)
   }
@@ -1606,10 +1744,16 @@ impl {
         seenExecStmt = true
         continue
       }
-      // TDZ soundness: `const f = (...) => ...` / `function(...) {}` is only promotable before any executable stmt!
-      if (sk == parser.NK_VAR_DECL && seenExecStmt) { continue }
       nid = topFnNameId(ast, stmt)
       if (nid == parser.NO_NODE) { continue }
+      // TDZ soundness: `const f = (...) => ...` after executable stmts is safe iff no earlier stmt mentions `f`!
+      if (sk == parser.NK_VAR_DECL && seenExecStmt) {
+        tdzHit = false
+        for pi in 0..i {
+          if nodeMentionsName(ast, ast.children[rootOff + pi], nid, 0) { tdzHit = true; break }
+        }
+        if tdzHit { continue }
+      }
       pOff = fnParamsOff(ast, fnN)
       pLen = fnParamsLen(ast, fnN)
       fnNodeIds.push(stmt)
@@ -1782,7 +1926,14 @@ impl {
         }
         okBody = isExprB ? checkExpr(ast, tbl, bNode, vars, vTypes, vLens, oOwn, oKey, oSlot, rN, rA, rI, 0) : checkStmt(ast, tbl, bNode, vars, vTypes, vLens, oOwn, oKey, oSlot, foN, foS, rN, rA, rI, false, 0, 0, 0)
         if okBody && tbl.fnInferred[i] == 1 {
-          okBody = isExprB ? isNumericValueExpr(ast, bNode) : (stmtAlwaysReturns(ast, bNode, 0) && checkMainReturnsNumeric(ast, bNode, 0) && hasNoUninitVar(ast, bNode, 0))
+          if isExprB {
+            okBody = isNumericValueExpr(ast, bNode)
+          } else if stmtAlwaysReturns(ast, bNode, 0) {
+            okBody = checkMainReturnsNumeric(ast, bNode, 0) && hasNoUninitVar(ast, bNode, 0)
+          } else {
+            // Void mutating helper (e.g. `multiply(out, a, b);`) is sound iff it has no `return` and every call ignores its return value!
+            okBody = !stmtHasAnyReturn(ast, bNode, 0) && hasNoUninitVar(ast, bNode, 0) && isAlwaysCalledAsVoid(ast, rootOff, rootLen, tbl.fnNodeIds[i], tbl.fnNameIds[i])
+          }
         }
         if !okBody {
           tbl.fnEligible[i] = 0

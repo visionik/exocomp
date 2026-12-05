@@ -100,7 +100,7 @@ function hashSourceTree(dir: string): string {
 /** Load or compile Exocomp WASM with content-addressed disk cache (<200ms warm startup!). */
 export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
   const hash = hashSourceTree(SRC_DIR);
-  const cacheFile = join(CACHE_DIR, `exocomp-${mode}-${hash}.wasm`);
+  const cacheFile = join(CACHE_DIR, `exocomp-${mode}-nf-${hash}.wasm`);
   let wasm: Uint8Array;
   let cacheHit = false;
 
@@ -112,7 +112,7 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
     const src = readFileSync(ENTRY_FILE, "utf8");
     const compiled =
       mode === "fast"
-        ? compile(src, { baseDir: SRC_DIR, mode: "fast", runtime: "wasm-rt" })
+        ? compile(src, { baseDir: SRC_DIR, mode: "fast", runtime: "wasm-rt", fuelMetering: "off" })
         : compile(src, { baseDir: SRC_DIR, mode: "safe" });
     wasm = compiled.wasm;
     mkdirSync(CACHE_DIR, { recursive: true });

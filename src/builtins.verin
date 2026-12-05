@@ -1217,68 +1217,169 @@ impl {
     return "null"
   }
 
-  fn jsJsonStringify {
-    if depth > 32 { return "null" }
+  pure fn jsonQuoteByteInto(sb: any, c: int) {
+    if c == 34 { sb.push("\\\"") }
+    else if c == 92 { sb.push("\\\\") }
+    else if c == 10 { sb.push("\\n") }
+    else if c == 13 { sb.push("\\r") }
+    else if c == 9 { sb.push("\\t") }
+    else if c == 8 { sb.push("\\b") }
+    else if c == 12 { sb.push("\\f") }
+    else if c < 32 {
+      hex = "0123456789abcdef"
+      sb.push("\\u00")
+      sb.push.byte(hex.byte(c >>> 4))
+      sb.push.byte(hex.byte(c & 15))
+    } else {
+      sb.push.byte(c)
+    }
+  }
+
+  pure fn jsonQuoteRopeFast(
+    romBytes: u8[], romOff: u32[], romLen: u32[],
+    strBytes: u8[], strOff: u32[], strLen: u32[], strRopeL: u32[], strRopeR: u32[],
+    handle: int, sb: any
+  ) {
+    st = u32[](cap: 32)
+    st.push(handle)
+    while st.len > 0 {
+      cur = st.pop()
+      if !val.isRomHandle(cur) && cur < strRopeL.len && strRopeL[cur] != arena.NULL_HANDLE {
+        st.push(strRopeR[cur])
+        st.push(strRopeL[cur])
+      } else if val.isRomHandle(cur) {
+        ri = val.handleIndex(cur)
+        off = romOff[ri]; ln = romLen[ri]
+        for i in 0..ln {
+          c = romBytes[off + i]
+          if c >= 32 && c != 34 && c != 92 { sb.push.byte(c) } else { jsonQuoteByteInto(sb, c) }
+        }
+      } else {
+        off = strOff[cur]; ln = strLen[cur]
+        for i in 0..ln {
+          c = strBytes[off + i]
+          if c >= 32 && c != 34 && c != 92 { sb.push.byte(c) } else { jsonQuoteByteInto(sb, c) }
+        }
+      }
+    }
+  }
+
+  pure fn jsJsonStringifyFast(
+    romBytes: u8[], romOff: u32[], romLen: u32[],
+    strBytes: u8[], strOff: u32[], strLen: u32[], strRopeL: u32[], strRopeR: u32[],
+    arrOff: u32[], arrLen: u32[], arrElemHi: u32[], arrElemLo: u32[],
+    objShape: u32[], objSlotsOff: u32[], slotHi: u32[], slotLo: u32[],
+    shParent: u32[], shPropKey: u32[], shPropCount: u32[],
+    vHi: int, vLo: int, depth: int, sb: any
+  ) {
+    if depth > 32 { sb.push("null"); return }
     if vHi == val.HI_PRIM {
-      if vLo == val.PRIM_NULL { return "null" }
-      if vLo == val.PRIM_FALSE { return "false" }
-      if vLo == val.PRIM_TRUE { return "true" }
-      return "null"
+      if vLo == val.PRIM_NULL { sb.push("null"); return }
+      if vLo == val.PRIM_FALSE { sb.push("false"); return }
+      if vLo == val.PRIM_TRUE { sb.push("true"); return }
+      sb.push("null"); return
     }
     if vHi == val.HI_SMI {
-      sb = str.builder(cap: 16)
       appendIntDigits(sb, val.decodeSmiLo(vLo))
-      return sb.str()
+      return
     }
     if vHi < val.HI_PRIM {
-      if !val.isFiniteNum(vHi, vLo) { return "null" }
+      if !val.isFiniteNum(vHi, vLo) { sb.push("null"); return }
       f = f64.fromHalves(vLo, vHi)
-      if f == 0.0 { return "0" }
-      return formatNum(f)
+      if f == 0.0 { sb.push.byte(48); return }
+      sb.push(formatNum(f))
+      return
     }
-    if vHi == val.HI_STR { return jsonQuote(a.strToVerin(vLo)) }
+    if vHi == val.HI_STR {
+      sb.push.byte(34)
+      if val.isRomHandle(vLo) {
+        ri = val.handleIndex(vLo)
+        off = romOff[ri]; ln = romLen[ri]
+        for i in 0..ln {
+          c = romBytes[off + i]
+          if c >= 32 && c != 34 && c != 92 { sb.push.byte(c) } else { jsonQuoteByteInto(sb, c) }
+        }
+      } else if vLo >= strRopeL.len || strRopeL[vLo] == arena.NULL_HANDLE {
+        off = strOff[vLo]; ln = strLen[vLo]
+        for i in 0..ln {
+          c = strBytes[off + i]
+          if c >= 32 && c != 34 && c != 92 { sb.push.byte(c) } else { jsonQuoteByteInto(sb, c) }
+        }
+      } else {
+        jsonQuoteRopeFast(romBytes, romOff, romLen, strBytes, strOff, strLen, strRopeL, strRopeR, vLo, sb)
+      }
+      sb.push.byte(34)
+      return
+    }
     if vHi == val.HI_ARR {
-      n = a.arrLength(vLo)
-      sb = str.builder(cap: 32)
+      n = arrLen[vLo]
+      off = arrOff[vLo]
       sb.push.byte(91)
       for i in 0..n {
         if i > 0 { sb.push.byte(44) }
-        el = a.getArrElem(vLo, i)
-        if val.isUndefined(el.hi, el.lo) || val.isFn(el.hi) {
+        eh = arrElemHi[off + i]; el = arrElemLo[off + i]
+        if (eh == val.HI_PRIM && el == val.PRIM_UNDEFINED) || eh == val.HI_CLOSURE || eh == val.HI_NATIVE || eh == val.HI_BOUND_FN {
           sb.push("null")
         } else {
-          sb.push(jsJsonStringify(a, el.hi, el.lo, depth + 1))
+          jsJsonStringifyFast(romBytes, romOff, romLen, strBytes, strOff, strLen, strRopeL, strRopeR, arrOff, arrLen, arrElemHi, arrElemLo, objShape, objSlotsOff, slotHi, slotLo, shParent, shPropKey, shPropCount, eh, el, depth + 1, sb)
         }
       }
       sb.push.byte(93)
-      return sb.str()
+      return
     }
     if vHi == val.HI_OBJ || vHi == val.HI_ERROR {
-      if val.isRomHandle(vLo) || vLo >= NS_BASE { return "{}" }
-      sh = a.objShape[vLo]
-      cnt = a.shapes.getPropCount(sh)
-      sb = str.builder(cap: 32)
+      if val.isRomHandle(vLo) || vLo >= NS_BASE { sb.push("{}"); return }
+      sh = objShape[vLo]
+      cnt = shPropCount[sh]
       sb.push.byte(123)
       if cnt > 0 {
         ks = u32[cnt]
-        a.shapes.collectKeys(sh, ks)
-        off = a.objSlotsOff[vLo]
+        curSh = sh
+        idx = cnt - 1
+        while idx >= 0 && curSh > 1 {
+          ks[idx] = shPropKey[curSh]
+          curSh = shParent[curSh]
+          idx -= 1
+        }
+        off = objSlotsOff[vLo]
         first = true
         for i in 0..cnt {
-          vh = a.slotHi[off + i]
-          vl = a.slotLo[off + i]
-          if val.isUndefined(vh, vl) || val.isFn(vh) { continue }
+          vh = slotHi[off + i]
+          vl = slotLo[off + i]
+          if (vh == val.HI_PRIM && vl == val.PRIM_UNDEFINED) || vh == val.HI_CLOSURE || vh == val.HI_NATIVE || vh == val.HI_BOUND_FN { continue }
           if !first { sb.push.byte(44) }
           first = false
-          sb.push(jsonQuote(a.strToVerin(ks[i])))
+          kh = ks[i]
+          sb.push.byte(34)
+          if val.isRomHandle(kh) {
+            ri = val.handleIndex(kh)
+            ko = romOff[ri]; kl = romLen[ri]
+            for j in 0..kl {
+              c = romBytes[ko + j]
+              if c >= 32 && c != 34 && c != 92 { sb.push.byte(c) } else { jsonQuoteByteInto(sb, c) }
+            }
+          } else {
+            ko = strOff[kh]; kl = strLen[kh]
+            for j in 0..kl {
+              c = strBytes[ko + j]
+              if c >= 32 && c != 34 && c != 92 { sb.push.byte(c) } else { jsonQuoteByteInto(sb, c) }
+            }
+          }
+          sb.push.byte(34)
           sb.push.byte(58)
-          sb.push(jsJsonStringify(a, vh, vl, depth + 1))
+          jsJsonStringifyFast(romBytes, romOff, romLen, strBytes, strOff, strLen, strRopeL, strRopeR, arrOff, arrLen, arrElemHi, arrElemLo, objShape, objSlotsOff, slotHi, slotLo, shParent, shPropKey, shPropCount, vh, vl, depth + 1, sb)
         }
       }
       sb.push.byte(125)
-      return sb.str()
+      return
     }
-    return "null"
+    sb.push("null")
+  }
+
+  fn jsJsonStringify {
+    sb = str.builder(cap: 256)
+    jsJsonStringifyFast(a.romStrBytes, a.romStrOff, a.romStrLen, a.strBytes, a.strOff, a.strLen, a.strRopeL, a.strRopeR, a.arrOff, a.arrLen, a.arrElemHi, a.arrElemLo, a.objShape, a.objSlotsOff, a.slotHi, a.slotLo, a.shapes.parentShape, a.shapes.propKey, a.shapes.propCount, vHi, vLo, depth, sb)
+    return sb.str()
   }
 
   fn mkCompletedJson {

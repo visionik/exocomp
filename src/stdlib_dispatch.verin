@@ -334,13 +334,24 @@ impl {
   }
 
   fn lookupValueProp {
-    k = a.strToVerin(keyHandle)
+    // Zero-alloc fast paths for hot Map / Set methods (avoids strToVerin + str.builder on every .set/.get/.add!)
     if objHi == val.HI_MAP {
-      if k == "size" { return val.mkSmi(a.cols.mapSize[objLo]) }
-      if k == "set" { return val.mkNativeFn(builtins.NF_MAP_SET) }
-      if k == "get" { return val.mkNativeFn(builtins.NF_MAP_GET) }
-      if k == "has" { return val.mkNativeFn(builtins.NF_MAP_HAS) }
-      if k == "delete" { return val.mkNativeFn(builtins.NF_MAP_DELETE) }
+      kl = a.strLength(keyHandle)
+      if kl == 3 {
+        b0 = a.strByteAt(keyHandle, 0); b1 = a.strByteAt(keyHandle, 1); b2 = a.strByteAt(keyHandle, 2)
+        if b0 == 115 && b1 == 101 && b2 == 116 { return val.mkNativeFn(builtins.NF_MAP_SET) }
+        if b0 == 103 && b1 == 101 && b2 == 116 { return val.mkNativeFn(builtins.NF_MAP_GET) }
+        if b0 == 104 && b1 == 97 && b2 == 115 { return val.mkNativeFn(builtins.NF_MAP_HAS) }
+      } else if kl == 4 {
+        if a.strByteAt(keyHandle, 0) == 115 && a.strByteAt(keyHandle, 1) == 105 && a.strByteAt(keyHandle, 2) == 122 && a.strByteAt(keyHandle, 3) == 101 {
+          return val.mkSmi(a.cols.mapSize[objLo])
+        }
+      } else if kl == 6 {
+        if a.strByteAt(keyHandle, 0) == 100 && a.strByteAt(keyHandle, 1) == 101 && a.strByteAt(keyHandle, 2) == 108 && a.strByteAt(keyHandle, 3) == 101 && a.strByteAt(keyHandle, 4) == 116 && a.strByteAt(keyHandle, 5) == 101 {
+          return val.mkNativeFn(builtins.NF_MAP_DELETE)
+        }
+      }
+      k = a.strToVerin(keyHandle)
       if k == "clear" { return val.mkNativeFn(builtins.NF_MAP_CLEAR) }
       if k == "keys" { return val.mkNativeFn(builtins.NF_MAP_KEYS) }
       if k == "values" { return val.mkNativeFn(builtins.NF_MAP_VALUES) }
@@ -349,16 +360,28 @@ impl {
       return val.mkUndefined()
     }
     if objHi == val.HI_SET {
-      if k == "size" { return val.mkSmi(a.cols.setSize[objLo]) }
-      if k == "add" { return val.mkNativeFn(builtins.NF_SET_ADD) }
-      if k == "has" { return val.mkNativeFn(builtins.NF_SET_HAS) }
-      if k == "delete" { return val.mkNativeFn(builtins.NF_SET_DELETE) }
+      kl = a.strLength(keyHandle)
+      if kl == 3 {
+        b0 = a.strByteAt(keyHandle, 0); b1 = a.strByteAt(keyHandle, 1); b2 = a.strByteAt(keyHandle, 2)
+        if b0 == 97 && b1 == 100 && b2 == 100 { return val.mkNativeFn(builtins.NF_SET_ADD) }
+        if b0 == 104 && b1 == 97 && b2 == 115 { return val.mkNativeFn(builtins.NF_SET_HAS) }
+      } else if kl == 4 {
+        if a.strByteAt(keyHandle, 0) == 115 && a.strByteAt(keyHandle, 1) == 105 && a.strByteAt(keyHandle, 2) == 122 && a.strByteAt(keyHandle, 3) == 101 {
+          return val.mkSmi(a.cols.setSize[objLo])
+        }
+      } else if kl == 6 {
+        if a.strByteAt(keyHandle, 0) == 100 && a.strByteAt(keyHandle, 1) == 101 && a.strByteAt(keyHandle, 2) == 108 && a.strByteAt(keyHandle, 3) == 101 && a.strByteAt(keyHandle, 4) == 116 && a.strByteAt(keyHandle, 5) == 101 {
+          return val.mkNativeFn(builtins.NF_SET_DELETE)
+        }
+      }
+      k = a.strToVerin(keyHandle)
       if k == "clear" { return val.mkNativeFn(builtins.NF_SET_CLEAR) }
       if k == "keys" || k == "values" { return val.mkNativeFn(builtins.NF_SET_VALUES) }
       if k == "entries" { return val.mkNativeFn(builtins.NF_SET_ENTRIES) }
       if k == "forEach" { return val.mkNativeFn(builtins.NF_SET_FOR_EACH) }
       return val.mkUndefined()
     }
+    k = a.strToVerin(keyHandle)
     if objHi == val.HI_REGEX {
       if k == "test" { return val.mkNativeFn(builtins.NF_REGEXP_TEST) }
       if k == "exec" { return val.mkNativeFn(builtins.NF_REGEXP_EXEC) }
@@ -1220,6 +1243,7 @@ impl {
     if nfId == builtins.NF_MAP_SET {
       if thisHi != val.HI_MAP { return errRes(ERR_TYPE, "Map.set called on non-Map", 1) }
       kH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; kL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      if kH == val.HI_STR { kL = a.ensureInterned(kL) }
       vH = nArgs >= 2 ? argHi[argOff + 1] : val.HI_PRIM; vL = nArgs >= 2 ? argLo[argOff + 1] : val.PRIM_UNDEFINED
       cs = a.cols
       cs.mapSet(thisLo, kH, kL, vH, vL)
@@ -1229,16 +1253,19 @@ impl {
     if nfId == builtins.NF_MAP_GET {
       if thisHi != val.HI_MAP { return errRes(ERR_TYPE, "Map.get called on non-Map", 1) }
       kH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; kL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      if kH == val.HI_STR { kL = a.ensureInterned(kL) }
       return okRes(a.cols.mapGet(thisLo, kH, kL), 1)
     }
     if nfId == builtins.NF_MAP_HAS {
       if thisHi != val.HI_MAP { return errRes(ERR_TYPE, "Map.has called on non-Map", 1) }
       kH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; kL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      if kH == val.HI_STR { kL = a.ensureInterned(kL) }
       return okRes(val.mkBool(a.cols.mapHas(thisLo, kH, kL)), 1)
     }
     if nfId == builtins.NF_MAP_DELETE {
       if thisHi != val.HI_MAP { return errRes(ERR_TYPE, "Map.delete called on non-Map", 1) }
       kH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; kL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      if kH == val.HI_STR { kL = a.ensureInterned(kL) }
       cs = a.cols
       ok = cs.mapDelete(thisLo, kH, kL)
       a.cols = cs
@@ -1282,6 +1309,7 @@ impl {
     if nfId == builtins.NF_SET_ADD {
       if thisHi != val.HI_SET { return errRes(ERR_TYPE, "Set.add called on non-Set", 1) }
       vH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; vL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      if vH == val.HI_STR { vL = a.ensureInterned(vL) }
       cs = a.cols
       cs.setAdd(thisLo, vH, vL)
       a.cols = cs
@@ -1290,11 +1318,13 @@ impl {
     if nfId == builtins.NF_SET_HAS {
       if thisHi != val.HI_SET { return errRes(ERR_TYPE, "Set.has called on non-Set", 1) }
       vH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; vL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      if vH == val.HI_STR { vL = a.ensureInterned(vL) }
       return okRes(val.mkBool(a.cols.setHas(thisLo, vH, vL)), 1)
     }
     if nfId == builtins.NF_SET_DELETE {
       if thisHi != val.HI_SET { return errRes(ERR_TYPE, "Set.delete called on non-Set", 1) }
       vH = nArgs > 0 ? argHi[argOff] : val.HI_PRIM; vL = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
+      if vH == val.HI_STR { vL = a.ensureInterned(vL) }
       cs = a.cols
       ok = cs.setDelete(thisLo, vH, vL)
       a.cols = cs

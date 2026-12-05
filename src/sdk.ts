@@ -100,6 +100,19 @@ class NativeJitDaemon {
     });
   }
 
+  evalWithTools(code: string, toolResultsJson: string, opts: { fuel: number; maxMem: number }): Promise<ExocompEnvelope> {
+    const child = this.ensureStarted();
+    const cBuf = Buffer.from(code, "utf8");
+    const tBuf = Buffer.from(toolResultsJson, "utf8");
+    const hdr = `EVALT ${opts.fuel} ${opts.maxMem} ${cBuf.length} ${tBuf.length}\n`;
+    return new Promise((resolve, reject) => {
+      this.queue.push({ resolve, reject });
+      child.stdin!.write(hdr);
+      if (cBuf.length > 0) child.stdin!.write(cBuf);
+      if (tBuf.length > 0) child.stdin!.write(tBuf);
+    });
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -301,6 +314,8 @@ export interface ExocompSandbox {
   snapshot(code: string, results?: unknown[], opts?: EvalOptions): any;
   resume(snapshotHex: string, results?: unknown[], opts?: EvalOptions): any;
   runAgent(code: string, handlers: Record<string, ToolHandler>, opts?: AgentRunOptions): Promise<AgentRunResult>;
+  /** Run an async agent/tool script on the warm standalone `exocomp-native` daemon (falling back to `runAgent`). */
+  runAgentNative(code: string, handlers: Record<string, ToolHandler>, opts?: AgentRunOptions): Promise<AgentRunResult>;
   /** Compile strict TS/JS into a signed `EXOJ` native machine-code binary via the Pure-Verin JIT. */
   compileExoj(code: string, opts?: ExojCompileOptions): ExojCompileResult;
   /** Evaluate via standalone Pure-Verin native binary (`native/jit/exocomp-native`), falling back to `evalHybrid`. */
@@ -947,6 +962,57 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
       else tier0Evals += 1;
       cumulativeFuel += env.fuelUsed ?? 0;
       return env;
+    },
+
+    async runAgentNative(code: string, handlers: Record<string, ToolHandler>, opts?: AgentRunOptions): Promise<AgentRunResult> {
+      const nativeBin = process.env.EXOCOMP_NATIVE_BIN || resolve(SDK_ROOT, "native", "jit", "exocomp-native");
+      if (!existsSync(nativeBin)) {
+        return sandbox.runAgent(code, handlers, opts);
+      }
+      if (!nativeDaemon) {
+        nativeDaemon = new NativeJitDaemon(nativeBin);
+      }
+      const fuel = Math.max(1, Math.floor(opts?.fuel ?? Math.max(defaultFuel, 10_000_000)));
+      const maxMem = Math.max(4096, Math.floor(opts?.maxMem ?? Math.max(defaultMaxMem, 8 * 1024 * 1024)));
+      const maxRounds = opts?.maxRounds ?? 32;
+      const results: unknown[] = [];
+      let totalRunUs = 0;
+      let rounds = 0;
+      let toolCalls = 0;
+      for (; rounds < maxRounds; rounds++) {
+        const env = await nativeDaemon.evalWithTools(code, JSON.stringify(results), { fuel, maxMem });
+        totalRunUs += Number((env as any).runUs ?? 0);
+        if (env.status !== "suspended") {
+          return {
+            ...env,
+            rounds: rounds + 1,
+            toolCalls,
+            runUs: totalRunUs,
+          } as AgentRunResult;
+        }
+        const pending = (env.calls ?? []) as Array<{ id: number; name: string; args: unknown[] }>;
+        if (pending.length === 0) {
+          return { ...env, rounds: rounds + 1, toolCalls, runUs: totalRunUs } as AgentRunResult;
+        }
+        const batch = await Promise.all(
+          pending.map(async (call) => {
+            const fn = handlers[call.name];
+            if (!fn) return { ok: false, error: `Unknown tool: ${call.name}` };
+            try {
+              const v = await fn(...(call.args ?? []));
+              return { ok: true, value: v };
+            } catch (err: any) {
+              return { ok: false, error: String(err?.message ?? err) };
+            }
+          })
+        );
+        for (let i = 0; i < pending.length; i++) {
+          const b = batch[i];
+          results.push(b.ok ? { id: pending[i].id, ok: true, value: b.value } : { id: pending[i].id, ok: false, error: b.error });
+          toolCalls += 1;
+        }
+      }
+      return { status: "faulted", kind: "MaxRoundsExceeded", message: `Exceeded ${maxRounds} tool rounds`, rounds, toolCalls } as AgentRunResult;
     },
 
     createSession(sessionOpts?: ExocompSessionOptions): ExocompSession {

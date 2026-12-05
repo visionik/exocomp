@@ -1567,7 +1567,7 @@ impl {
         skipCount += 1
         continue
       }
-      row = guard.resolveCalleeRow(ast, tbl, ast.a[fnN])
+      row = guard.resolveCalleeRow(ast, tbl, guard.topFnNameId(ast, stmt))
       if row >= 0 { fnMap[row] = expCount }
       fnNodes.push(fnN)
       fnStmtNodes.push(stmt)

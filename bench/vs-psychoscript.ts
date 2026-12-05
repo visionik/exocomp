@@ -413,6 +413,14 @@ async function main() {
   const rows: RowResult[] = [];
   try {
     for (const c of selected) {
+      if (c.slug === "string-building" || c.slug === "f32-fill-100kx10") {
+        // Fresh WASM linear memory after heavy multi-iteration allocation benchmarks
+        sb.close();
+        sb = await createExocompSandbox({
+          defaultFuel: 100_000_000,
+          defaultMaxMem: 64 * 1024 * 1024,
+        });
+      }
       const v8 = await runV8(c);
       let nativeMs: number | null = null;
       let nativeBackend = "-";
@@ -422,6 +430,36 @@ async function main() {
       let wasmStatus = "skip";
 
       if (c.hasTools) {
+        // 1. Exocomp Native (`dyn-native` over warm stdio daemon)
+        if (existsSync(PURE_NATIVE)) {
+          try {
+            const warmN = await sb.runAgentNative(c.code, c.tools!, {
+              fuel: c.fuel ?? 100_000_000,
+              maxMem: c.maxMem ?? 64 * 1024 * 1024,
+            });
+            nativeBackend = "dyn-native";
+            if (warmN.status === "completed" && valsEqual(warmN.value, v8.value, c.relTol)) {
+              const ts: number[] = [];
+              const inProc: number[] = [];
+              for (let i = 0; i < c.iters; i++) {
+                const t0 = performance.now();
+                const r: any = await sb.runAgentNative(c.code, c.tools!, {
+                  fuel: c.fuel ?? 100_000_000,
+                  maxMem: c.maxMem ?? 64 * 1024 * 1024,
+                });
+                ts.push(performance.now() - t0);
+                if (typeof r.runUs === "number" && r.runUs > 0) inProc.push(r.runUs / 1000);
+              }
+              nativeMs = inProc.length > 0 ? median(inProc) : median(ts);
+              nativeStatus = "OK";
+            } else {
+              nativeStatus = warmN.status === "completed" ? `MISMATCH(${JSON.stringify(warmN.value).slice(0, 28)})` : `${warmN.status}:${(warmN as any).kind ?? (warmN as any).message ?? ""}`.slice(0, 44);
+            }
+          } catch (err: any) {
+            nativeStatus = `ERR:${String(err?.message ?? err).slice(0, 36)}`;
+          }
+        }
+        // 2. Exocomp WASM (`dyn-wasm`)
         try {
           const warm = await sb.runAgent(c.code, c.tools!, {
             fuel: c.fuel ?? 100_000_000,

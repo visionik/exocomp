@@ -253,12 +253,14 @@ impl {
     wSection(out, SEC2_META, sMeta)
 
     // Section 11: ISOLATE STRINGS (0 ROM bytes!)
-    sStr = u8[](cap: 32 + a.strBytes.len + a.strCount * 12)
-    wU32(sStr, a.strCount)
-    wU32Arr(sStr, a.strOff, a.strCount)
-    wU32Arr(sStr, a.strLen, a.strCount)
-    wU32Arr(sStr, a.strHash, a.strCount)
-    wU8Arr(sStr, a.strBytes, a.strBytes.len)
+    arFlat = a
+    arFlat.flattenAllRopes()
+    sStr = u8[](cap: 32 + arFlat.strBytes.len + arFlat.strCount * 12)
+    wU32(sStr, arFlat.strCount)
+    wU32Arr(sStr, arFlat.strOff, arFlat.strCount)
+    wU32Arr(sStr, arFlat.strLen, arFlat.strCount)
+    wU32Arr(sStr, arFlat.strHash, arFlat.strCount)
+    wU8Arr(sStr, arFlat.strBytes, arFlat.strBytes.len)
     wSection(out, SEC2_STRINGS, sStr)
 
     // Section 12: SHAPES & ICs
@@ -602,6 +604,12 @@ impl {
         a.strLen = rU32Arr(buf, cur)
         a.strHash = rU32Arr(buf, cur)
         a.strBytes = rU8Arr(buf, cur)
+        a.strRopeL = u32[a.strCount]
+        a.strRopeR = u32[a.strCount]
+        for ri in 0..a.strCount {
+          a.strRopeL[ri] = arena.NULL_HANDLE
+          a.strRopeR[ri] = arena.NULL_HANDLE
+        }
         if cur[2] != 0 || a.strOff.len != a.strCount || a.strLen.len != a.strCount || a.strHash.len != a.strCount {
           return failRestore("Malformed STRINGS slab")
         }
