@@ -26,6 +26,7 @@ interface {
   const STATUS_SUSPENDED: int = 1
   const STATUS_FAULTED: int = 2
   const STATUS_REJECTED: int = 3
+  const STATUS_YIELDED: int = 4
 
   struct ExecOutcome {
     status: int
@@ -42,8 +43,14 @@ interface {
   fn executeWithTools(mod: bytecode.BytecodeModule, var a: arena.Arena, fuelLimit: int, toolResultsJson: str): str
   /// Execute a specific entry function ID (used by stateful REPL sessions) and return structured outcome.
   fn executeEntry(mod: bytecode.BytecodeModule, var a: arena.Arena, entryFnId: int, fuelLimit: int, toolResultsJson: str): ExecOutcome
+  /// Execute a specific entry function ID with optional cooperative fuel-slice preemption (`sliceFuel > 0`).
+  fn executeEntrySlice(mod: bytecode.BytecodeModule, var a: arena.Arena, entryFnId: int, fuelLimit: int, sliceFuel: int, toolResultsJson: str): ExecOutcome
   /// Directly invoke a persisted closure in `mod` with `this` and JSON array `argsJson` (zero re-parsing).
   fn callSessionFn(mod: bytecode.BytecodeModule, var a: arena.Arena, fnHi: int, fnLo: int, thisHi: int, thisLo: int, argsJson: str, fuelLimit: int, toolResultsJson: str): ExecOutcome
+  /// Directly invoke a persisted closure with optional cooperative fuel-slice preemption (`sliceFuel > 0`).
+  fn callSessionFnSlice(mod: bytecode.BytecodeModule, var a: arena.Arena, fnHi: int, fnLo: int, thisHi: int, thisLo: int, argsJson: str, fuelLimit: int, sliceFuel: int, toolResultsJson: str): ExecOutcome
+  /// Resume a cooperatively yielded (`STATUS_YIELDED`) or tool-suspended (`STATUS_SUSPENDED`) execution with zero replay.
+  fn resumeExecution(mod: bytecode.BytecodeModule, var a: arena.Arena, toolResultsJson: str, fuelLimit: int, sliceFuel: int): ExecOutcome
 }
 
 impl {
@@ -1929,18 +1936,124 @@ impl {
     return nfId
   }
 
+  fn saveVmStateToArena(
+    var a: arena.Arena, activeKind: int, reasonKind: int, hasAsyncOrGen: bool,
+    fp: int, sp: int, remFuel: int, initFuel: int, entryFnId: int,
+    rootDone: bool, rootHi: int, rootLo: int, iterCount: int,
+    regsHi: u32[], regsLo: u32[],
+    frFn: u32[], frClos: u32[], frBase: u32[], frPc: u32[],
+    frRetReg: u32[], frIsCtor: u8[], frCtorObj: u32[],
+    frPromId: i32[], frGenId: i32[],
+    frCbKind: u8[], frCbArr: u32[], frCbIdx: u32[], frCbLen: u32[],
+    frCbFnHi: u32[], frCbFnLo: u32[], frCbRes: u32[],
+    frCbAccHi: u32[], frCbAccLo: u32[], frSortJ: u32[],
+    iterArr: u32[], iterPos: u32[], iterIsGen: u8[]
+  ) {
+    a.vmActive = activeKind
+    a.vmYieldReason = reasonKind
+    a.vmFp = fp
+    a.vmSp = sp
+    a.vmRemainingFuel = remFuel
+    a.vmInitialFuel = initFuel
+    a.vmEntryFnId = entryFnId
+    a.vmRootDone = rootDone ? 1 : 0
+    a.vmRootHi = rootHi
+    a.vmRootLo = rootLo
+    a.vmIterCount = iterCount
+
+    rHi = u32[sp]
+    rLo = u32[sp]
+    for i in 0..sp {
+      rHi[i] = regsHi[i]
+      rLo[i] = regsLo[i]
+    }
+    a.vmRegsHi = rHi
+    a.vmRegsLo = rLo
+
+    fCnt = fp >= 0 ? (fp + 1) : 0
+    sFn = u32[fCnt]; sClos = u32[fCnt]; sBase = u32[fCnt]; sPc = u32[fCnt]
+    sRet = u32[fCnt]; sIsC = u8[fCnt]; sCtor = u32[fCnt]
+    sProm = i32[fCnt]; sGen = i32[fCnt]
+    sCbK = u8[fCnt]; sCbA = u32[fCnt]; sCbI = u32[fCnt]; sCbL = u32[fCnt]
+    sCbFH = u32[fCnt]; sCbFL = u32[fCnt]; sCbR = u32[fCnt]
+    sCbAH = u32[fCnt]; sCbAL = u32[fCnt]; sSJ = u32[fCnt]
+    for fi in 0..fCnt {
+      sFn[fi] = frFn[fi]; sClos[fi] = frClos[fi]; sBase[fi] = frBase[fi]; sPc[fi] = frPc[fi]
+      sRet[fi] = frRetReg[fi]; sIsC[fi] = frIsCtor[fi]; sCtor[fi] = frCtorObj[fi]
+      sProm[fi] = hasAsyncOrGen ? frPromId[fi] : -1; sGen[fi] = hasAsyncOrGen ? frGenId[fi] : -1
+      sCbK[fi] = frCbKind[fi]; sCbA[fi] = frCbArr[fi]; sCbI[fi] = frCbIdx[fi]; sCbL[fi] = frCbLen[fi]
+      sCbFH[fi] = frCbFnHi[fi]; sCbFL[fi] = frCbFnLo[fi]; sCbR[fi] = frCbRes[fi]
+      sCbAH[fi] = frCbAccHi[fi]; sCbAL[fi] = frCbAccLo[fi]; sSJ[fi] = frSortJ[fi]
+    }
+    a.vmFrFn = sFn; a.vmFrClos = sClos; a.vmFrBase = sBase; a.vmFrPc = sPc
+    a.vmFrRetReg = sRet; a.vmFrIsCtor = sIsC; a.vmFrCtorObj = sCtor
+    a.vmFrPromId = sProm; a.vmFrGenId = sGen
+    a.vmFrCbKind = sCbK; a.vmFrCbArr = sCbA; a.vmFrCbIdx = sCbI; a.vmFrCbLen = sCbL
+    a.vmFrCbFnHi = sCbFH; a.vmFrCbFnLo = sCbFL; a.vmFrCbRes = sCbR
+    a.vmFrCbAccHi = sCbAH; a.vmFrCbAccLo = sCbAL; a.vmFrSortJ = sSJ
+
+    sIA = u32[iterCount]; sIP = u32[iterCount]; sIG = u8[iterCount]
+    for ii in 0..iterCount {
+      sIA[ii] = iterArr[ii]; sIP[ii] = iterPos[ii]; sIG[ii] = iterIsGen[ii]
+    }
+    a.vmIterArr = sIA; a.vmIterPos = sIP; a.vmIterIsGen = sIG
+  }
+
+  fn applyPendingToolResults(var a: arena.Arena, toolResultsJson: str) {
+    if toolResultsJson.len == 0 { return }
+    tb = bytes(toolResultsJson)
+    tst = i32[2]
+    tst[0] = 0; tst[1] = 0
+    trv = jsonParseVal(a, toolResultsJson, tb, tst, 0)
+    if tst[1] != 0 || trv.hi != val.HI_ARR { return }
+    resArr = trv.lo
+    nRes = a.arrLength(resArr)
+    if nRes == 0 { return }
+    idKh = a.internStr("id")
+    okKh = a.internStr("ok")
+    valKh = a.internStr("value")
+    errKh = a.internStr("error")
+    for ri in 0..nRes {
+      el = a.getArrElem(resArr, ri)
+      if el.hi == val.HI_OBJ {
+        idV = a.getObjPropByKey(el.lo, idKh)
+        if val.isNum(idV.hi) {
+          cid = int(val.toFloat(idV.hi, idV.lo))
+          if cid >= 0 && cid < a.toolCount && a.toolResolved[cid] == 0 {
+            a.toolResolved[cid] = 1
+            pid = a.toolPromId[cid]
+            okV = a.getObjPropByKey(el.lo, okKh)
+            if builtins.valToBool(a, okV.hi, okV.lo) {
+              vv = a.getObjPropByKey(el.lo, valKh)
+              a.settlePromise(pid, arena.PROM_FULFILLED, vv.hi, vv.lo)
+            } else {
+              ev = a.getObjPropByKey(el.lo, errKh)
+              errMsg = val.isUndefined(ev.hi, ev.lo) ? "Host tool error" : builtins.valToStr(a, ev.hi, ev.lo)
+              errO = mkErrorObj(a, arena.ROM_STR_ERROR, errMsg)
+              a.settlePromise(pid, arena.PROM_REJECTED, errO.hi, errO.lo)
+            }
+          }
+        }
+      }
+    }
+  }
+
   fn execute {
     return executeWithTools(mod, a, fuelLimit, "")
   }
 
   fn executeWithTools {
     outVal = u32[4]
-    return executeCore(mod, a, 0, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, toolResultsJson, outVal)
+    return executeCore(mod, a, 0, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, 0, toolResultsJson, false, outVal)
   }
 
   fn executeEntry {
+    return executeEntrySlice(mod, a, entryFnId, fuelLimit, 0, toolResultsJson)
+  }
+
+  fn executeEntrySlice {
     outVal = u32[4]
-    js = executeCore(mod, a, entryFnId, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, toolResultsJson, outVal)
+    js = executeCore(mod, a, entryFnId, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, sliceFuel, toolResultsJson, false, outVal)
     return ExecOutcome {
       status: outVal[0],
       retHi: outVal[1],
@@ -1951,6 +2064,10 @@ impl {
   }
 
   fn callSessionFn {
+    return callSessionFnSlice(mod, a, fnHi, fnLo, thisHi, thisLo, argsJson, fuelLimit, 0, toolResultsJson)
+  }
+
+  fn callSessionFnSlice {
     outVal = u32[4]
     if fnHi != val.HI_CLOSURE || fnLo >= a.closCount {
       js = builtins.mkFaultedJson("TypeError", "Session target is not a function", 1, 0)
@@ -1967,7 +2084,26 @@ impl {
       }
     }
     targetFnId = a.closFnId[fnLo]
-    js = executeCore(mod, a, targetFnId, fnLo, thisHi, thisLo, argsArr, fuelLimit, toolResultsJson, outVal)
+    js = executeCore(mod, a, targetFnId, fnLo, thisHi, thisLo, argsArr, fuelLimit, sliceFuel, toolResultsJson, false, outVal)
+    return ExecOutcome {
+      status: outVal[0],
+      retHi: outVal[1],
+      retLo: outVal[2],
+      fuelUsed: outVal[3],
+      json: js,
+    }
+  }
+
+  fn resumeExecution {
+    outVal = u32[4]
+    if a.vmActive != 1 && a.vmActive != 2 {
+      js = builtins.mkFaultedJson("ResumeError", "Session is not yielded or suspended", 1, 0)
+      return ExecOutcome { status: STATUS_FAULTED, retHi: val.HI_PRIM, retLo: val.PRIM_UNDEFINED, fuelUsed: 0, json: js }
+    }
+    if toolResultsJson.len > 0 {
+      applyPendingToolResults(a, toolResultsJson)
+    }
+    js = executeCore(mod, a, a.vmEntryFnId, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, sliceFuel, "", true, outVal)
     return ExecOutcome {
       status: outVal[0],
       retHi: outVal[1],
@@ -1986,7 +2122,9 @@ impl {
     initThisLo: int,
     initArgsArr: int,
     fuelLimit: int,
+    sliceFuel: int,
     toolResultsJson: str,
+    resuming: bool,
     outVal: u32[]
   ): str {
     outVal[0] = STATUS_FAULTED
@@ -2113,28 +2251,82 @@ impl {
     asciiStrCache = i32[128]
     for aci in 0..128 { asciiStrCache[aci] = -1 }
 
-    // Initialize top-level script or session call frame (entryFnId)
-    rootClos = initClosId != arena.NULL_HANDLE ? initClosId : a.allocClosure(entryFnId, 0)
-    if rootClos == arena.NULL_HANDLE || a.oom {
-      return builtins.mkFaultedJson("OutOfMemory", "Isolate memory limit exceeded", 1, 0)
-    }
-
+    // Initialize top-level script/session frame OR restore saved mid-flight call stack (zero replay!)
     fp = 0
-    frFn[0] = entryFnId
-    frClos[0] = rootClos
-    frBase[0] = 0
-    frPc[0] = 0
-    frRetReg[0] = 0
-    frIsCtor[0] = 0
-    frCtorObj[0] = arena.NULL_HANDLE
-    frCbKind[0] = CB_NONE
-
-    sp = mod.fnNumRegs[entryFnId]
+    sp = 0
     initialFuel = fuelLimit > 0 ? fuelLimit : 100000
     fuel = initialFuel
+    if resuming {
+      fp = a.vmFp
+      sp = a.vmSp
+      iterCount = a.vmIterCount
+      rootDone = a.vmRootDone == 1
+      rootHi = a.vmRootHi
+      rootLo = a.vmRootLo
+      if fuelLimit > 0 {
+        fuel = fuelLimit
+        initialFuel = fuelLimit
+      } else {
+        fuel = a.vmRemainingFuel
+        initialFuel = a.vmInitialFuel > 0 ? a.vmInitialFuel : (fuel > 0 ? fuel : 100000)
+      }
+      for ri in 0..sp {
+        regsHi[ri] = a.vmRegsHi[ri]
+        regsLo[ri] = a.vmRegsLo[ri]
+      }
+      fCnt = fp >= 0 ? (fp + 1) : 0
+      for fi in 0..fCnt {
+        frFn[fi] = a.vmFrFn[fi]
+        frClos[fi] = a.vmFrClos[fi]
+        frBase[fi] = a.vmFrBase[fi]
+        frPc[fi] = a.vmFrPc[fi]
+        frRetReg[fi] = a.vmFrRetReg[fi]
+        frIsCtor[fi] = a.vmFrIsCtor[fi]
+        frCtorObj[fi] = a.vmFrCtorObj[fi]
+        frPromId[fi] = a.vmFrPromId[fi]
+        frGenId[fi] = a.vmFrGenId[fi]
+        frCbKind[fi] = a.vmFrCbKind[fi]
+        frCbArr[fi] = a.vmFrCbArr[fi]
+        frCbIdx[fi] = a.vmFrCbIdx[fi]
+        frCbLen[fi] = a.vmFrCbLen[fi]
+        frCbFnHi[fi] = a.vmFrCbFnHi[fi]
+        frCbFnLo[fi] = a.vmFrCbFnLo[fi]
+        frCbRes[fi] = a.vmFrCbRes[fi]
+        frCbAccHi[fi] = a.vmFrCbAccHi[fi]
+        frCbAccLo[fi] = a.vmFrCbAccLo[fi]
+        frSortJ[fi] = a.vmFrSortJ[fi]
+      }
+      for ii in 0..iterCount {
+        iterArr[ii] = a.vmIterArr[ii]
+        iterPos[ii] = a.vmIterPos[ii]
+        iterIsGen[ii] = a.vmIterIsGen[ii]
+      }
+      a.clearVmState()
+      if fuel <= 0 {
+        return builtins.mkFaultedJson("OutOfFuel", "Execution fuel budget exhausted", 1, initialFuel)
+      }
+    } else {
+      a.clearVmState()
+      rootClos = initClosId != arena.NULL_HANDLE ? initClosId : a.allocClosure(entryFnId, 0)
+      if rootClos == arena.NULL_HANDLE || a.oom {
+        return builtins.mkFaultedJson("OutOfMemory", "Isolate memory limit exceeded", 1, 0)
+      }
+      fp = 0
+      frFn[0] = entryFnId
+      frClos[0] = rootClos
+      frBase[0] = 0
+      frPc[0] = 0
+      frRetReg[0] = 0
+      frIsCtor[0] = 0
+      frCtorObj[0] = arena.NULL_HANDLE
+      frCbKind[0] = CB_NONE
+      sp = mod.fnNumRegs[entryFnId]
+    }
+    sliceStartFuel = fuel
+    sliceEndFuel = (sliceFuel > 0 && fuel - sliceFuel > 0) ? (fuel - sliceFuel) : -1
 
     // Cached active frame scalars (reloaded only when fp changes or a frame pops)
-    cachedFp = 0
+    cachedFp = resuming ? -1 : 0
     fid = entryFnId
     base = 0
     cOff = mod.fnCodeOff[entryFnId]
@@ -2314,9 +2506,10 @@ impl {
           if a.toolResolved[ti] == 0 { hasPendingTool = true; break }
         }
         if hasPendingTool {
+          saveVmStateToArena(a, 2, 2, hasAsyncOrGen, -1, 0, fuel, initialFuel, entryFnId, rootDone, rootHi, rootLo, iterCount, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCtorObj, frPromId, frGenId, frCbKind, frCbArr, frCbIdx, frCbLen, frCbFnHi, frCbFnLo, frCbRes, frCbAccHi, frCbAccLo, frSortJ, iterArr, iterPos, iterIsGen)
           outVal[0] = STATUS_SUSPENDED
-          outVal[3] = initialFuel - fuel
-          return builtins.mkSuspendedJson(a, initialFuel - fuel, a.memPeak)
+          outVal[3] = sliceStartFuel - fuel
+          return builtins.mkSuspendedJson(a, sliceStartFuel - fuel, a.memPeak)
         }
         // Unwrap settled top-level Promise if returned directly
         if rootHi == val.HI_PROMISE && rootLo < a.promCount {
@@ -2324,12 +2517,12 @@ impl {
             outVal[0] = STATUS_COMPLETED
             outVal[1] = a.promValHi[rootLo]
             outVal[2] = a.promValLo[rootLo]
-            outVal[3] = initialFuel - fuel
+            outVal[3] = sliceStartFuel - fuel
             return builtins.mkCompletedJson(a, a.promValHi[rootLo], a.promValLo[rootLo], initialFuel - fuel, a.memPeak)
           }
           if a.promState[rootLo] == arena.PROM_REJECTED {
             outVal[0] = STATUS_FAULTED
-            outVal[3] = initialFuel - fuel
+            outVal[3] = sliceStartFuel - fuel
             msg = builtins.valToStr(a, a.promValHi[rootLo], a.promValLo[rootLo])
             return builtins.mkFaultedJson("UncaughtException", msg, 1, initialFuel - fuel)
           }
@@ -2337,7 +2530,7 @@ impl {
         outVal[0] = STATUS_COMPLETED
         outVal[1] = rootHi
         outVal[2] = rootLo
-        outVal[3] = initialFuel - fuel
+        outVal[3] = sliceStartFuel - fuel
         return builtins.mkCompletedJson(a, rootHi, rootLo, initialFuel - fuel, a.memPeak)
       }
 
@@ -2355,6 +2548,14 @@ impl {
         cOff = mod.fnCodeOff[fid]
       }
       pc = frPc[fp]
+
+      // Cooperative mid-loop fuel-slice yield (before executing instruction at pc)
+      if sliceEndFuel >= 0 && fuel <= sliceEndFuel {
+        saveVmStateToArena(a, 1, 1, hasAsyncOrGen, fp, sp, fuel, initialFuel, entryFnId, rootDone, rootHi, rootLo, iterCount, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCtorObj, frPromId, frGenId, frCbKind, frCbArr, frCbIdx, frCbLen, frCbFnHi, frCbFnLo, frCbRes, frCbAccHi, frCbAccLo, frSortJ, iterArr, iterPos, iterIsGen)
+        outVal[0] = STATUS_YIELDED
+        outVal[3] = sliceStartFuel - fuel
+        return builtins.mkYieldedJson("slice", sliceStartFuel - fuel, fuel, a.memPeak)
+      }
 
       // Fuel check (SPEC Section 6.2)
       fuel -= 1
@@ -3960,7 +4161,7 @@ impl {
               outVal[0] = STATUS_COMPLETED
               outVal[1] = retHi
               outVal[2] = retLo
-              outVal[3] = initialFuel - fuel
+              outVal[3] = sliceStartFuel - fuel
               return builtins.mkCompletedJson(a, retHi, retLo, initialFuel - fuel, a.memPeak)
             }
             if frFn[0] == entryFnId {
@@ -4418,7 +4619,7 @@ impl {
     outVal[0] = STATUS_COMPLETED
     outVal[1] = val.HI_PRIM
     outVal[2] = val.PRIM_UNDEFINED
-    outVal[3] = initialFuel - fuel
+    outVal[3] = sliceStartFuel - fuel
     return builtins.mkCompletedJson(a, val.HI_PRIM, val.PRIM_UNDEFINED, initialFuel - fuel, a.memPeak)
   }
 }

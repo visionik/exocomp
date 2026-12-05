@@ -282,6 +282,43 @@ interface {
     // Persistent globalThis / REPL session environment object (NULL_HANDLE until allocated)
     globalObj: int
 
+    // Active VM mid-flight call-stack & cooperative yield/suspension slab (idle when vmActive == 0)
+    vmActive: int        // 0 = idle, 1 = yielded (slice preemption), 2 = suspended (pending tools)
+    vmYieldReason: int   // 0 = none, 1 = slice, 2 = await_tool, 3 = sync_tool
+    vmFp: int
+    vmSp: int
+    vmRemainingFuel: int
+    vmInitialFuel: int
+    vmEntryFnId: int
+    vmRootDone: int
+    vmRootHi: int
+    vmRootLo: int
+    vmIterCount: int
+    vmRegsHi: u32[]
+    vmRegsLo: u32[]
+    vmFrFn: u32[]
+    vmFrClos: u32[]
+    vmFrBase: u32[]
+    vmFrPc: u32[]
+    vmFrRetReg: u32[]
+    vmFrIsCtor: u8[]
+    vmFrCtorObj: u32[]
+    vmFrPromId: i32[]
+    vmFrGenId: i32[]
+    vmFrCbKind: u8[]
+    vmFrCbArr: u32[]
+    vmFrCbIdx: u32[]
+    vmFrCbLen: u32[]
+    vmFrCbFnHi: u32[]
+    vmFrCbFnLo: u32[]
+    vmFrCbRes: u32[]
+    vmFrCbAccHi: u32[]
+    vmFrCbAccLo: u32[]
+    vmFrSortJ: u32[]
+    vmIterArr: u32[]
+    vmIterPos: u32[]
+    vmIterIsGen: u8[]
+
     invariant self.memBytes >= 0
     invariant self.maxMemoryBytes > 0
     invariant self.objCount >= 0
@@ -296,6 +333,12 @@ interface {
 
     /// Rebuild open-addressed string intern buckets from ROM + restored isolate strings.
     fn rebuildInternIndex(var self)
+
+    /// Reset active VM mid-flight call-stack slab back to idle state.
+    fn clearVmState(var self)
+
+    /// Trace all live VM call-stack, callback, iterator, and async-frame roots into the GC worklist.
+    fn gcMarkVmRoots(var self)
 
     /// Debit `bytes` against `maxMemoryBytes`; returns false and sets `self.oom = true` on overflow.
     fn chargeMem(var self, bytes: int): bool
@@ -661,6 +704,41 @@ impl {
       gcWorkHi: u32[](cap: 0),
       gcWorkLo: u32[](cap: 0),
       globalObj: NULL_HANDLE,
+      vmActive: 0,
+      vmYieldReason: 0,
+      vmFp: -1,
+      vmSp: 0,
+      vmRemainingFuel: 0,
+      vmInitialFuel: 0,
+      vmEntryFnId: 0,
+      vmRootDone: 0,
+      vmRootHi: val.HI_PRIM,
+      vmRootLo: val.PRIM_UNDEFINED,
+      vmIterCount: 0,
+      vmRegsHi: u32[](cap: 0),
+      vmRegsLo: u32[](cap: 0),
+      vmFrFn: u32[](cap: 0),
+      vmFrClos: u32[](cap: 0),
+      vmFrBase: u32[](cap: 0),
+      vmFrPc: u32[](cap: 0),
+      vmFrRetReg: u32[](cap: 0),
+      vmFrIsCtor: u8[](cap: 0),
+      vmFrCtorObj: u32[](cap: 0),
+      vmFrPromId: i32[](cap: 0),
+      vmFrGenId: i32[](cap: 0),
+      vmFrCbKind: u8[](cap: 0),
+      vmFrCbArr: u32[](cap: 0),
+      vmFrCbIdx: u32[](cap: 0),
+      vmFrCbLen: u32[](cap: 0),
+      vmFrCbFnHi: u32[](cap: 0),
+      vmFrCbFnLo: u32[](cap: 0),
+      vmFrCbRes: u32[](cap: 0),
+      vmFrCbAccHi: u32[](cap: 0),
+      vmFrCbAccLo: u32[](cap: 0),
+      vmFrSortJ: u32[](cap: 0),
+      vmIterArr: u32[](cap: 0),
+      vmIterPos: u32[](cap: 0),
+      vmIterIsGen: u8[](cap: 0),
     }
 
     // Populate frozen ROM string table (indices must match ROM_STR_* constants!)
@@ -1921,7 +1999,101 @@ impl {
     self.gcWorkLo.push(vLo)
   }
 
+  fn Arena.clearVmState {
+    self.vmActive = 0
+    self.vmYieldReason = 0
+    self.vmFp = -1
+    self.vmSp = 0
+    self.vmRemainingFuel = 0
+    self.vmInitialFuel = 0
+    self.vmEntryFnId = 0
+    self.vmRootDone = 0
+    self.vmRootHi = val.HI_PRIM
+    self.vmRootLo = val.PRIM_UNDEFINED
+    self.vmIterCount = 0
+    self.vmRegsHi = u32[](cap: 0)
+    self.vmRegsLo = u32[](cap: 0)
+    self.vmFrFn = u32[](cap: 0)
+    self.vmFrClos = u32[](cap: 0)
+    self.vmFrBase = u32[](cap: 0)
+    self.vmFrPc = u32[](cap: 0)
+    self.vmFrRetReg = u32[](cap: 0)
+    self.vmFrIsCtor = u8[](cap: 0)
+    self.vmFrCtorObj = u32[](cap: 0)
+    self.vmFrPromId = i32[](cap: 0)
+    self.vmFrGenId = i32[](cap: 0)
+    self.vmFrCbKind = u8[](cap: 0)
+    self.vmFrCbArr = u32[](cap: 0)
+    self.vmFrCbIdx = u32[](cap: 0)
+    self.vmFrCbLen = u32[](cap: 0)
+    self.vmFrCbFnHi = u32[](cap: 0)
+    self.vmFrCbFnLo = u32[](cap: 0)
+    self.vmFrCbRes = u32[](cap: 0)
+    self.vmFrCbAccHi = u32[](cap: 0)
+    self.vmFrCbAccLo = u32[](cap: 0)
+    self.vmFrSortJ = u32[](cap: 0)
+    self.vmIterArr = u32[](cap: 0)
+    self.vmIterPos = u32[](cap: 0)
+    self.vmIterIsGen = u8[](cap: 0)
+  }
+
+  fn Arena.gcMarkVmRoots {
+    if self.globalObj != NULL_HANDLE {
+      self.gcMarkRoot(val.HI_OBJ, self.globalObj)
+    }
+    if self.vmActive != 0 {
+      self.gcMarkRoot(self.vmRootHi, self.vmRootLo)
+      rCnt = self.vmSp < self.vmRegsHi.len ? self.vmSp : self.vmRegsHi.len
+      for i in 0..rCnt {
+        self.gcMarkRoot(self.vmRegsHi[i], self.vmRegsLo[i])
+      }
+      fCnt = self.vmFp + 1
+      if fCnt > self.vmFrClos.len { fCnt = self.vmFrClos.len }
+      for fi in 0..fCnt {
+        if self.vmFrCbKind[fi] == 0 {
+          if self.vmFrClos[fi] != NULL_HANDLE { self.gcMarkRoot(val.HI_CLOSURE, self.vmFrClos[fi]) }
+          if self.vmFrIsCtor[fi] != 0 && self.vmFrCtorObj[fi] != NULL_HANDLE { self.gcMarkRoot(val.HI_OBJ, self.vmFrCtorObj[fi]) }
+        } else {
+          if self.vmFrCbArr[fi] != NULL_HANDLE && self.vmFrCbArr[fi] < self.arrCount { self.gcMarkRoot(val.HI_ARR, self.vmFrCbArr[fi]) }
+          if self.vmFrCbRes[fi] != NULL_HANDLE && self.vmFrCbRes[fi] < self.arrCount { self.gcMarkRoot(val.HI_ARR, self.vmFrCbRes[fi]) }
+          self.gcMarkRoot(self.vmFrCbFnHi[fi], self.vmFrCbFnLo[fi])
+          self.gcMarkRoot(self.vmFrCbAccHi[fi], self.vmFrCbAccLo[fi])
+        }
+      }
+      itCnt = self.vmIterCount < self.vmIterArr.len ? self.vmIterCount : self.vmIterArr.len
+      for ii in 0..itCnt {
+        if self.vmIterIsGen[ii] == 0 && self.vmIterArr[ii] < self.arrCount {
+          self.gcMarkRoot(val.HI_ARR, self.vmIterArr[ii])
+        }
+      }
+    }
+    // Also mark live AsyncFrame / Generator / Promise / Reaction roots
+    for fi in 0..self.frameCount {
+      if self.frameDone[fi] == 0 {
+        if self.frameClosId[fi] != NULL_HANDLE { self.gcMarkRoot(val.HI_CLOSURE, self.frameClosId[fi]) }
+        self.gcMarkRoot(self.frameThisHi[fi], self.frameThisLo[fi])
+        off = self.frameRegOff[fi]
+        rc = self.frameRegCount[fi]
+        for ri in 0..rc {
+          if off + ri < self.frameRegsHi.len {
+            self.gcMarkRoot(self.frameRegsHi[off + ri], self.frameRegsLo[off + ri])
+          }
+        }
+      }
+    }
+    for pi in 0..self.promCount {
+      self.gcMarkRoot(self.promValHi[pi], self.promValLo[pi])
+    }
+    for ri in 0..self.reactCount {
+      if self.reactFired[ri] == 0 {
+        self.gcMarkRoot(self.reactOnFulHi[ri], self.reactOnFulLo[ri])
+        self.gcMarkRoot(self.reactOnRejHi[ri], self.reactOnRejLo[ri])
+      }
+    }
+  }
+
   fn Arena.gcDrainWorklist {
+    self.gcMarkVmRoots()
     wIdx = 0
     while wIdx < self.gcWorkHi.len {
       vHi = self.gcWorkHi[wIdx]

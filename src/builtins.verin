@@ -361,6 +361,7 @@ interface {
   pure fn mkRejectedJson(kind: str, msg: str, lineNo: int, colNo: int): str
   /// Build SPEC Section 5.3.2 Suspended JSON envelope with pending batched host tool calls.
   pure fn mkSuspendedJson(a: arena.Arena, fuelUsed: int, memPeak: int): str
+  pure fn mkYieldedJson(reason: str, fuelUsed: int, remainingFuel: int, memPeak: int): str
 }
 
 impl {
@@ -1441,6 +1442,20 @@ impl {
     }
     sb.push("],\"fuelUsed\":")
     appendIntDigits(sb, fuelUsed)
+    sb.push(",\"memBytes\":")
+    appendIntDigits(sb, memPeak)
+    sb.push("}")
+    return sb.str()
+  }
+
+  fn mkYieldedJson {
+    sb = str.builder(cap: 96)
+    sb.push("{\"status\":\"yielded\",\"reason\":")
+    sb.push(jsonQuote(reason))
+    sb.push(",\"fuelUsed\":")
+    appendIntDigits(sb, fuelUsed)
+    sb.push(",\"remainingFuel\":")
+    appendIntDigits(sb, remainingFuel)
     sb.push(",\"memBytes\":")
     appendIntDigits(sb, memPeak)
     sb.push("}")

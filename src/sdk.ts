@@ -1251,6 +1251,10 @@ export interface ExocompSessionLimits {
   maxOutputBytes?: number;
   maxValueDepth?: number;
   sliceMs?: number;
+  /** Cooperative fuel-slice size (`> 0` enables mid-loop yielding & `suspend()` preemption). */
+  sliceFuel?: number;
+  /** Maximum permitted `EXOC v2` snapshot size in bytes (enforced by `save()`). */
+  maxSnapshotBytes?: number;
   maxTurnsPerEval?: number;
 }
 
@@ -1268,9 +1272,22 @@ export interface ExocompSessionOptions {
 export interface SessionEvalOptions {
   fuel?: number;
   maxMem?: number;
+  /** Override cooperative fuel-slice size for this turn (`> 0`). */
+  sliceFuel?: number;
+  /** Override wall-clock slice budget in ms for this turn (`> 0`). */
+  sliceMs?: number;
+  /** If true, return `{ status: "yielded" }` immediately after one fuel slice so caller can checkpoint/fork/resume. */
+  yieldAfterSlice?: boolean;
+  /** If true, return `{ status: "suspended", calls }` immediately on host tool suspension without auto-running handlers. */
+  suspendOnTool?: boolean;
   signal?: AbortSignal;
   /** If true and a `Host.durableFn` starts a job, suspend immediately after `start()` and return pending durable token bundle. */
   suspendOnDurable?: boolean;
+}
+
+export interface SessionResumeOptions extends SessionEvalOptions {
+  /** Optional explicit host tool call results to deliver directly on resume (zero replay). */
+  toolResults?: Array<{ id: number; ok: boolean; value?: unknown; error?: string }>;
 }
 
 export interface SessionVerifyInfo {
@@ -1284,6 +1301,10 @@ export interface SessionVerifyInfo {
   strCount?: number;
   fnCount?: number;
   romHash?: string;
+  vmActive?: number;
+  vmFp?: number;
+  vmSp?: number;
+  remainingFuel?: number;
   vars?: string[];
   metadata?: unknown;
   kind?: string;
@@ -1304,11 +1325,15 @@ export interface ExocompSession {
   readonly label: string;
   eval(code: string, opts?: SessionEvalOptions): Promise<SessionEvalResult>;
   call(fnName: string, args?: unknown[], opts?: SessionEvalOptions): Promise<SessionEvalResult>;
-  /** Resume a suspended session with pending durable jobs (calls `wait(token)` without re-running `start()`). */
+  /** Cooperatively request the currently running turn to yield cleanly at the next slice or `await` boundary. */
+  suspend(): void;
+  /** Resume a cooperatively yielded (`status === "yielded"`), tool-suspended (`status === "suspended"`), or durable-suspended session with zero replay. */
+  resume(opts?: SessionResumeOptions): Promise<SessionEvalResult>;
+  /** Resume a suspended session with pending durable jobs (calls `wait(token)` without re-running `start()`, zero replay). */
   resumeDurable(opts?: SessionEvalOptions): Promise<SessionEvalResult>;
-  /** Return signed `EXOC v2` binary snapshot (or durable bundle if a durable job is suspended). */
+  /** Return signed `EXOC v2` binary snapshot (or durable bundle if a durable job is suspended). Enforces `maxSnapshotBytes`. */
   save(): { bytes: Uint8Array; meta: SessionVerifyInfo };
-  /** Instant O(1) branch sharing the current EXOC v2 snapshot bytes. */
+  /** Instant O(1) branch sharing the current EXOC v2 snapshot bytes (works both idle and mid-flight!). */
   fork(label?: string): ExocompSession;
   /** List saved checkpoint turns (0 = initial empty session). */
   history(): Array<{ turn: number; bytesLen: number }>;
@@ -1325,8 +1350,8 @@ export interface ExocompSession {
 const EXOD_MAGIC = new Uint8Array([69, 88, 79, 68]); // "EXOD"
 
 interface PendingDurableState {
-  code: string;
-  callKind: "eval" | "call";
+  code?: string;
+  callKind?: "eval" | "call";
   fnName?: string;
   argsJson?: string;
   resolvedResults: Array<{ id: number; ok: boolean; value?: unknown; error?: string }>;
@@ -1372,6 +1397,9 @@ function buildSessionOverEngine(
   const tools: HostToolMap = options.tools ?? {};
   const defaultFuel = options.limits?.fuel ?? 1_000_000;
   const defaultMaxMem = options.limits?.maxMem ?? 8 * 1024 * 1024;
+  const defaultSliceFuel = options.limits?.sliceFuel ?? 0;
+  const defaultSliceMs = options.limits?.sliceMs ?? 0;
+  const maxSnapshotBytes = options.limits?.maxSnapshotBytes ?? 0;
   const maxOutputBytes = options.limits?.maxOutputBytes ?? 0;
   const maxValueDepth = options.limits?.maxValueDepth ?? 64;
   const maxTurnsPerEval = options.limits?.maxTurnsPerEval ?? 32;
@@ -1395,6 +1423,7 @@ function buildSessionOverEngine(
   const checkpoints: Uint8Array[] = [stateBytes];
   let closed = false;
   let callCounter = 0;
+  let suspendRequested = false;
 
   const enforceOutputCap = (env: SessionEvalResult): SessionEvalResult => {
     if (maxOutputBytes <= 0 || env.value === undefined) return env;
@@ -1423,14 +1452,16 @@ function buildSessionOverEngine(
   };
 
   const driveExecution = async (
-    kind: "eval" | "call",
+    kind: "eval" | "call" | "resume",
     payload: { code?: string; fnName?: string; argsJson?: string },
-    opts: SessionEvalOptions = {},
+    opts: SessionResumeOptions = {},
     resumePending?: PendingDurableState,
   ): Promise<SessionEvalResult> => {
     if (closed) throw new Error("ExocompSession is closed");
-    const fuel = opts.fuel ?? defaultFuel;
+    const fuel = opts.fuel ?? (kind === "resume" ? 0 : defaultFuel);
     const maxMem = opts.maxMem ?? defaultMaxMem;
+    const effSliceMs = opts.sliceMs ?? defaultSliceMs;
+    const effSliceFuel = opts.sliceFuel ?? (defaultSliceFuel > 0 ? defaultSliceFuel : (effSliceMs > 0 ? 5000 : 0));
     const ac = new AbortController();
     const onAbort = () => ac.abort(opts.signal?.reason);
     if (opts.signal) {
@@ -1438,65 +1469,117 @@ function buildSessionOverEngine(
       else opts.signal.addEventListener("abort", onAbort, { once: true });
     }
     let sliceTimer: ReturnType<typeof setTimeout> | undefined;
-    if (options.limits?.sliceMs && options.limits.sliceMs > 0) {
-      sliceTimer = setTimeout(() => ac.abort(new Error(`SliceExceeded (${options.limits!.sliceMs}ms)`)), options.limits.sliceMs);
+    let sliceTimeExpired = false;
+    if (effSliceMs > 0) {
+      sliceTimer = setTimeout(() => {
+        sliceTimeExpired = true;
+        ac.abort(new Error(`SliceExceeded (${effSliceMs}ms)`));
+      }, effSliceMs);
     }
 
-    const baseState = stateBytes;
-    let resolvedResults: Array<{ id: number; ok: boolean; value?: unknown; error?: string }> =
-      resumePending ? [...resumePending.resolvedResults] : [];
+    suspendRequested = false;
+    let currentState = stateBytes;
+    let pendingDeliver: Array<{ id: number; ok: boolean; value?: unknown; error?: string }> =
+      opts.toolResults ? [...opts.toolResults] : [];
     let toolCalls = 0;
     let turns = 0;
+    let stepMode: "eval" | "call" | "resume" = kind;
+    let resumeFuel = fuel;
 
     try {
-      // If resuming durable tokens, wait() on them first without ever re-calling start()!
-      if (resumePending && resumePending.pendingCalls.length > 0) {
-        const waited = await Promise.all(
-          resumePending.pendingCalls.map(async (pc) => {
-            const resolved = resolveHostTool(tools, pc.name);
-            if (!resolved.ok || resolved.tool.spec.__exoHostKind !== "durableFn") {
-              return { id: pc.id, ok: false, error: `Durable tool '${pc.name}' not found on resume` };
-            }
-            const spec = resolved.tool.spec as HostDurableFnSpec<any>;
-            const ctx: HostCallContext = {
-              key: pc.key,
-              path: resolved.tool.path,
-              args: [],
-              signal: ac.signal,
-              suspending: () => false,
-            };
-            const t0 = performance.now();
-            try {
-              const val = await spec.wait(pc.token, ctx);
-              checkValueDepth(val, maxValueDepth);
-              await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
-              return { id: pc.id, ok: true, value: val };
-            } catch (err: any) {
-              const dur = performance.now() - t0;
-              if (ac.signal.aborted) {
-                if (spec.cancel) await spec.cancel(pc.token);
-                await runHooksAfter(resolved.tool.hooks, ctx, { status: "interrupted", durationMs: dur });
-                return { id: pc.id, ok: false, error: "Aborted" };
+      // If resuming durable tokens, wait() on them first without ever re-calling start() or replaying pre-await code!
+      if (resumePending) {
+        if (resumePending.resolvedResults.length > 0) {
+          pendingDeliver.push(...resumePending.resolvedResults);
+        }
+        if (resumePending.pendingCalls.length > 0) {
+          const waited = await Promise.all(
+            resumePending.pendingCalls.map(async (pc) => {
+              const resolved = resolveHostTool(tools, pc.name);
+              if (!resolved.ok || resolved.tool.spec.__exoHostKind !== "durableFn") {
+                return { id: pc.id, ok: false, error: `Durable tool '${pc.name}' not found on resume` };
               }
-              await runHooksAfter(resolved.tool.hooks, ctx, { status: "failure", error: err, durationMs: dur });
-              return { id: pc.id, ok: false, error: err instanceof Error ? err.message : String(err) };
-            }
-          }),
-        );
-        resolvedResults.push(...waited);
+              const spec = resolved.tool.spec as HostDurableFnSpec<any>;
+              const ctx: HostCallContext = {
+                key: pc.key,
+                path: resolved.tool.path,
+                args: [],
+                signal: ac.signal,
+                suspending: () => suspendRequested,
+              };
+              const t0 = performance.now();
+              try {
+                const val = await spec.wait(pc.token, ctx);
+                checkValueDepth(val, maxValueDepth);
+                if (!suspendRequested) {
+                  await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
+                }
+                return { id: pc.id, ok: true, value: val };
+              } catch (err: any) {
+                const dur = performance.now() - t0;
+                if (ac.signal.aborted) {
+                  if (spec.cancel) await spec.cancel(pc.token);
+                  if (!suspendRequested) {
+                    await runHooksAfter(resolved.tool.hooks, ctx, { status: "interrupted", durationMs: dur });
+                  }
+                  return { id: pc.id, ok: false, error: "Aborted" };
+                }
+                await runHooksAfter(resolved.tool.hooks, ctx, { status: "failure", error: err, durationMs: dur });
+                return { id: pc.id, ok: false, error: err instanceof Error ? err.message : String(err) };
+              }
+            }),
+          );
+          pendingDeliver.push(...waited);
+        }
         pendingDurable = null;
+        stepMode = "resume";
       }
 
       while (true) {
-        if (ac.signal.aborted) {
+        if (ac.signal.aborted && !sliceTimeExpired && !suspendRequested) {
           return { status: "aborted", kind: "AbortError", message: String(ac.signal.reason ?? "Aborted"), turns, toolCalls };
         }
         turns += 1;
-        const toolJson = resolvedResults.length > 0 ? JSON.stringify(resolvedResults) : "";
+        const toolJson = pendingDeliver.length > 0 ? JSON.stringify(pendingDeliver) : "";
         const step =
-          kind === "eval"
-            ? eng.sessionEvalJs(baseState, payload.code!, toolJson, fuel, maxMem)
-            : eng.sessionCallJs(baseState, payload.fnName!, payload.argsJson ?? "[]", toolJson, fuel, maxMem);
+          stepMode === "eval"
+            ? eng.sessionEvalSliceJs(currentState, payload.code!, toolJson, resumeFuel, effSliceFuel, maxMem)
+            : stepMode === "call"
+              ? eng.sessionCallSliceJs(currentState, payload.fnName!, payload.argsJson ?? "[]", toolJson, resumeFuel, effSliceFuel, maxMem)
+              : eng.sessionResumeJs(currentState, toolJson, resumeFuel, effSliceFuel, maxMem);
+
+        // After the initial step, ALL subsequent steps resume directly from `currentState` with ZERO replay!
+        pendingDeliver = [];
+        stepMode = "resume";
+        resumeFuel = 0;
+
+        if (step.envelope.status === "yielded") {
+          if (!step.stateBytes) {
+            return { status: "faulted", kind: "SnapshotError", message: "Missing yielded state bytes", turns, toolCalls };
+          }
+          if (roundtripVerify) {
+            const vr = eng.sessionVerifyJs(step.stateBytes);
+            if (!vr.ok) throw new Error(`EXOCOMP_ROUNDTRIP verify failed on yield: ${vr.message}`);
+          }
+          currentState = step.stateBytes;
+          if (opts.yieldAfterSlice || suspendRequested || sliceTimeExpired) {
+            stateBytes = currentState;
+            const reason = suspendRequested ? "suspend" : "slice";
+            suspendRequested = false;
+            return {
+              ...step.envelope,
+              status: "yielded",
+              reason,
+              turns,
+              toolCalls,
+            };
+          }
+          if (effSliceMs > 0) {
+            // Yield once to Node event loop so AbortSignal / suspend() timers can fire cleanly
+            await new Promise<void>((r) => setImmediate(r));
+          }
+          continue;
+        }
 
         if (step.envelope.status !== "suspended") {
           if (step.envelope.status === "completed" && step.stateBytes) {
@@ -1509,6 +1592,27 @@ function buildSessionOverEngine(
             if (keepHistory) checkpoints.push(stateBytes);
           }
           return enforceOutputCap({ ...step.envelope, turns, toolCalls });
+        }
+
+        // Suspended on pending host tool call(s) — save exact zero-replay checkpoint!
+        if (!step.stateBytes) {
+          return { status: "faulted", kind: "SnapshotError", message: "Missing suspended state bytes", turns, toolCalls };
+        }
+        if (roundtripVerify) {
+          const vr = eng.sessionVerifyJs(step.stateBytes);
+          if (!vr.ok) throw new Error(`EXOCOMP_ROUNDTRIP verify failed on suspend: ${vr.message}`);
+        }
+        currentState = step.stateBytes;
+
+        if (opts.suspendOnTool || suspendRequested) {
+          stateBytes = currentState;
+          suspendRequested = false;
+          return {
+            ...step.envelope,
+            status: "suspended",
+            turns,
+            toolCalls,
+          };
         }
 
         if (turns >= maxTurnsPerEval) {
@@ -1551,7 +1655,7 @@ function buildSessionOverEngine(
               path: resolved.tool.path,
               args: cArgs,
               signal: ac.signal,
-              suspending: () => Boolean(opts.suspendOnDurable),
+              suspending: () => Boolean(opts.suspendOnDurable) || suspendRequested,
             };
             const t0 = performance.now();
             try {
@@ -1559,7 +1663,7 @@ function buildSessionOverEngine(
               if (resolved.tool.spec.__exoHostKind === "durableFn") {
                 const dSpec = resolved.tool.spec as HostDurableFnSpec<any>;
                 const token = await dSpec.start(cArgs, ctx);
-                if (opts.suspendOnDurable) {
+                if (opts.suspendOnDurable || suspendRequested) {
                   startedDurables.push({ id: c.id, name: c.name, key: callKey, token });
                   return null; // suspend cleanly without firing `after` hook!
                 }
@@ -1569,16 +1673,21 @@ function buildSessionOverEngine(
                 return { id: c.id, ok: true, value: val };
               }
               const fSpec = resolved.tool.spec as HostFnSpec;
-              const val = await fSpec.fn(cArgs, ctx);
+              const rawVal = fSpec.fn(cArgs, ctx);
+              const val = fSpec.type === "sync" && !(rawVal instanceof Promise) ? rawVal : await rawVal;
               checkValueDepth(val, maxValueDepth);
-              await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
+              if (!suspendRequested) {
+                await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
+              }
               return { id: c.id, ok: true, value: val };
             } catch (err: any) {
               const dur = performance.now() - t0;
-              const outcome: ObserveOutcome = ac.signal.aborted
-                ? { status: "interrupted", durationMs: dur }
-                : { status: "failure", error: err, durationMs: dur };
-              await runHooksAfter(resolved.tool.hooks, ctx, outcome);
+              if (!suspendRequested) {
+                const outcome: ObserveOutcome = ac.signal.aborted
+                  ? { status: "interrupted", durationMs: dur }
+                  : { status: "failure", error: err, durationMs: dur };
+                await runHooksAfter(resolved.tool.hooks, ctx, outcome);
+              }
               if (err instanceof HostFailure) {
                 const sug = err.suggestions.length > 0 ? ` (suggestions: ${err.suggestions.join(", ")})` : "";
                 return { id: c.id, ok: false, error: `[${err.kind}] ${err.message}${sug}` };
@@ -1589,19 +1698,19 @@ function buildSessionOverEngine(
         );
 
         if (startedDurables.length > 0) {
+          const coResolved: Array<{ id: number; ok: boolean; value?: unknown; error?: string }> = [];
           for (const r of batchResults) {
-            if (r !== null) resolvedResults.push({ id: r.id, ok: r.ok, value: (r as any).value, error: (r as any).error });
+            if (r !== null) coResolved.push({ id: r.id, ok: r.ok, value: (r as any).value, error: (r as any).error });
           }
+          // Persist the exact mid-await EXOC v2 checkpoint (zero replay on resume!)
+          stateBytes = currentState;
           pendingDurable = {
-            code: payload.code ?? "",
-            callKind: kind,
-            fnName: payload.fnName,
-            argsJson: payload.argsJson,
-            resolvedResults,
+            resolvedResults: coResolved,
             pendingCalls: startedDurables,
           };
           const durableTokens: Record<string, { name: string; token: unknown }> = {};
           for (const d of startedDurables) durableTokens[d.key] = { name: d.name, token: d.token };
+          suspendRequested = false;
           return {
             status: "suspended",
             turns,
@@ -1611,7 +1720,7 @@ function buildSessionOverEngine(
         }
 
         for (const r of batchResults) {
-          if (r !== null) resolvedResults.push({ id: r.id, ok: r.ok, value: (r as any).value, error: (r as any).error });
+          if (r !== null) pendingDeliver.push({ id: r.id, ok: r.ok, value: (r as any).value, error: (r as any).error });
         }
       }
     } finally {
@@ -1632,6 +1741,18 @@ function buildSessionOverEngine(
       return driveExecution("call", { fnName, argsJson: JSON.stringify(args) }, opts);
     },
 
+    suspend(): void {
+      suspendRequested = true;
+    },
+
+    resume(opts?: SessionResumeOptions): Promise<SessionEvalResult> {
+      if (pendingDurable) {
+        const snap = pendingDurable;
+        return driveExecution("resume", {}, opts, snap);
+      }
+      return driveExecution("resume", {}, opts);
+    },
+
     resumeDurable(opts?: SessionEvalOptions): Promise<SessionEvalResult> {
       if (!pendingDurable) {
         return Promise.resolve({
@@ -1643,17 +1764,19 @@ function buildSessionOverEngine(
         });
       }
       const snap = pendingDurable;
-      return driveExecution(
-        snap.callKind,
-        { code: snap.code, fnName: snap.fnName, argsJson: snap.argsJson },
-        opts,
-        snap,
-      );
+      return driveExecution("resume", {}, opts, snap);
     },
 
     save(): { bytes: Uint8Array; meta: SessionVerifyInfo } {
       const meta = eng.sessionVerifyJs(stateBytes) as SessionVerifyInfo;
       const bytes = pendingDurable ? packDurableBundle(stateBytes, pendingDurable) : new Uint8Array(stateBytes);
+      if (maxSnapshotBytes > 0 && bytes.length > maxSnapshotBytes) {
+        const err = new Error(
+          `Snapshot size (${bytes.length} bytes) exceeds maxSnapshotBytes limit (${maxSnapshotBytes} bytes)`,
+        );
+        err.name = "SnapshotSizeError";
+        throw err;
+      }
       return { bytes, meta };
     },
 

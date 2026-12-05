@@ -28,16 +28,19 @@ const CACHE_DIR = join(ROOT_DIR, ".exocomp-cache");
 const VERSION = "0.1.0";
 
 export interface ExocompEnvelope {
-  status: "completed" | "faulted" | "rejected" | "suspended";
+  status: "completed" | "faulted" | "rejected" | "suspended" | "yielded" | "aborted";
   value?: unknown;
   kind?: string;
   message?: string;
   line?: number;
   col?: number;
   fuelUsed?: number;
+  remainingFuel?: number;
+  reason?: string;
   memBytes?: number;
   hint?: string;
   tools?: string[];
+  calls?: Array<{ id: number; name: string; args: unknown[] }>;
   fnCount?: number;
   codeCount?: number;
 }
@@ -235,7 +238,17 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
       fuel = 100_000,
       maxMem = 4 * 1024 * 1024,
     ): { envelope: ExocompEnvelope; stateBytes: Uint8Array | null } {
-      const raw = machine.view("sessionEvalJs", stateBytes, code, toolResultsJson, fuel, maxMem);
+      return this.sessionEvalSliceJs(stateBytes, code, toolResultsJson, fuel, 0, maxMem);
+    },
+    sessionEvalSliceJs(
+      stateBytes: Uint8Array,
+      code: string,
+      toolResultsJson = "",
+      fuel = 100_000,
+      sliceFuel = 0,
+      maxMem = 4 * 1024 * 1024,
+    ): { envelope: ExocompEnvelope; stateBytes: Uint8Array | null } {
+      const raw = machine.view("sessionEvalSliceJs", stateBytes, code, toolResultsJson, fuel, sliceFuel, maxMem);
       const buf = raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayLike<number>);
       if (buf.length < 4) {
         return { envelope: { status: "faulted", kind: "SessionError", message: "Empty session reply" }, stateBytes: null };
@@ -257,7 +270,39 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
       fuel = 100_000,
       maxMem = 4 * 1024 * 1024,
     ): { envelope: ExocompEnvelope; stateBytes: Uint8Array | null } {
-      const raw = machine.view("sessionCallJs", stateBytes, fnName, argsJson, toolResultsJson, fuel, maxMem);
+      return this.sessionCallSliceJs(stateBytes, fnName, argsJson, toolResultsJson, fuel, 0, maxMem);
+    },
+    sessionCallSliceJs(
+      stateBytes: Uint8Array,
+      fnName: string,
+      argsJson = "[]",
+      toolResultsJson = "",
+      fuel = 100_000,
+      sliceFuel = 0,
+      maxMem = 4 * 1024 * 1024,
+    ): { envelope: ExocompEnvelope; stateBytes: Uint8Array | null } {
+      const raw = machine.view("sessionCallSliceJs", stateBytes, fnName, argsJson, toolResultsJson, fuel, sliceFuel, maxMem);
+      const buf = raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayLike<number>);
+      if (buf.length < 4) {
+        return { envelope: { status: "faulted", kind: "SessionError", message: "Empty session reply" }, stateBytes: null };
+      }
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const jsonLen = dv.getUint32(0, true);
+      const jsonText = new TextDecoder("utf-8").decode(buf.subarray(4, 4 + jsonLen));
+      const env = JSON.parse(jsonText) as ExocompEnvelope;
+      const hint = axHintForEnvelope(env);
+      if (hint) env.hint = hint;
+      const nextState = buf.length > 4 + jsonLen ? new Uint8Array(buf.subarray(4 + jsonLen)) : null;
+      return { envelope: env, stateBytes: nextState };
+    },
+    sessionResumeJs(
+      stateBytes: Uint8Array,
+      toolResultsJson = "",
+      fuel = 0,
+      sliceFuel = 0,
+      maxMem = 4 * 1024 * 1024,
+    ): { envelope: ExocompEnvelope; stateBytes: Uint8Array | null } {
+      const raw = machine.view("sessionResumeJs", stateBytes, toolResultsJson, fuel, sliceFuel, maxMem);
       const buf = raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayLike<number>);
       if (buf.length < 4) {
         return { envelope: { status: "faulted", kind: "SessionError", message: "Empty session reply" }, stateBytes: null };

@@ -32,6 +32,7 @@ interface {
   const SEC2_EXTRAS: int = 16
   const SEC2_ASYNC: int = 17
   const SEC2_BYTECODE: int = 18
+  const SEC2_CALLSTACK: int = 19
 
   /// Live in-memory session state (zero serialization between turns).
   struct SessionState {
@@ -63,9 +64,18 @@ interface {
   /// On fault/reject, `newExocV2Bytes` is empty (atomic transactional rollback).
   fn sessionEval(stateBytes: bytes, src: str, toolResultsJson: str, fuel: int, maxMem: int): bytes
 
+  /// Execute a TS/JS turn with optional cooperative fuel-slice preemption (`sliceFuel > 0`).
+  fn sessionEvalSlice(stateBytes: bytes, src: str, toolResultsJson: str, fuel: int, sliceFuel: int, maxMem: int): bytes
+
   /// Directly invoke a persisted function (on `exports` or `globalThis`) with JSON args array (zero parsing).
   /// Returns framed bytes: `[jsonLen: u32le][resultJson utf8][newExocV2Bytes]`.
   fn sessionCall(stateBytes: bytes, fnName: str, argsJson: str, toolResultsJson: str, fuel: int, maxMem: int): bytes
+
+  /// Directly invoke a persisted function with optional cooperative fuel-slice preemption (`sliceFuel > 0`).
+  fn sessionCallSlice(stateBytes: bytes, fnName: str, argsJson: str, toolResultsJson: str, fuel: int, sliceFuel: int, maxMem: int): bytes
+
+  /// Zero-replay resume of a yielded (`STATUS_YIELDED`) or tool-suspended (`STATUS_SUSPENDED`) EXOC v2 session.
+  fn sessionResume(stateBytes: bytes, toolResultsJson: str, fuel: int, sliceFuel: int, maxMem: int): bytes
 
   /// Strictly verify an `EXOC v2` binary snapshot and return JSON diagnostics without executing guest code.
   fn sessionVerify(stateBytes: bytes): str
@@ -82,8 +92,17 @@ interface {
   /// Execute a TS/JS turn directly on a live resident session.
   fn sessionEvalLive(st: SessionState, src: str, toolResultsJson: str, fuel: int, maxMem: int): LiveTurn
 
+  /// Execute a TS/JS turn directly on a live resident session with optional `sliceFuel > 0`.
+  fn sessionEvalLiveSlice(st: SessionState, src: str, toolResultsJson: str, fuel: int, sliceFuel: int, maxMem: int): LiveTurn
+
   /// Directly invoke a persisted function on a live resident session (zero parsing, zero serialization).
   fn sessionCallLive(st: SessionState, fnName: str, argsJson: str, toolResultsJson: str, fuel: int, maxMem: int): LiveTurn
+
+  /// Directly invoke a persisted function on a live resident session with optional `sliceFuel > 0`.
+  fn sessionCallLiveSlice(st: SessionState, fnName: str, argsJson: str, toolResultsJson: str, fuel: int, sliceFuel: int, maxMem: int): LiveTurn
+
+  /// Zero-replay resume of a yielded or tool-suspended live resident session.
+  fn sessionResumeLive(st: SessionState, toolResultsJson: str, fuel: int, sliceFuel: int, maxMem: int): LiveTurn
 
   /// Encode a live resident session into a signed `EXOC v2` binary snapshot.
   fn sessionSaveLive(st: SessionState): bytes
@@ -256,7 +275,7 @@ impl {
   ): u8[] {
     out = u8[](cap: 1024 + a.strBytes.len + a.slotHi.len * 8 + mod.codeCount * 4)
 
-    // Header (48 bytes): Magic "EXOC" (4) + Version 2 (4) + Flags (4) + ROM SHA-256 (32) + SectionCount 9 (4)
+    // Header (48 bytes): Magic "EXOC" (4) + Version 2 (4) + Flags (4) + ROM SHA-256 (32) + SectionCount 9|10 (4)
     out.push(snapshot.MAGIC_0)
     out.push(snapshot.MAGIC_1)
     out.push(snapshot.MAGIC_2)
@@ -265,7 +284,8 @@ impl {
     wU32(out, EXOC_V2_FLAG_SHA256)
     romHex = snapshot.computeRomHash(a)
     pushHex32(out, romHex)
-    wU32(out, 9)
+    hasCallStack = a.vmActive != 0
+    wU32(out, hasCallStack ? 10 : 9)
 
     // Section 10: SESSION META
     sMeta = u8[](cap: 128)
@@ -521,6 +541,48 @@ impl {
     wU32Arr(sBc, mod.staticTools, mod.staticToolCount)
     wSection(out, SEC2_BYTECODE, sBc)
 
+    // Section 19 (Optional): ACTIVE VM CALL STACK (present iff yielded/suspended mid-flight!)
+    if hasCallStack {
+      fCnt = a.vmFp >= 0 ? (a.vmFp + 1) : 0
+      sCs = u8[](cap: 64 + a.vmSp * 8 + fCnt * 64 + a.vmIterCount * 12)
+      wU8(sCs, a.vmActive)
+      wU8(sCs, a.vmYieldReason)
+      wI32(sCs, a.vmFp)
+      wU32(sCs, a.vmSp)
+      wU32(sCs, a.vmRemainingFuel)
+      wU32(sCs, a.vmInitialFuel)
+      wU32(sCs, a.vmEntryFnId)
+      wU8(sCs, a.vmRootDone)
+      wU32(sCs, a.vmRootHi)
+      wU32(sCs, a.vmRootLo)
+      wU32(sCs, a.vmIterCount)
+      wU32Arr(sCs, a.vmRegsHi, a.vmSp)
+      wU32Arr(sCs, a.vmRegsLo, a.vmSp)
+      wU32Arr(sCs, a.vmFrFn, fCnt)
+      wU32Arr(sCs, a.vmFrClos, fCnt)
+      wU32Arr(sCs, a.vmFrBase, fCnt)
+      wU32Arr(sCs, a.vmFrPc, fCnt)
+      wU32Arr(sCs, a.vmFrRetReg, fCnt)
+      wU8Arr(sCs, a.vmFrIsCtor, fCnt)
+      wU32Arr(sCs, a.vmFrCtorObj, fCnt)
+      wI32Arr(sCs, a.vmFrPromId, fCnt)
+      wI32Arr(sCs, a.vmFrGenId, fCnt)
+      wU8Arr(sCs, a.vmFrCbKind, fCnt)
+      wU32Arr(sCs, a.vmFrCbArr, fCnt)
+      wU32Arr(sCs, a.vmFrCbIdx, fCnt)
+      wU32Arr(sCs, a.vmFrCbLen, fCnt)
+      wU32Arr(sCs, a.vmFrCbFnHi, fCnt)
+      wU32Arr(sCs, a.vmFrCbFnLo, fCnt)
+      wU32Arr(sCs, a.vmFrCbRes, fCnt)
+      wU32Arr(sCs, a.vmFrCbAccHi, fCnt)
+      wU32Arr(sCs, a.vmFrCbAccLo, fCnt)
+      wU32Arr(sCs, a.vmFrSortJ, fCnt)
+      wU32Arr(sCs, a.vmIterArr, a.vmIterCount)
+      wU32Arr(sCs, a.vmIterPos, a.vmIterCount)
+      wU8Arr(sCs, a.vmIterIsGen, a.vmIterCount)
+      wSection(out, SEC2_CALLSTACK, sCs)
+    }
+
     // Trailing 32-byte SHA-256 digest over entire preceding binary payload
     digest = crypto.sha256.bytes(out)
     for i in 0..32 { out.push(digest[i]) }
@@ -582,7 +644,7 @@ impl {
     }
 
     secCount = buf.as.u32le(44)
-    if secCount != 9 {
+    if secCount != 9 && secCount != 10 {
       return failRestore("Invalid EXOC v2 section count")
     }
 
@@ -868,6 +930,51 @@ impl {
           exTryStart, exTryEnd, exCatchPc, exCatchReg,
           icCnt, staticTools, 0, "", 0, 0
         )
+      } else if tag == SEC2_CALLSTACK {
+        if seenMask & 512 != 0 {
+          return failRestore("Duplicate CALLSTACK section")
+        }
+        seenMask = seenMask | 512
+        vmAct = rU8(buf, cur)
+        vmReas = rU8(buf, cur)
+        vmFp = rI32(buf, cur)
+        vmSp = rU32(buf, cur)
+        vmRemF = rU32(buf, cur)
+        vmInitF = rU32(buf, cur)
+        vmEnt = rU32(buf, cur)
+        vmRD = rU8(buf, cur)
+        vmRH = rU32(buf, cur)
+        vmRL = rU32(buf, cur)
+        vmIC = rU32(buf, cur)
+        if cur[2] != 0 || (vmAct != 1 && vmAct != 2) || vmReas > 3 || vmFp < -1 || vmFp >= vm.MAX_CALL_DEPTH || (vmAct == 1 && vmFp < 0) || vmSp > vm.REG_STACK_CAP || vmIC > 256 || (vmRD != 0 && vmRD != 1) {
+          return failRestore("Malformed CALLSTACK header bounds")
+        }
+        fCnt = vmFp >= 0 ? (vmFp + 1) : 0
+        a.vmActive = vmAct
+        a.vmYieldReason = vmReas
+        a.vmFp = vmFp
+        a.vmSp = vmSp
+        a.vmRemainingFuel = vmRemF
+        a.vmInitialFuel = vmInitF
+        a.vmEntryFnId = vmEnt
+        a.vmRootDone = vmRD
+        a.vmRootHi = vmRH
+        a.vmRootLo = vmRL
+        a.vmIterCount = vmIC
+        a.vmRegsHi = rU32Arr(buf, cur); a.vmRegsLo = rU32Arr(buf, cur)
+        a.vmFrFn = rU32Arr(buf, cur); a.vmFrClos = rU32Arr(buf, cur)
+        a.vmFrBase = rU32Arr(buf, cur); a.vmFrPc = rU32Arr(buf, cur)
+        a.vmFrRetReg = rU32Arr(buf, cur); a.vmFrIsCtor = rU8Arr(buf, cur); a.vmFrCtorObj = rU32Arr(buf, cur)
+        a.vmFrPromId = rI32Arr(buf, cur); a.vmFrGenId = rI32Arr(buf, cur)
+        a.vmFrCbKind = rU8Arr(buf, cur); a.vmFrCbArr = rU32Arr(buf, cur)
+        a.vmFrCbIdx = rU32Arr(buf, cur); a.vmFrCbLen = rU32Arr(buf, cur)
+        a.vmFrCbFnHi = rU32Arr(buf, cur); a.vmFrCbFnLo = rU32Arr(buf, cur)
+        a.vmFrCbRes = rU32Arr(buf, cur); a.vmFrCbAccHi = rU32Arr(buf, cur); a.vmFrCbAccLo = rU32Arr(buf, cur)
+        a.vmFrSortJ = rU32Arr(buf, cur)
+        a.vmIterArr = rU32Arr(buf, cur); a.vmIterPos = rU32Arr(buf, cur); a.vmIterIsGen = rU8Arr(buf, cur)
+        if cur[2] != 0 || a.vmRegsHi.len != vmSp || a.vmRegsLo.len != vmSp || a.vmFrFn.len != fCnt || a.vmFrClos.len != fCnt || a.vmFrBase.len != fCnt || a.vmFrPc.len != fCnt || a.vmFrRetReg.len != fCnt || a.vmFrIsCtor.len != fCnt || a.vmFrCtorObj.len != fCnt || a.vmFrPromId.len != fCnt || a.vmFrGenId.len != fCnt || a.vmFrCbKind.len != fCnt || a.vmFrCbArr.len != fCnt || a.vmFrCbIdx.len != fCnt || a.vmFrCbLen.len != fCnt || a.vmFrCbFnHi.len != fCnt || a.vmFrCbFnLo.len != fCnt || a.vmFrCbRes.len != fCnt || a.vmFrCbAccHi.len != fCnt || a.vmFrCbAccLo.len != fCnt || a.vmFrSortJ.len != fCnt || a.vmIterArr.len != vmIC || a.vmIterPos.len != vmIC || a.vmIterIsGen.len != vmIC {
+          return failRestore("Malformed CALLSTACK slab array lengths")
+        }
       } else {
         return failRestore("Unknown EXOC v2 section tag")
       }
@@ -878,7 +985,8 @@ impl {
       pos += sLen
     }
 
-    if pos != bodyLen || seenMask != 511 {
+    expectedMask = secCount == 10 ? 1023 : 511
+    if pos != bodyLen || seenMask != expectedMask {
       return failRestore("Incomplete EXOC v2 sections or trailing bytes")
     }
 
@@ -895,6 +1003,96 @@ impl {
       vr = bytecode.verify(mod, 64)
       if !vr.ok {
         return failRestore("Restored bytecode failed verifier: " + vr.message)
+      }
+    }
+    // Verify async frames, tools, reactions, and optional active call-stack invariants
+    for fi in 0..a.frameCount {
+      if a.frameFnId[fi] >= mod.fnCount {
+        return failRestore("AsyncFrame fnId out of bounds")
+      }
+      if a.framePc[fi] > mod.fnCodeLen[a.frameFnId[fi]] {
+        return failRestore("AsyncFrame PC out of bounds")
+      }
+      if a.frameRegOff[fi] + a.frameRegCount[fi] > a.frameRegsHi.len {
+        return failRestore("AsyncFrame register slice out of bounds")
+      }
+      if a.frameRegCount[fi] > 0 && a.frameDstReg[fi] >= a.frameRegCount[fi] {
+        return failRestore("AsyncFrame dstReg out of bounds")
+      }
+      if a.frameClosId[fi] >= a.closCount {
+        return failRestore("AsyncFrame closId out of bounds")
+      }
+      if a.framePromId[fi] >= 0 && a.framePromId[fi] >= a.promCount {
+        return failRestore("AsyncFrame promId out of bounds")
+      }
+    }
+    for ti in 0..a.toolCount {
+      if a.toolPromId[ti] >= a.promCount {
+        return failRestore("Tool call promId out of bounds")
+      }
+    }
+    for ri in 0..a.reactCount {
+      if a.reactPromId[ri] >= a.promCount {
+        return failRestore("Reaction promId out of bounds")
+      }
+      if a.reactFrameId[ri] >= 0 && a.reactFrameId[ri] >= a.frameCount {
+        return failRestore("Reaction frameId out of bounds")
+      }
+    }
+    if a.vmActive != 0 {
+      if a.vmEntryFnId >= mod.fnCount {
+        return failRestore("CALLSTACK entryFnId out of bounds")
+      }
+      fCnt = a.vmFp >= 0 ? (a.vmFp + 1) : 0
+      for fi in 0..fCnt {
+        cbk = a.vmFrCbKind[fi]
+        if cbk == 0 {
+          fid = a.vmFrFn[fi]
+          if fid >= mod.fnCount { return failRestore("CALLSTACK frame fnId out of bounds") }
+          cid = a.vmFrClos[fi]
+          if cid >= a.closCount || a.closFlags[cid] & arena.FLAG_FREE != 0 { return failRestore("CALLSTACK frame closure invalid") }
+          if a.vmFrPc[fi] > mod.fnCodeLen[fid] { return failRestore("CALLSTACK frame PC out of bounds") }
+          if a.vmFrBase[fi] + mod.fnNumRegs[fid] > a.vmSp { return failRestore("CALLSTACK frame register window exceeds sp") }
+          if a.vmFrRetReg[fi] >= vm.REG_STACK_CAP { return failRestore("CALLSTACK frame retReg out of bounds") }
+          if a.vmFrIsCtor[fi] != 0 && a.vmFrCtorObj[fi] != arena.NULL_HANDLE && a.vmFrCtorObj[fi] >= a.objCount { return failRestore("CALLSTACK frame ctorObj out of bounds") }
+          if a.vmFrPromId[fi] >= 0 && a.vmFrPromId[fi] >= a.promCount { return failRestore("CALLSTACK frame promId out of bounds") }
+          if a.vmFrGenId[fi] >= 0 && a.vmFrGenId[fi] >= a.frameCount { return failRestore("CALLSTACK frame genId out of bounds") }
+        } else {
+          if cbk > 20 { return failRestore("CALLSTACK invalid callback kind") }
+          if a.vmFrRetReg[fi] >= vm.REG_STACK_CAP || a.vmFrBase[fi] > a.vmSp { return failRestore("CALLSTACK callback bounds invalid") }
+          if cbk >= 1 && cbk <= 9 {
+            if a.vmFrCbArr[fi] >= a.arrCount || a.vmFrCbFnLo[fi] >= a.closCount { return failRestore("CALLSTACK callback handles invalid") }
+          }
+          if cbk == 10 {
+            if a.vmFrCbArr[fi] >= a.cols.mapCount || a.vmFrCbFnLo[fi] >= a.closCount { return failRestore("CALLSTACK map callback handles invalid") }
+          }
+          if cbk == 11 {
+            if a.vmFrCbArr[fi] >= a.cols.setCount || a.vmFrCbFnLo[fi] >= a.closCount { return failRestore("CALLSTACK set callback handles invalid") }
+          }
+          if cbk == 1 || cbk == 2 || cbk == 9 || cbk == 20 {
+            if a.vmFrCbRes[fi] >= a.arrCount { return failRestore("CALLSTACK callback result array invalid") }
+          }
+          if cbk == 17 || cbk == 18 {
+            if a.vmFrCbRes[fi] >= a.promCount { return failRestore("CALLSTACK promise callback handle invalid") }
+          }
+          if cbk == 19 {
+            if a.vmFrCbRes[fi] >= vm.REG_STACK_CAP { return failRestore("CALLSTACK gen iter callback reg invalid") }
+          }
+        }
+      }
+      for ii in 0..a.vmIterCount {
+        if a.vmIterIsGen[ii] == 0 {
+          if a.vmIterArr[ii] >= a.arrCount { return failRestore("CALLSTACK iterator array handle invalid") }
+        } else {
+          if a.vmIterArr[ii] >= a.frameCount { return failRestore("CALLSTACK iterator generator handle invalid") }
+        }
+      }
+      if a.vmActive == 1 {
+        for uid in 0..a.upvalCount {
+          if a.upvalIsOpen[uid] == 1 && a.upvalFlags[uid] & arena.FLAG_FREE == 0 && a.upvalRegIdx[uid] >= a.vmSp {
+            return failRestore("CALLSTACK open upvalue regIdx exceeds sp")
+          }
+        }
       }
     }
 
@@ -945,116 +1143,51 @@ impl {
   }
 
   fn sessionEval {
+    return sessionEvalSlice(stateBytes, src, toolResultsJson, fuel, 0, maxMem)
+  }
+
+  fn sessionEvalSlice {
     st = deserializeV2(stateBytes, maxMem)
     if !st.ok {
       return frameReply(builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), u8[](cap: 0))
     }
-    a = st.a
-    mod = st.mod
-    gObj = a.ensureGlobalObj()
-
-    ast = parser.parse(src)
-    if ast.errKind != parser.ERR_NONE {
-      ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
-      return frameReply(builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol), u8[](cap: 0))
+    res = sessionEvalLiveSlice(st, src, toolResultsJson, fuel, sliceFuel, maxMem)
+    if res.ok {
+      nextBytes = sessionSaveLive(res.state)
+      return frameReply(res.json, nextBytes)
     }
-
-    // Build persisted global name table from `globalObj` shape + `constKeys`
-    sh = a.objShape[gObj]
-    gCnt = a.shapes.getPropCount(sh)
-    envBytes = u8[](cap: gCnt * 12)
-    envOff = u32[](cap: gCnt)
-    envLen = u32[](cap: gCnt)
-    envConst = u8[](cap: gCnt)
-    if gCnt > 0 {
-      gKeys = u32[gCnt]
-      a.shapes.collectKeys(sh, gKeys)
-      for i in 0..gCnt {
-        kh = gKeys[i]
-        s = a.strToVerin(kh)
-        sb = bytes(s)
-        envOff.push(envBytes.len)
-        envLen.push(sb.len)
-        for bi in 0..sb.len { envBytes.push(sb[bi]) }
-        envConst.push(hasConstKey(st.constKeys, kh) ? 1 : 0)
-      }
-    }
-
-    sc = scope.resolveSession(ast, envBytes, envOff, envLen, envConst)
-    if sc.errKind != parser.ERR_NONE {
-      ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
-      return frameReply(builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol), u8[](cap: 0))
-    }
-
-    entryFnId = ir.compileSessionTurn(ast, sc, a, mod)
-    if entryFnId < 0 || mod.errKind != parser.ERR_NONE {
-      ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
-      return frameReply(builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol), u8[](cap: 0))
-    }
-
-    out = vm.executeEntry(mod, a, entryFnId, fuel, toolResultsJson)
-    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED {
-      // Update const bindings registry for newly declared top-level names
-      for i in 0..sc.sessDeclNames.len {
-        nid = sc.sessDeclNames[i]
-        kh = a.internSlice(ast.nameBytes, ast.nameOff[nid], ast.nameLen[nid])
-        setConstKey(st.constKeys, kh, sc.sessDeclConst[i] == 1)
-      }
-      expHi = st.exportsHi
-      expLo = st.exportsLo
-      if out.status == vm.STATUS_COMPLETED && out.retHi == val.HI_OBJ && !val.isRomHandle(out.retLo) && out.retLo < builtins.NS_BASE {
-        expHi = out.retHi
-        expLo = out.retLo
-      }
-      nextBytes = serializeV2(a, mod, st.turnCount + 1, st.totalFuel + out.fuelUsed, expHi, expLo, st.constKeys, st.metadataJson, st.durableJson)
-      return frameReply(out.json, nextBytes)
-    }
-
     // Faulted or rejected -> atomic rollback (empty new state bytes!)
-    return frameReply(out.json, u8[](cap: 0))
+    return frameReply(res.json, u8[](cap: 0))
   }
 
   fn sessionCall {
+    return sessionCallSlice(stateBytes, fnName, argsJson, toolResultsJson, fuel, 0, maxMem)
+  }
+
+  fn sessionCallSlice {
     st = deserializeV2(stateBytes, maxMem)
     if !st.ok {
       return frameReply(builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), u8[](cap: 0))
     }
-    a = st.a
-    mod = st.mod
-    kh = a.internStr(fnName)
-
-    fnHi = val.HI_PRIM
-    fnLo = val.PRIM_UNDEFINED
-    thisHi = val.HI_PRIM
-    thisLo = val.PRIM_UNDEFINED
-
-    // 1. Check last returned exports object first (Psychoscript Session::call semantics)
-    if st.exportsHi == val.HI_OBJ && !val.isRomHandle(st.exportsLo) && st.exportsLo < a.objCount {
-      if a.hasOwnProp(st.exportsLo, kh) {
-        fv = a.getObjPropByKey(st.exportsLo, kh)
-        fnHi = fv.hi; fnLo = fv.lo
-        thisHi = st.exportsHi; thisLo = st.exportsLo
-      }
+    res = sessionCallLiveSlice(st, fnName, argsJson, toolResultsJson, fuel, sliceFuel, maxMem)
+    if res.ok {
+      nextBytes = sessionSaveLive(res.state)
+      return frameReply(res.json, nextBytes)
     }
-    // 2. Fallback to persisted top-level REPL global function (`globalThis[fnName]`)
-    if fnHi != val.HI_CLOSURE && a.globalObj != arena.NULL_HANDLE && a.globalObj < a.objCount {
-      if a.hasOwnProp(a.globalObj, kh) {
-        fv = a.getObjPropByKey(a.globalObj, kh)
-        fnHi = fv.hi; fnLo = fv.lo
-        thisHi = val.HI_OBJ; thisLo = a.globalObj
-      }
-    }
+    return frameReply(res.json, u8[](cap: 0))
+  }
 
-    if fnHi != val.HI_CLOSURE {
-      return frameReply(builtins.mkFaultedJson("TypeError", "The session has no function " + fnName + ".", 1, 0), u8[](cap: 0))
+  fn sessionResume {
+    st = deserializeV2(stateBytes, maxMem)
+    if !st.ok {
+      return frameReply(builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), u8[](cap: 0))
     }
-
-    out = vm.callSessionFn(mod, a, fnHi, fnLo, thisHi, thisLo, argsJson, fuel, toolResultsJson)
-    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED {
-      nextBytes = serializeV2(a, mod, st.turnCount + 1, st.totalFuel + out.fuelUsed, st.exportsHi, st.exportsLo, st.constKeys, st.metadataJson, st.durableJson)
-      return frameReply(out.json, nextBytes)
+    res = sessionResumeLive(st, toolResultsJson, fuel, sliceFuel, maxMem)
+    if res.ok {
+      nextBytes = sessionSaveLive(res.state)
+      return frameReply(res.json, nextBytes)
     }
-    return frameReply(out.json, u8[](cap: 0))
+    return frameReply(res.json, u8[](cap: 0))
   }
 
   fn sessionVerify {
@@ -1092,7 +1225,15 @@ impl {
         }
       }
     }
-    sb.push("],\"metadata\":")
+    sb.push("],\"vmActive\":")
+    sb.push(builtins.formatNum(a.vmActive + 0.0))
+    sb.push(",\"vmFp\":")
+    sb.push(builtins.formatNum(a.vmFp + 0.0))
+    sb.push(",\"vmSp\":")
+    sb.push(builtins.formatNum(a.vmSp + 0.0))
+    sb.push(",\"remainingFuel\":")
+    sb.push(builtins.formatNum(a.vmRemainingFuel + 0.0))
+    sb.push(",\"metadata\":")
     sb.push(st.metadataJson.len > 0 ? st.metadataJson : "null")
     sb.push("}")
     return sb.str()
@@ -1242,6 +1383,10 @@ impl {
   }
 
   fn sessionEvalLive {
+    return sessionEvalLiveSlice(st, src, toolResultsJson, fuel, 0, maxMem)
+  }
+
+  fn sessionEvalLiveSlice {
     if !st.ok {
       return LiveTurn { ok: false, json: builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), state: st }
     }
@@ -1288,8 +1433,8 @@ impl {
       return LiveTurn { ok: false, json: builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol), state: st }
     }
 
-    out = vm.executeEntry(mod, a, entryFnId, fuel, toolResultsJson)
-    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED {
+    out = vm.executeEntrySlice(mod, a, entryFnId, fuel, sliceFuel, toolResultsJson)
+    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED || out.status == vm.STATUS_YIELDED {
       for i in 0..sc.sessDeclNames.len {
         nid = sc.sessDeclNames[i]
         kh = a.internSlice(ast.nameBytes, ast.nameOff[nid], ast.nameLen[nid])
@@ -1301,12 +1446,13 @@ impl {
         expHi = out.retHi
         expLo = out.retLo
       }
+      nextTurn = out.status == vm.STATUS_COMPLETED ? (st.turnCount + 1) : st.turnCount
       nextSt = SessionState {
         ok: true,
         errMsg: "",
         a: a,
         mod: mod,
-        turnCount: st.turnCount + 1,
+        turnCount: nextTurn,
         totalFuel: st.totalFuel + out.fuelUsed,
         exportsHi: expHi,
         exportsLo: expLo,
@@ -1320,6 +1466,10 @@ impl {
   }
 
   fn sessionCallLive {
+    return sessionCallLiveSlice(st, fnName, argsJson, toolResultsJson, fuel, 0, maxMem)
+  }
+
+  fn sessionCallLiveSlice {
     if !st.ok {
       return LiveTurn { ok: false, json: builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), state: st }
     }
@@ -1350,17 +1500,52 @@ impl {
       return LiveTurn { ok: false, json: builtins.mkFaultedJson("TypeError", "The session has no function " + fnName + ".", 1, 0), state: st }
     }
 
-    out = vm.callSessionFn(mod, a, fnHi, fnLo, thisHi, thisLo, argsJson, fuel, toolResultsJson)
-    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED {
+    out = vm.callSessionFnSlice(mod, a, fnHi, fnLo, thisHi, thisLo, argsJson, fuel, sliceFuel, toolResultsJson)
+    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED || out.status == vm.STATUS_YIELDED {
+      nextTurn = out.status == vm.STATUS_COMPLETED ? (st.turnCount + 1) : st.turnCount
       nextSt = SessionState {
         ok: true,
         errMsg: "",
         a: a,
         mod: mod,
-        turnCount: st.turnCount + 1,
+        turnCount: nextTurn,
         totalFuel: st.totalFuel + out.fuelUsed,
         exportsHi: st.exportsHi,
         exportsLo: st.exportsLo,
+        constKeys: st.constKeys,
+        metadataJson: st.metadataJson,
+        durableJson: st.durableJson,
+      }
+      return LiveTurn { ok: true, json: out.json, state: nextSt }
+    }
+    return LiveTurn { ok: false, json: out.json, state: st }
+  }
+
+  fn sessionResumeLive {
+    if !st.ok {
+      return LiveTurn { ok: false, json: builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), state: st }
+    }
+    a = st.a
+    mod = st.mod
+    if maxMem > 4096 { a.maxMemoryBytes = maxMem }
+    out = vm.resumeExecution(mod, a, toolResultsJson, fuel, sliceFuel)
+    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED || out.status == vm.STATUS_YIELDED {
+      expHi = st.exportsHi
+      expLo = st.exportsLo
+      if out.status == vm.STATUS_COMPLETED && out.retHi == val.HI_OBJ && !val.isRomHandle(out.retLo) && out.retLo < builtins.NS_BASE {
+        expHi = out.retHi
+        expLo = out.retLo
+      }
+      nextTurn = out.status == vm.STATUS_COMPLETED ? (st.turnCount + 1) : st.turnCount
+      nextSt = SessionState {
+        ok: true,
+        errMsg: "",
+        a: a,
+        mod: mod,
+        turnCount: nextTurn,
+        totalFuel: st.totalFuel + out.fuelUsed,
+        exportsHi: expHi,
+        exportsLo: expLo,
         constKeys: st.constKeys,
         metadataJson: st.metadataJson,
         durableJson: st.durableJson,

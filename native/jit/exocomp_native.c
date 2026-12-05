@@ -656,6 +656,56 @@ static void run_stdio_daemon(VerinMachine *m, bool defaultStrict) {
       }
       fputs(out.data, stdout); fputc('\n', stdout); fflush(stdout);
       sb_free(&out); free(cBuf); free(tBuf);
+    } else if (strncmp(line, "SESS_EVAL_SLICE ", 16) == 0) {
+      int sid = -1;
+      long long rFuel = 10000000LL, rSlice = 0LL;
+      unsigned long long rMem = 8ULL * 1024 * 1024;
+      size_t cLen = 0, tLen = 0;
+      if (sscanf(line, "SESS_EVAL_SLICE %d %lld %lld %llu %zu %zu", &sid, &rFuel, &rSlice, &rMem, &cLen, &tLen) != 6) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad SESS_EVAL_SLICE header\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      char *cBuf = (char *)malloc(cLen + 1);
+      char *tBuf = (char *)malloc(tLen + 1);
+      size_t cGot = (cBuf && cLen > 0) ? fread(cBuf, 1, cLen, stdin) : 0;
+      size_t tGot = (tBuf && tLen > 0) ? fread(tBuf, 1, tLen, stdin) : 0;
+      if (cBuf) cBuf[cGot] = '\0';
+      if (tBuf) tBuf[tGot] = '\0';
+      if (sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) {
+        fputs("{\"status\":\"faulted\",\"kind\":\"SessionError\",\"message\":\"Invalid session id\"}\n", stdout);
+        fflush(stdout); free(cBuf); free(tBuf); free(line); continue;
+      }
+      ExoLiveSession *s = &g_sessions[sid];
+      VerinRtHeader *shdr = (VerinRtHeader *)s->m;
+      shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
+      double t0 = now_sec();
+      VerinVal vSrc = verin_str_lit(shdr, cBuf ? cBuf : "", (uint32_t)cGot);
+      VerinVal vTools = verin_str_lit(shdr, tBuf ? tBuf : "", (uint32_t)tGot);
+      VerinVal turn = exocomp_view_sessionEvalLiveSliceJs(s->m, s->stateVal, vSrc, vTools, (double)rFuel, (double)rSlice, (double)rMem);
+      double runUs = (now_sec() - t0) * 1e6;
+      double ok = exocomp_view_sessionTurnOkJs(s->m, turn);
+      VerinVal jv = exocomp_view_sessionTurnJsonJs(s->m, turn);
+      if (ok != 0.0) {
+        s->stateVal = exocomp_view_sessionTurnStateJs(s->m, turn);
+        s->turnsSinceCompact++;
+      }
+      size_t rLen = 0;
+      const char *rPtr = verin_str_ptr(jv, &rLen);
+      StrBuf out; sb_init(&out, rLen + 96);
+      if (rLen >= 2 && rPtr[rLen - 1] == '}') {
+        sb_append(&out, rPtr, rLen - 1);
+        char tbuf[96];
+        snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
+        sb_puts(&out, tbuf);
+      } else {
+        sb_append(&out, rPtr, rLen);
+      }
+      const char *rtEnv = getenv("EXOCOMP_ROUNDTRIP");
+      if (ok != 0.0 && ((rtEnv && rtEnv[0] == '1') || s->turnsSinceCompact >= 256)) {
+        sess_compact_slot(sid);
+      }
+      fputs(out.data, stdout); fputc('\n', stdout); fflush(stdout);
+      sb_free(&out); free(cBuf); free(tBuf);
     } else if (strncmp(line, "SESS_CALL ", 10) == 0) {
       int sid = -1;
       long long rFuel = 10000000LL;
@@ -710,6 +760,124 @@ static void run_stdio_daemon(VerinMachine *m, bool defaultStrict) {
       }
       fputs(out.data, stdout); fputc('\n', stdout); fflush(stdout);
       sb_free(&out); free(fBuf); free(aBuf); free(tBuf);
+    } else if (strncmp(line, "SESS_CALL_SLICE ", 16) == 0) {
+      int sid = -1;
+      long long rFuel = 10000000LL, rSlice = 0LL;
+      unsigned long long rMem = 8ULL * 1024 * 1024;
+      size_t fLen = 0, aLen = 0, tLen = 0;
+      if (sscanf(line, "SESS_CALL_SLICE %d %lld %lld %llu %zu %zu %zu", &sid, &rFuel, &rSlice, &rMem, &fLen, &aLen, &tLen) != 7) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad SESS_CALL_SLICE header\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      char *fBuf = (char *)malloc(fLen + 1);
+      char *aBuf = (char *)malloc(aLen + 1);
+      char *tBuf = (char *)malloc(tLen + 1);
+      size_t fGot = (fBuf && fLen > 0) ? fread(fBuf, 1, fLen, stdin) : 0;
+      size_t aGot = (aBuf && aLen > 0) ? fread(aBuf, 1, aLen, stdin) : 0;
+      size_t tGot = (tBuf && tLen > 0) ? fread(tBuf, 1, tLen, stdin) : 0;
+      if (fBuf) fBuf[fGot] = '\0';
+      if (aBuf) aBuf[aGot] = '\0';
+      if (tBuf) tBuf[tGot] = '\0';
+      if (sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) {
+        fputs("{\"status\":\"faulted\",\"kind\":\"SessionError\",\"message\":\"Invalid session id\"}\n", stdout);
+        fflush(stdout); free(fBuf); free(aBuf); free(tBuf); free(line); continue;
+      }
+      ExoLiveSession *s = &g_sessions[sid];
+      VerinRtHeader *shdr = (VerinRtHeader *)s->m;
+      shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
+      double t0 = now_sec();
+      VerinVal vFn = verin_str_lit(shdr, fBuf ? fBuf : "", (uint32_t)fGot);
+      VerinVal vArgs = verin_str_lit(shdr, (aBuf && aGot > 0) ? aBuf : "[]", (uint32_t)(aGot > 0 ? aGot : 2));
+      VerinVal vTools = verin_str_lit(shdr, (tBuf && tGot > 0) ? tBuf : "", (uint32_t)tGot);
+      VerinVal turn = exocomp_view_sessionCallLiveSliceJs(s->m, s->stateVal, vFn, vArgs, vTools, (double)rFuel, (double)rSlice, (double)rMem);
+      double runUs = (now_sec() - t0) * 1e6;
+      double ok = exocomp_view_sessionTurnOkJs(s->m, turn);
+      VerinVal jv = exocomp_view_sessionTurnJsonJs(s->m, turn);
+      if (ok != 0.0) {
+        s->stateVal = exocomp_view_sessionTurnStateJs(s->m, turn);
+        s->turnsSinceCompact++;
+      }
+      size_t rLen = 0;
+      const char *rPtr = verin_str_ptr(jv, &rLen);
+      StrBuf out; sb_init(&out, rLen + 96);
+      if (rLen >= 2 && rPtr[rLen - 1] == '}') {
+        sb_append(&out, rPtr, rLen - 1);
+        char tbuf[96];
+        snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
+        sb_puts(&out, tbuf);
+      } else {
+        sb_append(&out, rPtr, rLen);
+      }
+      const char *rtEnv = getenv("EXOCOMP_ROUNDTRIP");
+      if (ok != 0.0 && ((rtEnv && rtEnv[0] == '1') || s->turnsSinceCompact >= 256)) {
+        sess_compact_slot(sid);
+      }
+      fputs(out.data, stdout); fputc('\n', stdout); fflush(stdout);
+      sb_free(&out); free(fBuf); free(aBuf); free(tBuf);
+    } else if (strncmp(line, "SESS_RESUME ", 12) == 0) {
+      int sid = -1;
+      long long rFuel = 0LL, rSlice = 0LL;
+      unsigned long long rMem = 8ULL * 1024 * 1024;
+      size_t tLen = 0;
+      if (sscanf(line, "SESS_RESUME %d %lld %lld %llu %zu", &sid, &rFuel, &rSlice, &rMem, &tLen) != 5) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad SESS_RESUME header\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      char *tBuf = (char *)malloc(tLen + 1);
+      size_t tGot = (tBuf && tLen > 0) ? fread(tBuf, 1, tLen, stdin) : 0;
+      if (tBuf) tBuf[tGot] = '\0';
+      if (sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) {
+        fputs("{\"status\":\"faulted\",\"kind\":\"SessionError\",\"message\":\"Invalid session id\"}\n", stdout);
+        fflush(stdout); free(tBuf); free(line); continue;
+      }
+      ExoLiveSession *s = &g_sessions[sid];
+      VerinRtHeader *shdr = (VerinRtHeader *)s->m;
+      shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
+      double t0 = now_sec();
+      VerinVal vTools = verin_str_lit(shdr, (tBuf && tGot > 0) ? tBuf : "", (uint32_t)tGot);
+      VerinVal turn = exocomp_view_sessionResumeLiveJs(s->m, s->stateVal, vTools, (double)rFuel, (double)rSlice, (double)rMem);
+      double runUs = (now_sec() - t0) * 1e6;
+      double ok = exocomp_view_sessionTurnOkJs(s->m, turn);
+      VerinVal jv = exocomp_view_sessionTurnJsonJs(s->m, turn);
+      if (ok != 0.0) {
+        s->stateVal = exocomp_view_sessionTurnStateJs(s->m, turn);
+        s->turnsSinceCompact++;
+      }
+      size_t rLen = 0;
+      const char *rPtr = verin_str_ptr(jv, &rLen);
+      StrBuf out; sb_init(&out, rLen + 96);
+      if (rLen >= 2 && rPtr[rLen - 1] == '}') {
+        sb_append(&out, rPtr, rLen - 1);
+        char tbuf[96];
+        snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
+        sb_puts(&out, tbuf);
+      } else {
+        sb_append(&out, rPtr, rLen);
+      }
+      const char *rtEnv = getenv("EXOCOMP_ROUNDTRIP");
+      if (ok != 0.0 && ((rtEnv && rtEnv[0] == '1') || s->turnsSinceCompact >= 256)) {
+        sess_compact_slot(sid);
+      }
+      fputs(out.data, stdout); fputc('\n', stdout); fflush(stdout);
+      sb_free(&out); free(tBuf);
+    } else if (strncmp(line, "SESS_VERIFY ", 12) == 0) {
+      size_t bLen = 0;
+      if (sscanf(line, "SESS_VERIFY %zu", &bLen) != 1) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad SESS_VERIFY header\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      uint8_t *bBuf = (uint8_t *)malloc(bLen > 0 ? bLen : 1);
+      size_t bGot = (bBuf && bLen > 0) ? fread(bBuf, 1, bLen, stdin) : 0;
+      VerinRtHeader *hdr = (VerinRtHeader *)m;
+      verin_rt_reset_step(hdr);
+      hdr->fuel_limit = 2147483647; hdr->fuel_remaining = 2147483647;
+      VerinVal vBytes = verin_bytes_view_c(hdr, bBuf, bGot);
+      VerinVal vRes = exocomp_view_sessionVerifyJs(m, vBytes);
+      size_t rLen = 0;
+      const char *rPtr = verin_str_ptr(vRes, &rLen);
+      fwrite(rPtr, 1, rLen, stdout); fputc('\n', stdout); fflush(stdout);
+      verin_rt_reset_step(hdr);
+      free(bBuf);
     } else if (strncmp(line, "SESS_SAVE ", 10) == 0) {
       int sid = -1;
       if (sscanf(line, "SESS_SAVE %d", &sid) != 1 || sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) {
