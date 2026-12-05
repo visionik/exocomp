@@ -56,6 +56,14 @@ interface {
     state: SessionState
   }
 
+  /// Pre-verified in-memory compiled script (shares immutable ROM slabs & verified bytecode across runs).
+  struct CompiledScript {
+    ok: bool
+    errJson: str
+    mod: bytecode.BytecodeModule
+    tmpl: arena.Arena
+  }
+
   /// Create a fresh stateful REPL session and return its signed `EXOC v2` binary state.
   fn sessionCreate(maxMem: int, metadataJson: str): bytes
 
@@ -85,6 +93,12 @@ interface {
 
   /// Execute pre-compiled verified `EXOB` bytecode bytes directly (skips lex/parse/scope/IR).
   fn evalCompiled(bcBytes: bytes, toolResultsJson: str, fuel: int, maxMem: int): str
+
+  /// Compile & statically verify TS/JS once into an in-memory `CompiledScript` template.
+  fn compileLiveScript(src: str): CompiledScript
+
+  /// Execute a pre-verified `CompiledScript` directly (zero parse, zero EXOB decode, zero ROM rebuild, zero re-verify).
+  fn evalLiveScript(cs: CompiledScript, toolResultsJson: str, fuel: int, maxMem: int): str
 
   /// Create a live resident in-memory session (zero EXOC v2 encode/decode between turns).
   fn sessionCreateLive(maxMem: int, metadataJson: str): SessionState
@@ -1054,7 +1068,9 @@ impl {
           if a.vmFrPc[fi] > mod.fnCodeLen[fid] { return failRestore("CALLSTACK frame PC out of bounds") }
           if a.vmFrBase[fi] + mod.fnNumRegs[fid] > a.vmSp { return failRestore("CALLSTACK frame register window exceeds sp") }
           if a.vmFrRetReg[fi] >= vm.REG_STACK_CAP { return failRestore("CALLSTACK frame retReg out of bounds") }
-          if a.vmFrIsCtor[fi] != 0 && a.vmFrCtorObj[fi] != arena.NULL_HANDLE && a.vmFrCtorObj[fi] >= a.objCount { return failRestore("CALLSTACK frame ctorObj out of bounds") }
+          if a.vmFrIsCtor[fi] > 2 { return failRestore("CALLSTACK frame isCtor flag invalid") }
+          if a.vmFrIsCtor[fi] == 1 && a.vmFrCtorObj[fi] != arena.NULL_HANDLE && a.vmFrCtorObj[fi] >= a.objCount { return failRestore("CALLSTACK frame ctorObj out of bounds") }
+          if a.vmFrIsCtor[fi] == 2 && a.vmFrCbRes[fi] >= vm.REG_STACK_CAP { return failRestore("CALLSTACK frame gen doneReg out of bounds") }
           if a.vmFrPromId[fi] >= 0 && a.vmFrPromId[fi] >= a.promCount { return failRestore("CALLSTACK frame promId out of bounds") }
           if a.vmFrGenId[fi] >= 0 && a.vmFrGenId[fi] >= a.frameCount { return failRestore("CALLSTACK frame genId out of bounds") }
         } else {
@@ -1564,5 +1580,63 @@ impl {
 
   fn sessionRestoreLive {
     return deserializeV2(stateBytes, maxMem)
+  }
+
+  fn compileLiveScript {
+    ast = parser.parse(src)
+    if ast.errKind != parser.ERR_NONE {
+      ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return CompiledScript {
+        ok: false,
+        errJson: builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol),
+        mod: bytecode.BytecodeModule.makeEmpty(),
+        tmpl: arena.Arena.new(4096),
+      }
+    }
+    sc = scope.resolve(ast)
+    if sc.errKind != parser.ERR_NONE {
+      ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return CompiledScript {
+        ok: false,
+        errJson: builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol),
+        mod: bytecode.BytecodeModule.makeEmpty(),
+        tmpl: arena.Arena.new(4096),
+      }
+    }
+    a = arena.Arena.new(262144)
+    mod = ir.compile(ast, sc, a)
+    if mod.errKind != parser.ERR_NONE {
+      ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return CompiledScript {
+        ok: false,
+        errJson: builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol),
+        mod: bytecode.BytecodeModule.makeEmpty(),
+        tmpl: arena.Arena.new(4096),
+      }
+    }
+    vr = bytecode.verify(mod, 64)
+    if !vr.ok {
+      return CompiledScript {
+        ok: false,
+        errJson: builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0),
+        mod: bytecode.BytecodeModule.makeEmpty(),
+        tmpl: arena.Arena.new(4096),
+      }
+    }
+    return CompiledScript {
+      ok: true,
+      errJson: "",
+      mod: mod,
+      tmpl: a,
+    }
+  }
+
+  fn evalLiveScript {
+    if !cs.ok {
+      return cs.errJson
+    }
+    memCap = maxMem > 4096 ? maxMem : 4096
+    a = arena.Arena.cloneCompiledTemplate(cs.tmpl, memCap)
+    return vm.executeVerified(cs.mod, a, fuel, toolResultsJson)
   }
 }

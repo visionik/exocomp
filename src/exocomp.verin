@@ -270,6 +270,10 @@ view sessionResumeJs(stateBytes: bytes, toolResultsJson: str, fuel: int, sliceFu
 view sessionVerifyJs(stateBytes: bytes): str = session.sessionVerify(stateBytes)
 view compileBytecodeJs(src: str): bytes = session.compileBytecodeBytes(src)
 view evalCompiledJs(bcBytes: bytes, toolResultsJson: str, fuel: int, maxMem: int): str = session.evalCompiled(bcBytes, toolResultsJson, fuel, maxMem)
+view compileLiveScriptJs(src: str): session.CompiledScript = session.compileLiveScript(src)
+view evalLiveScriptJs(cs: session.CompiledScript, toolResultsJson: str, fuel: int, maxMem: int): str = session.evalLiveScript(cs, toolResultsJson, fuel, maxMem)
+view compiledScriptOkJs(cs: session.CompiledScript): int = cs.ok ? 1 : 0
+view compiledScriptErrJs(cs: session.CompiledScript): str = cs.errJson
 view sessionCreateLiveJs(maxMem: int, metadataJson: str): session.SessionState = session.sessionCreateLive(maxMem, metadataJson)
 view sessionEvalLiveJs(st: session.SessionState, src: str, toolResultsJson: str, fuel: int, maxMem: int): session.LiveTurn = session.sessionEvalLive(st, src, toolResultsJson, fuel, maxMem)
 view sessionEvalLiveSliceJs(st: session.SessionState, src: str, toolResultsJson: str, fuel: int, sliceFuel: int, maxMem: int): session.LiveTurn = session.sessionEvalLiveSlice(st, src, toolResultsJson, fuel, sliceFuel, maxMem)

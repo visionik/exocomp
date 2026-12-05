@@ -27,15 +27,22 @@ static VerinVal verin_bytes_view_c(VerinRtHeader *hdr, const uint8_t *data, size
   return verin_tbuf_view_str(hdr, s);
 }
 
-// ---- 32-entry in-process EXOB compiled-bytecode LRU cache ----
+static VerinVal verin_str_copy_c(VerinRtHeader *hdr, const char *s, size_t len) {
+  if (!s || len == 0) return verin_str_lit(hdr, "", 0);
+  VerinVal b = verin_str_builder_new(hdr);
+  b = verin_str_builder_push(hdr, b, verin_str_lit(hdr, s, (uint32_t)len));
+  return verin_str_builder_str(hdr, b);
+}
+
+// ---- 32-entry in-process live CompiledScript LRU cache (zero EXOB decode, zero ROM rebuild, pre-verified) ----
 #define EXO_BC_CACHE_SIZE 32
 typedef struct ExoBcCacheEntry {
   uint64_t hash;
   uint64_t lastUse;
   char *src;
   size_t srcLen;
-  uint8_t *bc;
-  size_t bcLen;
+  VerinMachine *cm;
+  VerinVal csVal;
 } ExoBcCacheEntry;
 
 static ExoBcCacheEntry g_bc_cache[EXO_BC_CACHE_SIZE];
@@ -50,21 +57,28 @@ static uint64_t fnv1a_64_src(const char *s, size_t n) {
   return h;
 }
 
+static void bc_cache_free_slot(int i) {
+  free(g_bc_cache[i].src);
+  if (g_bc_cache[i].cm) {
+    exocomp_machine_free(g_bc_cache[i].cm);
+  }
+  g_bc_cache[i].src = NULL;
+  g_bc_cache[i].cm = NULL;
+  g_bc_cache[i].csVal = 0;
+  g_bc_cache[i].srcLen = 0;
+  g_bc_cache[i].lastUse = 0;
+  g_bc_cache[i].hash = 0;
+}
+
 static void bc_cache_free_all(void) {
   for (int i = 0; i < EXO_BC_CACHE_SIZE; ++i) {
-    free(g_bc_cache[i].src);
-    free(g_bc_cache[i].bc);
-    g_bc_cache[i].src = NULL;
-    g_bc_cache[i].bc = NULL;
-    g_bc_cache[i].srcLen = 0;
-    g_bc_cache[i].bcLen = 0;
-    g_bc_cache[i].lastUse = 0;
+    bc_cache_free_slot(i);
   }
 }
 
 static const ExoBcCacheEntry *bc_cache_lookup(const char *src, size_t srcLen, uint64_t h) {
   for (int i = 0; i < EXO_BC_CACHE_SIZE; ++i) {
-    if (g_bc_cache[i].bc && g_bc_cache[i].hash == h && g_bc_cache[i].srcLen == srcLen &&
+    if (g_bc_cache[i].cm && g_bc_cache[i].hash == h && g_bc_cache[i].srcLen == srcLen &&
         (srcLen == 0 || memcmp(g_bc_cache[i].src, src, srcLen) == 0)) {
       g_bc_cache[i].lastUse = ++g_bc_clock;
       return &g_bc_cache[i];
@@ -73,29 +87,52 @@ static const ExoBcCacheEntry *bc_cache_lookup(const char *src, size_t srcLen, ui
   return NULL;
 }
 
-static const ExoBcCacheEntry *bc_cache_insert(const char *src, size_t srcLen, uint64_t h,
-                                              const uint8_t *bc, size_t bcLen) {
+static const ExoBcCacheEntry *bc_cache_compile_and_insert(const char *src, size_t srcLen, uint64_t h,
+                                                          char **errStrOut, size_t *errLenOut) {
+  if (errStrOut) *errStrOut = NULL;
+  if (errLenOut) *errLenOut = 0;
+  VerinMachine *cm = exocomp_machine_new(2147483647, 1);
+  if (!cm) return NULL;
+  exocomp_machine_start(cm);
+  VerinRtHeader *chdr = (VerinRtHeader *)cm;
+  chdr->fuel_limit = 2147483647;
+  chdr->fuel_remaining = 2147483647;
+  VerinVal vSrc = verin_str_lit(chdr, src, (uint32_t)srcLen);
+  VerinVal cs = exocomp_view_compileLiveScriptJs(cm, vSrc);
+  if (exocomp_view_compiledScriptOkJs(cm, cs) == 0.0) {
+    if (errStrOut && errLenOut) {
+      VerinVal ev = exocomp_view_compiledScriptErrJs(cm, cs);
+      size_t eLen = 0;
+      const char *ePtr = verin_str_ptr(ev, &eLen);
+      char *cp = (char *)malloc(eLen + 1);
+      if (cp) {
+        if (eLen > 0) memcpy(cp, ePtr, eLen);
+        cp[eLen] = '\0';
+        *errStrOut = cp;
+        *errLenOut = eLen;
+      }
+    }
+    exocomp_machine_free(cm);
+    return NULL;
+  }
   int slot = 0;
   uint64_t oldest = UINT64_MAX;
   for (int i = 0; i < EXO_BC_CACHE_SIZE; ++i) {
-    if (!g_bc_cache[i].bc) { slot = i; break; }
+    if (!g_bc_cache[i].cm) { slot = i; break; }
     if (g_bc_cache[i].lastUse < oldest) { oldest = g_bc_cache[i].lastUse; slot = i; }
   }
-  free(g_bc_cache[slot].src);
-  free(g_bc_cache[slot].bc);
+  bc_cache_free_slot(slot);
   g_bc_cache[slot].src = (char *)malloc(srcLen + 1);
-  g_bc_cache[slot].bc = (uint8_t *)malloc(bcLen > 0 ? bcLen : 1);
-  if (!g_bc_cache[slot].src || !g_bc_cache[slot].bc) {
-    free(g_bc_cache[slot].src); free(g_bc_cache[slot].bc);
-    g_bc_cache[slot].src = NULL; g_bc_cache[slot].bc = NULL;
+  if (!g_bc_cache[slot].src) {
+    exocomp_machine_free(cm);
     return NULL;
   }
   if (srcLen > 0) memcpy(g_bc_cache[slot].src, src, srcLen);
   g_bc_cache[slot].src[srcLen] = '\0';
-  if (bcLen > 0) memcpy(g_bc_cache[slot].bc, bc, bcLen);
+  g_bc_cache[slot].cm = cm;
+  g_bc_cache[slot].csVal = cs;
   g_bc_cache[slot].hash = h;
   g_bc_cache[slot].srcLen = srcLen;
-  g_bc_cache[slot].bcLen = bcLen;
   g_bc_cache[slot].lastUse = ++g_bc_clock;
   return &g_bc_cache[slot];
 }
@@ -400,7 +437,7 @@ static char *dispatch_eval_json(VerinMachine *m, const char *src, size_t srcLen,
     }
   }
 
-  // Fallback / explicit --mode dyn: run pure-Verin bytecode VM (with in-process EXOB bytecode LRU cache)
+  // Fallback / explicit --mode dyn: run pure-Verin bytecode VM (with live pre-verified CompiledScript LRU cache)
   verin_rt_reset_step(hdr);
   hdr->fuel_limit = 2147483647;
   hdr->fuel_remaining = 2147483647;
@@ -408,31 +445,30 @@ static char *dispatch_eval_json(VerinMachine *m, const char *src, size_t srcLen,
   uint64_t srcHash = fnv1a_64_src(src, srcLen);
   const ExoBcCacheEntry *ce = bc_cache_lookup(src, srcLen, srcHash);
   if (!ce) {
-    VerinVal vSrc = verin_str_lit(hdr, src, (uint32_t)srcLen);
-    VerinBytesView bv = exocomp_view_compileBytecodeJs_bytes(m, vSrc);
-    if (bv.len > 0 && bv.ptr && bv.ptr[0] == '{') {
+    char *errStr = NULL;
+    size_t errLen = 0;
+    ce = bc_cache_compile_and_insert(src, srcLen, srcHash, &errStr, &errLen);
+    if (!ce && errStr && errLen > 0) {
       double runUs = (now_sec() - t0) * 1e6;
-      if (bv.len >= 2 && bv.ptr[bv.len - 1] == '}') {
-        sb_append(&out, (const char *)bv.ptr, bv.len - 1);
+      if (errLen >= 2 && errStr[errLen - 1] == '}') {
+        sb_append(&out, errStr, errLen - 1);
         char tbuf[96];
         snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
         sb_puts(&out, tbuf);
       } else {
-        sb_append(&out, (const char *)bv.ptr, bv.len);
+        sb_append(&out, errStr, errLen);
       }
+      free(errStr);
       verin_rt_reset_step(hdr);
       if (outRc) *outRc = 0;
       return out.data;
     }
-    if (bv.len >= 16 && bv.ptr && memcmp(bv.ptr, "EXOB", 4) == 0) {
-      ce = bc_cache_insert(src, srcLen, srcHash, bv.ptr, bv.len);
-    }
+    free(errStr);
   }
   VerinVal vRes;
   if (ce) {
-    VerinVal vBc = verin_bytes_view_c(hdr, ce->bc, ce->bcLen);
     VerinVal vEmpty = verin_str_lit(hdr, "", 0);
-    vRes = exocomp_view_evalCompiledJs(m, vBc, vEmpty, (double)fuel, (double)maxMem);
+    vRes = exocomp_view_evalLiveScriptJs(m, ce->csVal, vEmpty, (double)fuel, (double)maxMem);
   } else {
     VerinVal vSrc = verin_str_lit(hdr, src, (uint32_t)srcLen);
     vRes = exocomp_view_evalJs(m, vSrc, (double)fuel, (double)maxMem);
@@ -536,29 +572,28 @@ static void run_stdio_daemon(VerinMachine *m, bool defaultStrict) {
       StrBuf out; sb_init(&out, 256);
       bool handledErr = false;
       if (!ce) {
-        VerinVal vSrc = verin_str_lit(hdr, cStr, (uint32_t)cGot);
-        VerinBytesView bv = exocomp_view_compileBytecodeJs_bytes(m, vSrc);
-        if (bv.len > 0 && bv.ptr && bv.ptr[0] == '{') {
+        char *errStr = NULL;
+        size_t errLen = 0;
+        ce = bc_cache_compile_and_insert(cStr, cGot, srcHash, &errStr, &errLen);
+        if (!ce && errStr && errLen > 0) {
           double runUs = (now_sec() - t0) * 1e6;
-          if (bv.len >= 2 && bv.ptr[bv.len - 1] == '}') {
-            sb_append(&out, (const char *)bv.ptr, bv.len - 1);
+          if (errLen >= 2 && errStr[errLen - 1] == '}') {
+            sb_append(&out, errStr, errLen - 1);
             char tbuf[96];
             snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
             sb_puts(&out, tbuf);
           } else {
-            sb_append(&out, (const char *)bv.ptr, bv.len);
+            sb_append(&out, errStr, errLen);
           }
           handledErr = true;
-        } else if (bv.len >= 16 && bv.ptr && memcmp(bv.ptr, "EXOB", 4) == 0) {
-          ce = bc_cache_insert(cStr, cGot, srcHash, bv.ptr, bv.len);
         }
+        free(errStr);
       }
       if (!handledErr) {
         VerinVal vTools = verin_str_lit(hdr, tBuf ? tBuf : "[]", (uint32_t)tGot);
         VerinVal vRes;
         if (ce) {
-          VerinVal vBc = verin_bytes_view_c(hdr, ce->bc, ce->bcLen);
-          vRes = exocomp_view_evalCompiledJs(m, vBc, vTools, (double)rFuel, (double)rMem);
+          vRes = exocomp_view_evalLiveScriptJs(m, ce->csVal, vTools, (double)rFuel, (double)rMem);
         } else {
           VerinVal vSrc = verin_str_lit(hdr, cStr, (uint32_t)cGot);
           vRes = exocomp_view_evalWithTools(m, vSrc, vTools, (double)rFuel, (double)rMem);
@@ -597,7 +632,7 @@ static void run_stdio_daemon(VerinMachine *m, bool defaultStrict) {
       exocomp_machine_start(sm);
       VerinRtHeader *shdr = (VerinRtHeader *)sm;
       shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
-      VerinVal vMeta = verin_str_lit(shdr, (mBuf && mGot > 0) ? mBuf : "null", (uint32_t)(mGot > 0 ? mGot : 4));
+      VerinVal vMeta = (mBuf && mGot > 0) ? verin_str_copy_c(shdr, mBuf, mGot) : verin_str_lit(shdr, "null", 4);
       g_sessions[sid].active = true;
       g_sessions[sid].m = sm;
       g_sessions[sid].maxMem = (uint32_t)(rMem < 4096 ? 4096 : rMem);

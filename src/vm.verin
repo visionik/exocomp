@@ -41,6 +41,8 @@ interface {
   fn execute(mod: bytecode.BytecodeModule, var a: arena.Arena, fuelLimit: int): str
   /// Execute with optional pre-supplied host tool call results JSON (`[{"id":0,"ok":true,"value":...}]`).
   fn executeWithTools(mod: bytecode.BytecodeModule, var a: arena.Arena, fuelLimit: int, toolResultsJson: str): str
+  /// Execute a module already statically verified at compile time (used by CompiledScript cache).
+  fn executeVerified(mod: bytecode.BytecodeModule, var a: arena.Arena, fuelLimit: int, toolResultsJson: str): str
   /// Execute a specific entry function ID (used by stateful REPL sessions) and return structured outcome.
   fn executeEntry(mod: bytecode.BytecodeModule, var a: arena.Arena, entryFnId: int, fuelLimit: int, toolResultsJson: str): ExecOutcome
   /// Execute a specific entry function ID with optional cooperative fuel-slice preemption (`sliceFuel > 0`).
@@ -649,7 +651,7 @@ impl {
               sb.push(builtins.valToStr(a, eh, el))
             }
           }
-          resV = val.mkStr(a.internStr(sb.str()))
+          resV = val.mkStr(a.allocLongStr(sb.str()))
         }
       }
       38, 39 => {
@@ -804,7 +806,7 @@ impl {
         if argc == 0 || val.isUndefined(regsHi[argStart], regsLo[argStart]) || val.isFn(regsHi[argStart]) {
           resV = val.mkUndefined()
         } else {
-          resV = val.mkStr(a.internStr(builtins.jsJsonStringify(a, regsHi[argStart], regsLo[argStart], 0)))
+          resV = val.mkStr(a.allocLongStr(builtins.jsJsonStringify(a, regsHi[argStart], regsLo[argStart], 0)))
         }
       }
       71 => {
@@ -1066,8 +1068,29 @@ impl {
 
   fn execHostToolCall(
     var a: arena.Arena, nameH: int, regsHi: u32[], regsLo: u32[], argStart: int, argc: int,
-    preResArr: int
+    preResArr: int, preToolMap: i32[], preOkKh: int, preValKh: int, preErrKh: int
   ): int {
+    promId = a.allocPromise()
+    callId = a.toolCount
+    // Fast O(1) path if host pre-supplied a result for this tool call ID (skips JSON arg serialization!)
+    if preResArr != arena.NULL_HANDLE && callId < preToolMap.len {
+      ri = preToolMap[callId]
+      if ri >= 0 {
+        a.allocToolCall(nameH, val.mkRomHandle(arena.ROM_STR_EMPTY), promId)
+        el = a.getArrElem(preResArr, ri)
+        a.toolResolved[callId] = 1
+        okV = a.getObjPropByKey(el.lo, preOkKh)
+        if builtins.valToBool(a, okV.hi, okV.lo) {
+          vv = a.getObjPropByKey(el.lo, preValKh)
+          a.settlePromise(promId, arena.PROM_FULFILLED, vv.hi, vv.lo)
+        } else {
+          ev = a.getObjPropByKey(el.lo, preErrKh)
+          eObj = mkErrorObj(a, arena.ROM_STR_ERROR, builtins.valToStr(a, ev.hi, ev.lo))
+          a.settlePromise(promId, arena.PROM_REJECTED, eObj.hi, eObj.lo)
+        }
+        return promId
+      }
+    }
     // Serialize tool arguments array as JSON string (SPEC Section 5.3)
     sb = str.builder(cap: 64)
     sb.push.byte(91) // '['
@@ -1076,36 +1099,8 @@ impl {
       sb.push(builtins.jsJsonStringify(a, regsHi[argStart + i], regsLo[argStart + i], 0))
     }
     sb.push.byte(93) // ']'
-    argsH = a.internStr(sb.str())
-    promId = a.allocPromise()
-    callId = a.allocToolCall(nameH, argsH, promId)
-    // Check if host pre-supplied a result for this tool call ID
-    if preResArr != arena.NULL_HANDLE {
-      nRes = a.arrLength(preResArr)
-      idKh = a.internStr("id")
-      okKh = a.internStr("ok")
-      valKh = a.internStr("value")
-      errKh = a.internStr("error")
-      for ri in 0..nRes {
-        el = a.getArrElem(preResArr, ri)
-        if el.hi == val.HI_OBJ {
-          idV = a.getObjPropByKey(el.lo, idKh)
-          if val.isNum(idV.hi) && int(val.toFloat(idV.hi, idV.lo)) == callId {
-            a.toolResolved[callId] = 1
-            okV = a.getObjPropByKey(el.lo, okKh)
-            if builtins.valToBool(a, okV.hi, okV.lo) {
-              vv = a.getObjPropByKey(el.lo, valKh)
-              a.settlePromise(promId, arena.PROM_FULFILLED, vv.hi, vv.lo)
-            } else {
-              ev = a.getObjPropByKey(el.lo, errKh)
-              eObj = mkErrorObj(a, arena.ROM_STR_ERROR, builtins.valToStr(a, ev.hi, ev.lo))
-              a.settlePromise(promId, arena.PROM_REJECTED, eObj.hi, eObj.lo)
-            }
-            break
-          }
-        }
-      }
-    }
+    argsH = a.allocLongStr(sb.str())
+    a.allocToolCall(nameH, argsH, promId)
     return promId
   }
 
@@ -2044,7 +2039,12 @@ impl {
 
   fn executeWithTools {
     outVal = u32[4]
-    return executeCore(mod, a, 0, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, 0, toolResultsJson, false, outVal)
+    return executeCore(mod, a, 0, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, 0, toolResultsJson, false, false, outVal)
+  }
+
+  fn executeVerified {
+    outVal = u32[4]
+    return executeCore(mod, a, 0, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, 0, toolResultsJson, false, true, outVal)
   }
 
   fn executeEntry {
@@ -2053,7 +2053,7 @@ impl {
 
   fn executeEntrySlice {
     outVal = u32[4]
-    js = executeCore(mod, a, entryFnId, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, sliceFuel, toolResultsJson, false, outVal)
+    js = executeCore(mod, a, entryFnId, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, sliceFuel, toolResultsJson, false, false, outVal)
     return ExecOutcome {
       status: outVal[0],
       retHi: outVal[1],
@@ -2084,7 +2084,7 @@ impl {
       }
     }
     targetFnId = a.closFnId[fnLo]
-    js = executeCore(mod, a, targetFnId, fnLo, thisHi, thisLo, argsArr, fuelLimit, sliceFuel, toolResultsJson, false, outVal)
+    js = executeCore(mod, a, targetFnId, fnLo, thisHi, thisLo, argsArr, fuelLimit, sliceFuel, toolResultsJson, false, false, outVal)
     return ExecOutcome {
       status: outVal[0],
       retHi: outVal[1],
@@ -2103,7 +2103,7 @@ impl {
     if toolResultsJson.len > 0 {
       applyPendingToolResults(a, toolResultsJson)
     }
-    js = executeCore(mod, a, a.vmEntryFnId, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, sliceFuel, "", true, outVal)
+    js = executeCore(mod, a, a.vmEntryFnId, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, sliceFuel, "", true, false, outVal)
     return ExecOutcome {
       status: outVal[0],
       retHi: outVal[1],
@@ -2125,6 +2125,7 @@ impl {
     sliceFuel: int,
     toolResultsJson: str,
     resuming: bool,
+    skipVerify: bool,
     outVal: u32[]
   ): str {
     outVal[0] = STATUS_FAULTED
@@ -2139,11 +2140,13 @@ impl {
       return builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol)
     }
 
-    // 2. MANDATORY pre-execution static Bytecode Verifier (SPEC Section 4.3)
-    vr = bytecode.verify(mod, 64)
-    if !vr.ok {
-      outVal[0] = STATUS_REJECTED
-      return builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0)
+    // 2. MANDATORY pre-execution static Bytecode Verifier (SPEC Section 4.3; skipped only when pre-verified by CompiledScript cache)
+    if !skipVerify {
+      vr = bytecode.verify(mod, 64)
+      if !vr.ok {
+        outVal[0] = STATUS_REJECTED
+        return builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0)
+      }
     }
     if entryFnId < 0 || entryFnId >= mod.fnCount {
       outVal[0] = STATUS_REJECTED
@@ -2227,8 +2230,12 @@ impl {
       frGenId[0] = -1
     }
 
-    // Parse optional pre-supplied host tool results JSON array
+    // Parse optional pre-supplied host tool results JSON array & build O(1) callId -> index map!
     preToolResArr = arena.NULL_HANDLE
+    preToolMap = i32[](cap: 0)
+    preOkKh = 0
+    preValKh = 0
+    preErrKh = 0
     if toolResultsJson.len > 0 {
       tb = bytes(toolResultsJson)
       tst = i32[2]
@@ -2236,6 +2243,38 @@ impl {
       trv = jsonParseVal(a, toolResultsJson, tb, tst, 0)
       if tst[1] == 0 && trv.hi == val.HI_ARR {
         preToolResArr = trv.lo
+        nPre = a.arrLength(preToolResArr)
+        if nPre > 0 {
+          preIdKh = a.internStr("id")
+          preOkKh = a.internStr("ok")
+          preValKh = a.internStr("value")
+          preErrKh = a.internStr("error")
+          maxCid = -1
+          for pi in 0..nPre {
+            el = a.getArrElem(preToolResArr, pi)
+            if el.hi == val.HI_OBJ {
+              idV = a.getObjPropByKey(el.lo, preIdKh)
+              if val.isNum(idV.hi) {
+                cid = int(val.toFloat(idV.hi, idV.lo))
+                if cid >= 0 && cid < 65536 && cid > maxCid { maxCid = cid }
+              }
+            }
+          }
+          if maxCid >= 0 {
+            preToolMap = i32[maxCid + 1]
+            for mi in 0..(maxCid + 1) { preToolMap[mi] = -1 }
+            for pi in 0..nPre {
+              el = a.getArrElem(preToolResArr, pi)
+              if el.hi == val.HI_OBJ {
+                idV = a.getObjPropByKey(el.lo, preIdKh)
+                if val.isNum(idV.hi) {
+                  cid = int(val.toFloat(idV.hi, idV.lo))
+                  if cid >= 0 && cid <= maxCid { preToolMap[cid] = pi }
+                }
+              }
+            }
+          }
+        }
       }
     }
 
@@ -2702,8 +2741,8 @@ impl {
                 regsHi[base + ra] = val.HI_STR; regsLo[base + ra] = l1
               } else {
                 tot = n1 + n2
-                isR1 = !r1 && l1 < a.strRopeL.len && a.strRopeL[l1] != arena.NULL_HANDLE
-                isR2 = !r2 && l2 < a.strRopeL.len && a.strRopeL[l2] != arena.NULL_HANDLE
+                isR1 = !r1 && l1 < a.strRopeL.len && a.strRopeL[l1] < arena.STR_UNINTERNED
+                isR2 = !r2 && l2 < a.strRopeL.len && a.strRopeL[l2] < arena.STR_UNINTERNED
                 if tot > 32 || isR1 || isR2 {
                   nxtM = a.memBytes + 16
                   if nxtM > a.maxMemoryBytes {
@@ -3864,7 +3903,7 @@ impl {
 
           // Phase 3: Host Tool Call (`tools.<ns>.<fn>(...args)`) -> returns pending/settled Promise!
           if fnHi == val.HI_TOOL_NS {
-            pid = execHostToolCall(a, fnLo, regsHi, regsLo, argStart, argc, preToolResArr)
+            pid = execHostToolCall(a, fnLo, regsHi, regsLo, argStart, argc, preToolResArr, preToolMap, preOkKh, preValKh, preErrKh)
             regsHi[base + ra] = val.HI_PROMISE
             regsLo[base + ra] = pid
             continue
@@ -4043,7 +4082,7 @@ impl {
             }
             if nfId == builtins.NF_MAP_GET && thisHi == val.HI_MAP {
               kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
-              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              if kH == val.HI_STR && a.isUninternedStr(kL) { kL = a.ensureInterned(kL) }
               gv = a.cols.mapGet(thisLo, kH, kL)
               regsHi[base + ra] = gv.hi; regsLo[base + ra] = gv.lo
               fuel -= 1
@@ -4051,7 +4090,7 @@ impl {
             }
             if nfId == builtins.NF_MAP_HAS && thisHi == val.HI_MAP {
               kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
-              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              if kH == val.HI_STR && a.isUninternedStr(kL) { kL = a.ensureInterned(kL) }
               regsHi[base + ra] = val.HI_PRIM
               regsLo[base + ra] = a.cols.mapHas(thisLo, kH, kL) ? val.PRIM_TRUE : val.PRIM_FALSE
               fuel -= 1
@@ -4059,7 +4098,7 @@ impl {
             }
             if nfId == builtins.NF_MAP_SET && thisHi == val.HI_MAP {
               kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
-              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              if kH == val.HI_STR && a.isUninternedStr(kL) { kL = a.ensureInterned(kL) }
               vH = argc >= 2 ? regsHi[argStart + 1] : val.HI_PRIM; vL = argc >= 2 ? regsLo[argStart + 1] : val.PRIM_UNDEFINED
               cs = a.cols
               cs.mapSet(thisLo, kH, kL, vH, vL)
@@ -4068,9 +4107,20 @@ impl {
               fuel -= 1
               continue
             }
+            if nfId == builtins.NF_MAP_DELETE && thisHi == val.HI_MAP {
+              kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if kH == val.HI_STR && a.isUninternedStr(kL) { kL = a.ensureInterned(kL) }
+              cs = a.cols
+              delOk = cs.mapDelete(thisLo, kH, kL)
+              a.cols = cs
+              regsHi[base + ra] = val.HI_PRIM
+              regsLo[base + ra] = delOk ? val.PRIM_TRUE : val.PRIM_FALSE
+              fuel -= 1
+              continue
+            }
             if nfId == builtins.NF_SET_HAS && thisHi == val.HI_SET {
               kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
-              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              if kH == val.HI_STR && a.isUninternedStr(kL) { kL = a.ensureInterned(kL) }
               regsHi[base + ra] = val.HI_PRIM
               regsLo[base + ra] = a.cols.setHas(thisLo, kH, kL) ? val.PRIM_TRUE : val.PRIM_FALSE
               fuel -= 1
@@ -4078,11 +4128,22 @@ impl {
             }
             if nfId == builtins.NF_SET_ADD && thisHi == val.HI_SET {
               kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
-              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              if kH == val.HI_STR && a.isUninternedStr(kL) { kL = a.ensureInterned(kL) }
               cs = a.cols
               cs.setAdd(thisLo, kH, kL)
               a.cols = cs
               regsHi[base + ra] = val.HI_SET; regsLo[base + ra] = thisLo
+              fuel -= 1
+              continue
+            }
+            if nfId == builtins.NF_SET_DELETE && thisHi == val.HI_SET {
+              kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if kH == val.HI_STR && a.isUninternedStr(kL) { kL = a.ensureInterned(kL) }
+              cs = a.cols
+              delOk = cs.setDelete(thisLo, kH, kL)
+              a.cols = cs
+              regsHi[base + ra] = val.HI_PRIM
+              regsLo[base + ra] = delOk ? val.PRIM_TRUE : val.PRIM_FALSE
               fuel -= 1
               continue
             }
@@ -4145,6 +4206,17 @@ impl {
               gId = frGenId[fp]
               frGenId[fp] = -1
               a.frameDone[gId] = 1
+              if frIsCtor[fp] == 2 {
+                // Fast 1-frame for..of generator completion (zero { value, done } allocation!)
+                valDst = frRetReg[fp]
+                doneDst = frCbRes[fp]
+                fp -= 1
+                cachedFp = -1
+                regsHi[valDst] = retHi; regsLo[valDst] = retLo
+                regsHi[doneDst] = val.HI_PRIM; regsLo[doneDst] = val.PRIM_TRUE
+                sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+                continue
+              }
               resObj = mkIterResult(a, retHi, retLo, true)
               if mod.fnIsAsync[fid] == 1 {
                 pid = a.allocPromise()
@@ -4340,24 +4412,34 @@ impl {
             frGenId[fp] = -1
           }
           destReg = frRetReg[fp]
-          fp -= 1
-          cachedFp = -1
-          if frCbKind[fp] == CB_GEN_ITER_NEXT {
-            valDst = frRetReg[fp]
+          if frIsCtor[fp] == 2 {
+            // Fast 1-frame for..of generator yield (zero intermediate CB_GEN_ITER_NEXT frame!)
             doneDst = frCbRes[fp]
             fp -= 1
-            regsHi[valDst] = yHi; regsLo[valDst] = yLo
+            cachedFp = -1
+            regsHi[destReg] = yHi; regsLo[destReg] = yLo
             regsHi[doneDst] = val.HI_PRIM; regsLo[doneDst] = val.PRIM_FALSE
             sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
           } else {
-            resObj = mkIterResult(a, yHi, yLo, false)
-            if mod.fnIsAsync[fid] == 1 {
-              pid = a.allocPromise()
-              a.settlePromise(pid, arena.PROM_FULFILLED, resObj.hi, resObj.lo)
-              resObj = val.mkTagged(val.HI_PROMISE, pid)
+            fp -= 1
+            cachedFp = -1
+            if frCbKind[fp] == CB_GEN_ITER_NEXT {
+              valDst = frRetReg[fp]
+              doneDst = frCbRes[fp]
+              fp -= 1
+              regsHi[valDst] = yHi; regsLo[valDst] = yLo
+              regsHi[doneDst] = val.HI_PRIM; regsLo[doneDst] = val.PRIM_FALSE
+              sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+            } else {
+              resObj = mkIterResult(a, yHi, yLo, false)
+              if mod.fnIsAsync[fid] == 1 {
+                pid = a.allocPromise()
+                a.settlePromise(pid, arena.PROM_FULFILLED, resObj.hi, resObj.lo)
+                resObj = val.mkTagged(val.HI_PROMISE, pid)
+              }
+              regsHi[destReg] = resObj.hi; regsLo[destReg] = resObj.lo
+              sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
             }
-            regsHi[destReg] = resObj.hi; regsLo[destReg] = resObj.lo
-            sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
           }
         }
 
@@ -4395,7 +4477,7 @@ impl {
               regsHi[base + rc] = val.HI_PRIM; regsLo[base + rc] = val.PRIM_TRUE
             } else {
               gFn = a.frameFnId[gId]; gClos = a.frameClosId[gId]; needR = a.frameRegCount[gId]; cBase = sp
-              if fp + 2 >= MAX_CALL_DEPTH || cBase + needR >= REG_STACK_CAP {
+              if fp + 1 >= MAX_CALL_DEPTH || cBase + needR >= REG_STACK_CAP {
                 err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
                 throwHi = err.hi; throwLo = err.lo; throwing = true
               } else {
@@ -4409,12 +4491,9 @@ impl {
                   regsLo[cBase + a.frameDstReg[gId]] = val.PRIM_UNDEFINED
                 }
                 fp += 1
-                frCbKind[fp] = CB_GEN_ITER_NEXT; frRetReg[fp] = base + ra; frCbRes[fp] = base + rc
-                frBase[fp] = cBase; frIsCtor[fp] = 0; frPromId[fp] = -1; frGenId[fp] = -1
-                fp += 1
                 frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase
-                frPc[fp] = a.framePc[gId]; frRetReg[fp] = base + ra; frIsCtor[fp] = 0
-                frCbKind[fp] = CB_NONE; frPromId[fp] = -1; frGenId[fp] = gId
+                frPc[fp] = a.framePc[gId]; frRetReg[fp] = base + ra; frIsCtor[fp] = 2
+                frCbKind[fp] = CB_NONE; frCbRes[fp] = base + rc; frPromId[fp] = -1; frGenId[fp] = gId
                 sp = cBase + needR
                 cachedFp = -1
               }

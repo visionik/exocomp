@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import {
   createExocompSession,
   restoreExocompSession,
+  createNativeExocompSession,
+  restoreNativeExocompSession,
   Host,
   type ObserveOutcome,
 } from "../src/sdk.ts";
@@ -630,5 +632,66 @@ describe("Mid-flight durability, cooperative fuel-slice preemption & zero-replay
     }
     assert.equal(natRejected, wasmRejected, "WASM and Native structural verifiers must agree on every single adversarial snapshot");
     eng.close();
+  });
+
+  it("createNativeExocompSession & restoreNativeExocompSession: live native sessions, mid-await fork & WASM portability", async () => {
+    assert.ok(existsSync(NATIVE_BIN), `Missing native binary at ${NATIVE_BIN}`);
+    let ticks = 0;
+    const ns = await createNativeExocompSession({
+      nativeBin: NATIVE_BIN,
+      tools: {
+        ping: Host.fn(async (x: number) => {
+          ticks += 1;
+          return x * 10;
+        }),
+      },
+    });
+    const toClose: Array<{ close: () => void | Promise<void> }> = [ns];
+    try {
+      const r1 = await ns.eval(`let acc = 5; function add(n: number): number { acc += n; return acc; } add(2);`);
+      assert.equal(r1.status, "completed");
+      assert.equal(r1.value, 7);
+
+      const r2 = await ns.call("add", [3]);
+      assert.equal(r2.status, "completed");
+      assert.equal(r2.value, 10);
+
+      // Zero-replay host tool call in live native session
+      const r3 = await ns.eval(`let pre = 0; pre += 1; const v = await tools.ping(acc); return { pre, v };`);
+      assert.equal(r3.status, "completed");
+      assert.deepEqual(r3.value, { pre: 1, v: 100 });
+      assert.equal(ticks, 1);
+
+      // Mid-await suspend + speculative fork on live native session
+      const susp = await ns.eval(`const k = await tools.choose(); return acc + k;`, { suspendOnTool: true });
+      assert.equal(susp.status, "suspended");
+      const chooseId = susp.calls![0]!.id;
+      const forkA = await ns.fork("native-A");
+      const forkB = await ns.fork("native-B");
+      toClose.push(forkA, forkB);
+      const aRes = await forkA.resume({ toolResults: [{ id: chooseId, ok: true, value: 100 }] });
+      const bRes = await forkB.resume({ toolResults: [{ id: chooseId, ok: true, value: 200 }] });
+      assert.equal(aRes.status, "completed");
+      assert.equal(bRes.status, "completed");
+      assert.equal(aRes.value, 110);
+      assert.equal(bRes.value, 210);
+
+      // Save mid-await native checkpoint -> restore in WASM -> finish!
+      const { bytes } = await ns.save();
+      const wasmFromNat = await restoreExocompSession(bytes);
+      toClose.push(wasmFromNat);
+      const wRes = await wasmFromNat.resume({ toolResults: [{ id: chooseId, ok: true, value: 300 }] });
+      assert.equal(wRes.status, "completed");
+      assert.equal(wRes.value, 310);
+
+      // Save completed WASM checkpoint -> restore in live native session!
+      const natFromWasm = await restoreNativeExocompSession(wasmFromNat.save().bytes, { nativeBin: NATIVE_BIN });
+      toClose.push(natFromWasm);
+      const nCheck = await natFromWasm.call("add", [5]);
+      assert.equal(nCheck.status, "completed");
+      assert.equal(nCheck.value, 15);
+    } finally {
+      for (const s of toClose.reverse()) await s.close();
+    }
   });
 });

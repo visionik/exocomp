@@ -18,6 +18,7 @@ interface {
   const FLAG_GC_MARK: int = 8
   const FLAG_FREE: int = 16
   const FLAG_HAS_ACCESSORS: int = 32
+  const STR_UNINTERNED: int = 4294967294 // NULL_HANDLE - 1: flat string stored in strBytes without intern table entry
 
   // Mutation error codes
   const OK: int = 0
@@ -114,6 +115,7 @@ interface {
     internBuckets: u32[]
     internCap: int
     internUsed: int
+    tmpStrBuf: u8[]
 
     // Ordinary Object slab (SoA per SPEC Section 11)
     objShape: u32[]
@@ -328,6 +330,9 @@ interface {
     /// Initialize a bounded Isolate Arena with frozen ROM intrinsics.
     pure fn new(maxMemoryBytes: int): Arena
 
+    /// Clone a pre-compiled template Arena sharing immutable ROM slabs zero-copy.
+    pure fn cloneCompiledTemplate(tmpl: Arena, maxMemoryBytes: int): Arena
+
     /// Ensure the mutable `globalThis` / session environment object exists and return its handle.
     fn ensureGlobalObj(var self): int
 
@@ -345,11 +350,13 @@ interface {
 
     // String interning & operations
     fn internStr(var self, s: str): int
+    fn allocLongStr(var self, s: str): int
     fn internSlice(var self, buf: u8[], off: int, length: int): int
     pure fn strLength(self, handle: int): int
     pure fn strByteAt(self, handle: int, idx: int): int
     pure fn strToVerin(self, handle: int): str
     pure fn isRopeStr(self, handle: int): bool
+    pure fn isUninternedStr(self, handle: int): bool
     pure fn strEquals(self, h1: int, h2: int): bool
     fn ensureInterned(var self, handle: int): int
     fn flattenAllRopes(var self)
@@ -568,6 +575,7 @@ impl {
       internBuckets: u32[cap],
       internCap: cap,
       internUsed: 0,
+      tmpStrBuf: u8[32],
       objShape: u32[](cap: 64),
       objProto: u32[](cap: 64),
       objSlotsOff: u32[](cap: 64),
@@ -793,6 +801,243 @@ impl {
     return a
   }
 
+  fn Arena.cloneCompiledTemplate {
+    sc = tmpl.strCount
+    sbLen = tmpl.strBytes.len
+    sBytes = u8[](cap: sbLen + 256)
+    for i in 0..sbLen { sBytes.push(tmpl.strBytes[i]) }
+    sOff = u32[](cap: sc + 32)
+    sLen = u32[](cap: sc + 32)
+    sHash = u32[](cap: sc + 32)
+    sRL = u32[](cap: sc + 32)
+    sRR = u32[](cap: sc + 32)
+    for i in 0..sc {
+      sOff.push(tmpl.strOff[i])
+      sLen.push(tmpl.strLen[i])
+      sHash.push(tmpl.strHash[i])
+      sRL.push(NULL_HANDLE)
+      sRR.push(NULL_HANDLE)
+    }
+    iCap = tmpl.internCap
+    iBuck = u32[iCap]
+    for i in 0..iCap { iBuck[i] = tmpl.internBuckets[i] }
+
+    icsNew = shape.IcTable.new()
+    icCnt = tmpl.ics.count
+    for i in 0..icCnt {
+      icsNew.allocSlot(tmpl.ics.keyHandle[i])
+    }
+
+    symC = tmpl.symCount
+    sDesc = u32[](cap: symC + 4)
+    for i in 0..symC { sDesc.push(tmpl.symDesc[i]) }
+
+    return Arena {
+      memBytes: 0,
+      memPeak: 0,
+      maxMemoryBytes: maxMemoryBytes,
+      oom: false,
+      gcRuns: 0,
+      shapes: shape.ShapeTable.new(),
+      ics: icsNew,
+      // Zero-copy share of 100% immutable frozen ROM slabs!
+      romStrBytes: tmpl.romStrBytes,
+      romStrOff: tmpl.romStrOff,
+      romStrLen: tmpl.romStrLen,
+      romStrHash: tmpl.romStrHash,
+      romStrCount: tmpl.romStrCount,
+      romObjShape: tmpl.romObjShape,
+      romObjProto: tmpl.romObjProto,
+      romObjSlotsOff: tmpl.romObjSlotsOff,
+      romObjSlotsLen: tmpl.romObjSlotsLen,
+      romSlotHi: tmpl.romSlotHi,
+      romSlotLo: tmpl.romSlotLo,
+      romObjCount: tmpl.romObjCount,
+      strBytes: sBytes,
+      strOff: sOff,
+      strLen: sLen,
+      strHash: sHash,
+      strRopeL: sRL,
+      strRopeR: sRR,
+      strCount: sc,
+      internBuckets: iBuck,
+      internCap: iCap,
+      internUsed: tmpl.internUsed,
+      tmpStrBuf: u8[32],
+      objShape: u32[](cap: 64),
+      objProto: u32[](cap: 64),
+      objSlotsOff: u32[](cap: 64),
+      objSlotsLen: u32[](cap: 64),
+      objSlotsCap: u32[](cap: 64),
+      objFlags: u8[](cap: 64),
+      objNextFree: u32[](cap: 64),
+      objFreeHead: NULL_HANDLE,
+      objCount: 0,
+      slotHi: u32[](cap: 256),
+      slotLo: u32[](cap: 256),
+      arrOff: u32[](cap: 32),
+      arrLen: u32[](cap: 32),
+      arrCap: u32[](cap: 32),
+      arrFlags: u8[](cap: 32),
+      arrPropsObj: u32[](cap: 32),
+      arrNextFree: u32[](cap: 32),
+      arrFreeHead: NULL_HANDLE,
+      arrCount: 0,
+      arrElemHi: u32[](cap: 256),
+      arrElemLo: u32[](cap: 256),
+      closFnId: u32[](cap: 32),
+      closUpvalOff: u32[](cap: 32),
+      closUpvalCount: u32[](cap: 32),
+      closFlags: u8[](cap: 32),
+      closNextFree: u32[](cap: 32),
+      closProtoObj: u32[](cap: 32),
+      closSuperCtor: u32[](cap: 32),
+      closPropsObj: u32[](cap: 32),
+      closFreeHead: NULL_HANDLE,
+      closCount: 0,
+      closUpvalIds: u32[](cap: 64),
+      upvalHi: u32[](cap: 64),
+      upvalLo: u32[](cap: 64),
+      upvalIsOpen: u8[](cap: 64),
+      upvalRegIdx: u32[](cap: 64),
+      upvalFlags: u8[](cap: 64),
+      upvalNextFree: u32[](cap: 64),
+      upvalFreeHead: NULL_HANDLE,
+      upvalCount: 0,
+      proxyTargetHi: u32[](cap: 0),
+      proxyTargetLo: u32[](cap: 0),
+      proxyHandlerHi: u32[](cap: 0),
+      proxyHandlerLo: u32[](cap: 0),
+      proxyRevoked: u8[](cap: 0),
+      proxyCount: 0,
+      cols: collections.newSlab(),
+      bufs: typed_array.newSlab(),
+      rePatHandle: u32[](cap: 0),
+      reFlagsHandle: u32[](cap: 0),
+      reFlagsBits: u32[](cap: 0),
+      reLastIndex: i32[](cap: 0),
+      reCount: 0,
+      reCache: regex.newCache(),
+      symDesc: sDesc,
+      symCount: symC,
+      symForKey: u32[](cap: 0),
+      symForId: u32[](cap: 0),
+      symForCount: 0,
+      dateMsHi: u32[](cap: 0),
+      dateMsLo: u32[](cap: 0),
+      dateCount: 0,
+      urlHref: u32[](cap: 0),
+      urlProto: u32[](cap: 0),
+      urlHost: u32[](cap: 0),
+      urlHostname: u32[](cap: 0),
+      urlPort: u32[](cap: 0),
+      urlPathname: u32[](cap: 0),
+      urlSearch: u32[](cap: 0),
+      urlHash: u32[](cap: 0),
+      urlOrigin: u32[](cap: 0),
+      urlParamsId: u32[](cap: 0),
+      urlCount: 0,
+      spCount: 0,
+      spEntryOwner: u32[](cap: 0),
+      spEntryKey: u32[](cap: 0),
+      spEntryVal: u32[](cap: 0),
+      spEntryDel: u8[](cap: 0),
+      spEntryCount: 0,
+      boundFnHi: u32[](cap: 0),
+      boundFnLo: u32[](cap: 0),
+      boundThisHi: u32[](cap: 0),
+      boundThisLo: u32[](cap: 0),
+      boundArgsArr: u32[](cap: 0),
+      boundCount: 0,
+      accObj: u32[](cap: 0),
+      accKey: u32[](cap: 0),
+      accGetHi: u32[](cap: 0),
+      accGetLo: u32[](cap: 0),
+      accSetHi: u32[](cap: 0),
+      accSetLo: u32[](cap: 0),
+      accCount: 0,
+      virtualTimeMs: 1700000000000,
+      rngState: 2463534242,
+      promState: u8[](cap: 0),
+      promValHi: u32[](cap: 0),
+      promValLo: u32[](cap: 0),
+      promCount: 0,
+      reactPromId: u32[](cap: 0),
+      reactOnFulHi: u32[](cap: 0),
+      reactOnFulLo: u32[](cap: 0),
+      reactOnRejHi: u32[](cap: 0),
+      reactOnRejLo: u32[](cap: 0),
+      reactChildProm: u32[](cap: 0),
+      reactFrameId: i32[](cap: 0),
+      reactFired: u8[](cap: 0),
+      reactCount: 0,
+      frameFnId: u32[](cap: 0),
+      frameClosId: u32[](cap: 0),
+      framePc: u32[](cap: 0),
+      frameRegOff: u32[](cap: 0),
+      frameRegCount: u32[](cap: 0),
+      frameDstReg: u32[](cap: 0),
+      framePromId: i32[](cap: 0),
+      frameDone: u8[](cap: 0),
+      frameIsGen: u8[](cap: 0),
+      frameDropLeft: i32[](cap: 0),
+      frameTakeLeft: i32[](cap: 0),
+      frameThisHi: u32[](cap: 0),
+      frameThisLo: u32[](cap: 0),
+      frameCount: 0,
+      frameRegsHi: u32[](cap: 0),
+      frameRegsLo: u32[](cap: 0),
+      toolNameHandle: u32[](cap: 0),
+      toolArgsJsonHandle: u32[](cap: 0),
+      toolPromId: u32[](cap: 0),
+      toolResolved: u8[](cap: 0),
+      toolCount: 0,
+      combKind: u8[](cap: 0),
+      combPromId: u32[](cap: 0),
+      combSrcArr: u32[](cap: 0),
+      combDone: u8[](cap: 0),
+      combCount: 0,
+      gcWorkHi: u32[](cap: 0),
+      gcWorkLo: u32[](cap: 0),
+      globalObj: NULL_HANDLE,
+      vmActive: 0,
+      vmYieldReason: 0,
+      vmFp: -1,
+      vmSp: 0,
+      vmRemainingFuel: 0,
+      vmInitialFuel: 0,
+      vmEntryFnId: 0,
+      vmRootDone: 0,
+      vmRootHi: val.HI_PRIM,
+      vmRootLo: val.PRIM_UNDEFINED,
+      vmIterCount: 0,
+      vmRegsHi: u32[](cap: 0),
+      vmRegsLo: u32[](cap: 0),
+      vmFrFn: u32[](cap: 0),
+      vmFrClos: u32[](cap: 0),
+      vmFrBase: u32[](cap: 0),
+      vmFrPc: u32[](cap: 0),
+      vmFrRetReg: u32[](cap: 0),
+      vmFrIsCtor: u8[](cap: 0),
+      vmFrCtorObj: u32[](cap: 0),
+      vmFrPromId: i32[](cap: 0),
+      vmFrGenId: i32[](cap: 0),
+      vmFrCbKind: u8[](cap: 0),
+      vmFrCbArr: u32[](cap: 0),
+      vmFrCbIdx: u32[](cap: 0),
+      vmFrCbLen: u32[](cap: 0),
+      vmFrCbFnHi: u32[](cap: 0),
+      vmFrCbFnLo: u32[](cap: 0),
+      vmFrCbRes: u32[](cap: 0),
+      vmFrCbAccHi: u32[](cap: 0),
+      vmFrCbAccLo: u32[](cap: 0),
+      vmFrSortJ: u32[](cap: 0),
+      vmIterArr: u32[](cap: 0),
+      vmIterPos: u32[](cap: 0),
+      vmIterIsGen: u8[](cap: 0),
+    }
+  }
+
   fn Arena.chargeMem {
     if self.memBytes + bytes > self.maxMemoryBytes {
       self.oom = true
@@ -866,6 +1111,28 @@ impl {
     return id
   }
 
+  fn Arena.allocLongStr {
+    n = s.len
+    if n <= 64 {
+      return self.internStr(s)
+    }
+    if !self.chargeMem(n + 16) {
+      return val.mkRomHandle(ROM_STR_EMPTY)
+    }
+    id = self.strCount
+    off = self.strBytes.len
+    for i in 0..n {
+      self.strBytes.push(s.byte(i))
+    }
+    self.strOff.push(off)
+    self.strLen.push(n)
+    self.strHash.push(0)
+    self.strRopeL.push(STR_UNINTERNED)
+    self.strRopeR.push(NULL_HANDLE)
+    self.strCount += 1
+    return id
+  }
+
   fn Arena.strLength {
     if val.isRomHandle(handle) {
       return self.romStrLen[val.handleIndex(handle)]
@@ -874,6 +1141,10 @@ impl {
   }
 
   fn Arena.isRopeStr {
+    return !val.isRomHandle(handle) && handle < self.strRopeL.len && self.strRopeL[handle] < STR_UNINTERNED
+  }
+
+  fn Arena.isUninternedStr {
     return !val.isRomHandle(handle) && handle < self.strRopeL.len && self.strRopeL[handle] != NULL_HANDLE
   }
 
@@ -941,19 +1212,34 @@ impl {
   fn Arena.strEquals {
     if h1 == h2 { return true }
     if self.strLength(h1) != self.strLength(h2) { return false }
-    if !self.isRopeStr(h1) && !self.isRopeStr(h2) { return false }
+    if !self.isUninternedStr(h1) && !self.isUninternedStr(h2) { return false }
+    if !self.isRopeStr(h1) && !self.isRopeStr(h2) {
+      n = self.strLength(h1)
+      for i in 0..n {
+        if self.strByteAt(h1, i) != self.strByteAt(h2, i) { return false }
+      }
+      return true
+    }
     return self.strToVerin(h1) == self.strToVerin(h2)
   }
 
   fn Arena.ensureInterned {
-    if !self.isRopeStr(handle) { return handle }
+    if !self.isUninternedStr(handle) { return handle }
+    if !self.isRopeStr(handle) {
+      return self.internSlice(self.strBytes, self.strOff[handle], self.strLen[handle])
+    }
     s = self.strToVerin(handle)
     return self.internStr(s)
   }
 
   fn Arena.flattenAllRopes {
     for i in 0..self.strCount {
-      if self.strRopeL[i] != NULL_HANDLE {
+      rl = self.strRopeL[i]
+      if rl == STR_UNINTERNED {
+        self.strHash[i] = fnv1aSlice(self.strBytes, self.strOff[i], self.strLen[i])
+        self.strRopeL[i] = NULL_HANDLE
+        self.strRopeR[i] = NULL_HANDLE
+      } else if rl != NULL_HANDLE {
         s = self.strToVerin(i)
         n = s.len
         off = self.strBytes.len
@@ -1004,8 +1290,8 @@ impl {
     n2 = r2 ? self.romStrLen[val.handleIndex(h2)] : self.strLen[h2]
     if n2 == 0 { return h1 }
     total = n1 + n2
-    isR1 = !r1 && h1 < self.strRopeL.len && self.strRopeL[h1] != NULL_HANDLE
-    isR2 = !r2 && h2 < self.strRopeL.len && self.strRopeL[h2] != NULL_HANDLE
+    isR1 = !r1 && h1 < self.strRopeL.len && self.strRopeL[h1] < STR_UNINTERNED
+    isR2 = !r2 && h2 < self.strRopeL.len && self.strRopeL[h2] < STR_UNINTERNED
     if total > 32 || isR1 || isR2 {
       nxt = self.memBytes + 16
       if nxt > self.maxMemoryBytes { self.oom = true; return val.mkRomHandle(ROM_STR_EMPTY) }
@@ -1020,7 +1306,7 @@ impl {
       self.strCount += 1
       return id
     }
-    tmp = u8[total]
+    tmp = self.tmpStrBuf
     if r1 {
       o1 = self.romStrOff[val.handleIndex(h1)]
       for i in 0..n1 { tmp[i] = self.romStrBytes[o1 + i] }
@@ -1041,9 +1327,9 @@ impl {
   fn Arena.strConcatSmi {
     r1 = val.isRomHandle(h1)
     n1 = r1 ? self.romStrLen[val.handleIndex(h1)] : self.strLen[h1]
-    isR1 = !r1 && h1 < self.strRopeL.len && self.strRopeL[h1] != NULL_HANDLE
+    isR1 = !r1 && h1 < self.strRopeL.len && self.strRopeL[h1] < STR_UNINTERNED
     if n1 <= 20 && !isR1 {
-      buf = u8[32]
+      buf = self.tmpStrBuf
       if r1 {
         off = self.romStrOff[val.handleIndex(h1)]
         for i in 0..n1 { buf[i] = self.romStrBytes[off + i] }

@@ -1833,3 +1833,437 @@ export async function restoreExocompSession(
   const eng = await loadExocompEngine(options.engine ?? "fast");
   return buildSessionOverEngine(eng, true, options, bytes);
 }
+
+// ============================================================================
+// Live Resident Native Session Client (`exocomp-native --stdio` `SESS_*`)
+// ============================================================================
+
+export interface NativeExocompSession {
+  readonly id: string;
+  readonly label: string;
+  readonly sid: number;
+  eval(code: string, opts?: SessionEvalOptions): Promise<SessionEvalResult>;
+  call(fnName: string, args?: unknown[], opts?: SessionEvalOptions): Promise<SessionEvalResult>;
+  suspend(): void;
+  resume(opts?: SessionResumeOptions): Promise<SessionEvalResult>;
+  resumeDurable(opts?: SessionEvalOptions): Promise<SessionEvalResult>;
+  save(): Promise<{ bytes: Uint8Array; meta: SessionVerifyInfo }>;
+  fork(label?: string): Promise<NativeExocompSession>;
+  vars(): Promise<string[]>;
+  verify(): Promise<SessionVerifyInfo>;
+  close(): Promise<void>;
+}
+
+export interface NativeSessionOptions extends ExocompSessionOptions {
+  /** Override path to `exocomp-native` binary (defaults to `native/jit/exocomp-native`). */
+  nativeBin?: string;
+}
+
+class NativeSessionDaemon {
+  private readonly proc: ChildProcess;
+  private buf: Buffer = Buffer.alloc(0);
+  private waiters: Array<() => void> = [];
+  private exited = false;
+  private tail: Promise<unknown> = Promise.resolve();
+  private refs = 0;
+
+  constructor(binPath: string) {
+    this.proc = spawn(binPath, ["--stdio"], { stdio: ["pipe", "pipe", "ignore"] });
+    this.proc.stdout!.on("data", (chunk: Buffer) => {
+      this.buf = Buffer.concat([this.buf, chunk]);
+      for (const w of this.waiters.splice(0, this.waiters.length)) w();
+    });
+    this.proc.on("exit", () => {
+      this.exited = true;
+      for (const w of this.waiters.splice(0, this.waiters.length)) w();
+    });
+  }
+
+  retain(): void {
+    this.refs += 1;
+  }
+
+  release(): void {
+    this.refs -= 1;
+    if (this.refs <= 0) {
+      try {
+        this.proc.stdin!.write("QUIT\n");
+        this.proc.stdin!.end();
+      } catch {}
+      this.proc.kill();
+    }
+  }
+
+  private async waitData(): Promise<void> {
+    if (this.exited) throw new Error("NativeSessionDaemon exited unexpectedly");
+    await new Promise<void>((r) => this.waiters.push(r));
+  }
+
+  private async readLine(): Promise<string> {
+    while (true) {
+      const nl = this.buf.indexOf(10);
+      if (nl >= 0) {
+        const line = this.buf.subarray(0, nl).toString("utf8");
+        this.buf = this.buf.subarray(nl + 1);
+        return line;
+      }
+      await this.waitData();
+    }
+  }
+
+  private async readExact(n: number): Promise<Uint8Array> {
+    while (this.buf.length < n) await this.waitData();
+    const out = new Uint8Array(this.buf.subarray(0, n));
+    this.buf = this.buf.subarray(n);
+    return out;
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const p = this.tail.then(fn, fn);
+    this.tail = p.catch(() => {});
+    return p;
+  }
+
+  jsonCmd(header: string, ...payloads: Array<string | Uint8Array>): Promise<any> {
+    return this.enqueue(async () => {
+      this.proc.stdin!.write(header + "\n");
+      for (const p of payloads) {
+        if (p.length > 0) this.proc.stdin!.write(p);
+      }
+      return JSON.parse(await this.readLine());
+    });
+  }
+
+  saveBytes(sid: number): Promise<Uint8Array> {
+    return this.enqueue(async () => {
+      this.proc.stdin!.write(`SESS_SAVE ${sid}\n`);
+      const hdr = await this.readLine();
+      if (!hdr.startsWith("BYTES ")) throw new Error(`SESS_SAVE failed: ${hdr}`);
+      return this.readExact(Number.parseInt(hdr.slice(6), 10));
+    });
+  }
+}
+
+function resolveDefaultNativeBin(override?: string): string {
+  if (override && existsSync(override)) return override;
+  const candidate = resolve(SDK_ROOT, "native/jit/exocomp-native");
+  if (existsSync(candidate)) return candidate;
+  throw new Error(`exocomp-native binary not found at ${candidate}; run 'npm run build:pure-native'`);
+}
+
+function buildNativeSession(
+  daemon: NativeSessionDaemon,
+  sid: number,
+  options: NativeSessionOptions,
+  label = "main",
+  initialPendingDurable: PendingDurableState | null = null,
+): NativeExocompSession {
+  daemon.retain();
+  const id = `nsess_${++sessionSeq}_${Date.now().toString(36)}`;
+  const tools: HostToolMap = options.tools ?? {};
+  const defaultFuel = options.limits?.fuel ?? 1_000_000;
+  const defaultMaxMem = options.limits?.maxMem ?? 8 * 1024 * 1024;
+  const defaultSliceFuel = options.limits?.sliceFuel ?? 0;
+  const defaultSliceMs = options.limits?.sliceMs ?? 0;
+  const maxSnapshotBytes = options.limits?.maxSnapshotBytes ?? 0;
+  const maxOutputBytes = options.limits?.maxOutputBytes ?? 0;
+  const maxValueDepth = options.limits?.maxValueDepth ?? 64;
+  const maxTurnsPerEval = options.limits?.maxTurnsPerEval ?? 32;
+
+  let pendingDurable: PendingDurableState | null = initialPendingDurable;
+  let closed = false;
+  let callCounter = 0;
+  let suspendRequested = false;
+
+  const enforceOutputCap = (env: SessionEvalResult): SessionEvalResult => {
+    if (maxOutputBytes <= 0 || env.value === undefined) return env;
+    const serialized = JSON.stringify(env.value) ?? "";
+    const byteLen = Buffer.byteLength(serialized, "utf8");
+    if (byteLen <= maxOutputBytes) return env;
+    env.value = serialized.slice(0, maxOutputBytes);
+    env.truncated = true;
+    return env;
+  };
+
+  const runHooksBefore = async (hooks: readonly { before?: (c: HostCallContext) => void | Promise<void> }[], ctx: HostCallContext) => {
+    for (const h of hooks) {
+      if (h.before) await h.before(ctx);
+    }
+  };
+  const runHooksAfter = async (
+    hooks: readonly { after?: (c: HostCallContext, o: ObserveOutcome) => void | Promise<void> }[],
+    ctx: HostCallContext,
+    outcome: ObserveOutcome,
+  ) => {
+    for (let i = hooks.length - 1; i >= 0; i--) {
+      const h = hooks[i]!;
+      if (h.after) await h.after(ctx, outcome);
+    }
+  };
+
+  const driveNative = async (
+    kind: "eval" | "call" | "resume",
+    payload: { code?: string; fnName?: string; argsJson?: string },
+    opts: SessionResumeOptions = {},
+    resumePending?: PendingDurableState,
+  ): Promise<SessionEvalResult> => {
+    if (closed) throw new Error("NativeExocompSession is closed");
+    const fuel = opts.fuel ?? (kind === "resume" ? 0 : defaultFuel);
+    const maxMem = opts.maxMem ?? defaultMaxMem;
+    const effSliceMs = opts.sliceMs ?? defaultSliceMs;
+    const effSliceFuel = opts.sliceFuel ?? (defaultSliceFuel > 0 ? defaultSliceFuel : (effSliceMs > 0 ? 5000 : 0));
+    const ac = new AbortController();
+    const onAbort = () => ac.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) ac.abort(opts.signal.reason);
+      else opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    let sliceTimer: ReturnType<typeof setTimeout> | undefined;
+    let sliceTimeExpired = false;
+    if (effSliceMs > 0) {
+      sliceTimer = setTimeout(() => {
+        sliceTimeExpired = true;
+        ac.abort(new Error(`SliceExceeded (${effSliceMs}ms)`));
+      }, effSliceMs);
+    }
+
+    suspendRequested = false;
+    let pendingDeliver: Array<{ id: number; ok: boolean; value?: unknown; error?: string }> =
+      opts.toolResults ? [...opts.toolResults] : [];
+    let toolCalls = 0;
+    let turns = 0;
+    let stepMode: "eval" | "call" | "resume" = kind;
+    let resumeFuel = fuel;
+
+    try {
+      if (resumePending) {
+        if (resumePending.resolvedResults.length > 0) pendingDeliver.push(...resumePending.resolvedResults);
+        if (resumePending.pendingCalls.length > 0) {
+          const waited = await Promise.all(
+            resumePending.pendingCalls.map(async (pc) => {
+              const resolved = resolveHostTool(tools, pc.name);
+              if (!resolved.ok || resolved.tool.spec.__exoHostKind !== "durableFn") {
+                return { id: pc.id, ok: false, error: `Durable tool '${pc.name}' not found on resume` };
+              }
+              const spec = resolved.tool.spec as HostDurableFnSpec<any>;
+              const ctx: HostCallContext = { key: pc.key, path: resolved.tool.path, args: [], signal: ac.signal, suspending: () => suspendRequested };
+              const t0 = performance.now();
+              try {
+                const val = await spec.wait(pc.token, ctx);
+                checkValueDepth(val, maxValueDepth);
+                if (!suspendRequested) await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
+                return { id: pc.id, ok: true, value: val };
+              } catch (err: any) {
+                const dur = performance.now() - t0;
+                if (ac.signal.aborted && spec.cancel) await spec.cancel(pc.token);
+                if (!suspendRequested) {
+                  await runHooksAfter(resolved.tool.hooks, ctx, ac.signal.aborted ? { status: "interrupted", durationMs: dur } : { status: "failure", error: err, durationMs: dur });
+                }
+                return { id: pc.id, ok: false, error: err instanceof Error ? err.message : String(err) };
+              }
+            }),
+          );
+          pendingDeliver.push(...waited);
+        }
+        pendingDurable = null;
+        stepMode = "resume";
+      }
+
+      while (true) {
+        if (ac.signal.aborted && !sliceTimeExpired && !suspendRequested) {
+          return { status: "aborted", kind: "AbortError", message: String(ac.signal.reason ?? "Aborted"), turns, toolCalls };
+        }
+        turns += 1;
+        const tBuf = Buffer.from(pendingDeliver.length > 0 ? JSON.stringify(pendingDeliver) : "", "utf8");
+        let env: ExocompEnvelope;
+        if (stepMode === "eval") {
+          const cBuf = Buffer.from(payload.code ?? "", "utf8");
+          env = await daemon.jsonCmd(`SESS_EVAL_SLICE ${sid} ${resumeFuel} ${effSliceFuel} ${maxMem} ${cBuf.length} ${tBuf.length}`, cBuf, tBuf);
+        } else if (stepMode === "call") {
+          const fBuf = Buffer.from(payload.fnName ?? "", "utf8");
+          const aBuf = Buffer.from(payload.argsJson ?? "[]", "utf8");
+          env = await daemon.jsonCmd(`SESS_CALL_SLICE ${sid} ${resumeFuel} ${effSliceFuel} ${maxMem} ${fBuf.length} ${aBuf.length} ${tBuf.length}`, fBuf, aBuf, tBuf);
+        } else {
+          env = await daemon.jsonCmd(`SESS_RESUME ${sid} ${resumeFuel} ${effSliceFuel} ${maxMem} ${tBuf.length}`, tBuf);
+        }
+
+        pendingDeliver = [];
+        stepMode = "resume";
+        resumeFuel = 0;
+
+        if (env.status === "yielded") {
+          if (opts.yieldAfterSlice || suspendRequested || sliceTimeExpired) {
+            const reason = suspendRequested ? "suspend" : "slice";
+            suspendRequested = false;
+            return { ...env, status: "yielded", reason, turns, toolCalls };
+          }
+          if (effSliceMs > 0) await new Promise<void>((r) => setImmediate(r));
+          continue;
+        }
+
+        if (env.status !== "suspended") {
+          if (env.status === "completed") pendingDurable = null;
+          return enforceOutputCap({ ...env, turns, toolCalls });
+        }
+
+        if (opts.suspendOnTool || suspendRequested) {
+          suspendRequested = false;
+          return { ...env, status: "suspended", turns, toolCalls };
+        }
+
+        if (turns >= maxTurnsPerEval) {
+          return { status: "faulted", kind: "MaxTurnsExceeded", message: `Session exceeded maxTurnsPerEval (${maxTurnsPerEval})`, turns, toolCalls };
+        }
+
+        const calls = Array.isArray(env.calls) ? env.calls : [];
+        toolCalls += calls.length;
+        const startedDurables: Array<{ id: number; name: string; key: string; token: unknown }> = [];
+        const batchResults = await Promise.all(
+          calls.map(async (c) => {
+            const cArgs = Array.isArray(c.args) ? c.args : [];
+            const callKey = `${id}:${c.name}:${++callCounter}`;
+            const resolved = resolveHostTool(tools, c.name);
+            if (!resolved.ok) {
+              const sug = resolved.suggestions.length > 0 ? ` Did you mean: ${resolved.suggestions.join(", ")}?` : "";
+              return { id: c.id, ok: false, error: `${resolved.message}.${sug}` };
+            }
+            const ctx: HostCallContext = { key: callKey, path: resolved.tool.path, args: cArgs, signal: ac.signal, suspending: () => Boolean(opts.suspendOnDurable) || suspendRequested };
+            const t0 = performance.now();
+            try {
+              await runHooksBefore(resolved.tool.hooks, ctx);
+              if (resolved.tool.spec.__exoHostKind === "durableFn") {
+                const dSpec = resolved.tool.spec as HostDurableFnSpec<any>;
+                const token = await dSpec.start(cArgs, ctx);
+                if (opts.suspendOnDurable || suspendRequested) {
+                  startedDurables.push({ id: c.id, name: c.name, key: callKey, token });
+                  return null;
+                }
+                const val = await dSpec.wait(token, ctx);
+                checkValueDepth(val, maxValueDepth);
+                await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
+                return { id: c.id, ok: true, value: val };
+              }
+              const fSpec = resolved.tool.spec as HostFnSpec;
+              const rawVal = fSpec.fn(cArgs, ctx);
+              const val = fSpec.type === "sync" && !(rawVal instanceof Promise) ? rawVal : await rawVal;
+              checkValueDepth(val, maxValueDepth);
+              if (!suspendRequested) await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
+              return { id: c.id, ok: true, value: val };
+            } catch (err: any) {
+              const dur = performance.now() - t0;
+              if (!suspendRequested) {
+                await runHooksAfter(resolved.tool.hooks, ctx, ac.signal.aborted ? { status: "interrupted", durationMs: dur } : { status: "failure", error: err, durationMs: dur });
+              }
+              return { id: c.id, ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+          }),
+        );
+
+        if (startedDurables.length > 0) {
+          const coResolved = batchResults.filter((r): r is { id: number; ok: boolean; value?: unknown; error?: string } => r !== null);
+          pendingDurable = { resolvedResults: coResolved, pendingCalls: startedDurables };
+          const durableTokens: Record<string, { name: string; token: unknown }> = {};
+          for (const d of startedDurables) durableTokens[d.key] = { name: d.name, token: d.token };
+          suspendRequested = false;
+          return { status: "suspended", turns, toolCalls, durableTokens };
+        }
+        for (const r of batchResults) if (r !== null) pendingDeliver.push(r);
+      }
+    } finally {
+      if (sliceTimer) clearTimeout(sliceTimer);
+      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+    }
+  };
+
+  return {
+    id,
+    label,
+    sid,
+    eval(code: string, opts?: SessionEvalOptions) {
+      return driveNative("eval", { code }, opts);
+    },
+    call(fnName: string, args: unknown[] = [], opts?: SessionEvalOptions) {
+      return driveNative("call", { fnName, argsJson: JSON.stringify(args) }, opts);
+    },
+    suspend() {
+      suspendRequested = true;
+    },
+    resume(opts?: SessionResumeOptions) {
+      return pendingDurable ? driveNative("resume", {}, opts, pendingDurable) : driveNative("resume", {}, opts);
+    },
+    resumeDurable(opts?: SessionEvalOptions) {
+      if (!pendingDurable) {
+        return Promise.resolve({ status: "rejected", kind: "SessionError", message: "No suspended durable calls to resume", turns: 0, toolCalls: 0 });
+      }
+      return driveNative("resume", {}, opts, pendingDurable);
+    },
+    async save() {
+      if (closed) throw new Error("NativeExocompSession is closed");
+      const raw = await daemon.saveBytes(sid);
+      const meta = (await daemon.jsonCmd(`SESS_VERIFY ${raw.length}`, raw)) as SessionVerifyInfo;
+      const bytes = pendingDurable ? packDurableBundle(raw, pendingDurable) : raw;
+      if (maxSnapshotBytes > 0 && bytes.length > maxSnapshotBytes) {
+        const err = new Error(`Snapshot size (${bytes.length} bytes) exceeds maxSnapshotBytes limit (${maxSnapshotBytes} bytes)`);
+        err.name = "SnapshotSizeError";
+        throw err;
+      }
+      return { bytes, meta };
+    },
+    async fork(forkLabel?: string) {
+      if (closed) throw new Error("NativeExocompSession is closed");
+      const res = await daemon.jsonCmd(`SESS_FORK ${sid}`);
+      if (res.status !== "completed" || typeof res.sid !== "number") {
+        throw new Error(`Native session fork failed: ${res.message ?? JSON.stringify(res)}`);
+      }
+      return buildNativeSession(daemon, res.sid, options, forkLabel ?? `${label}-fork`, pendingDurable ? { ...pendingDurable } : null);
+    },
+    async vars() {
+      const vr = await this.verify();
+      return Array.isArray(vr.vars) ? vr.vars : [];
+    },
+    async verify() {
+      const raw = await daemon.saveBytes(sid);
+      return (await daemon.jsonCmd(`SESS_VERIFY ${raw.length}`, raw)) as SessionVerifyInfo;
+    },
+    async close() {
+      if (!closed) {
+        closed = true;
+        try {
+          await daemon.jsonCmd(`SESS_CLOSE ${sid}`);
+        } catch {}
+        daemon.release();
+      }
+    },
+  };
+}
+
+/** Create a live resident native Code Mode session (`exocomp-native --stdio`, ~0.10 ms `call()`, full `EXOC v2` portability). */
+export async function createNativeExocompSession(options: NativeSessionOptions = {}): Promise<NativeExocompSession> {
+  const binPath = resolveDefaultNativeBin(options.nativeBin);
+  const daemon = new NativeSessionDaemon(binPath);
+  const maxMem = options.limits?.maxMem ?? 8 * 1024 * 1024;
+  const metaBuf = Buffer.from(JSON.stringify(options.metadata ?? null), "utf8");
+  const res = await daemon.jsonCmd(`SESS_CREATE ${maxMem} ${metaBuf.length}`, metaBuf);
+  if (res.status !== "completed" || typeof res.sid !== "number") {
+    daemon.release();
+    throw new Error(`Failed to create native session: ${res.message ?? JSON.stringify(res)}`);
+  }
+  return buildNativeSession(daemon, res.sid, options, "main");
+}
+
+/** Restore a live resident native session from signed `EXOC v2` (or `EXOD` durable) bytes (portable across WASM & Native). */
+export async function restoreNativeExocompSession(
+  bytes: Uint8Array,
+  options: NativeSessionOptions = {},
+): Promise<NativeExocompSession> {
+  const binPath = resolveDefaultNativeBin(options.nativeBin);
+  const daemon = new NativeSessionDaemon(binPath);
+  const unpacked = unpackDurableBundle(bytes);
+  const maxMem = options.limits?.maxMem ?? 8 * 1024 * 1024;
+  const res = await daemon.jsonCmd(`SESS_RESTORE ${maxMem} ${unpacked.exocV2.length}`, unpacked.exocV2);
+  if (res.status !== "completed" || typeof res.sid !== "number") {
+    daemon.release();
+    throw new Error(`Invalid EXOC v2 session snapshot: ${res.message ?? "verification failed"}`);
+  }
+  return buildNativeSession(daemon, res.sid, options, "main", unpacked.pending);
+}
