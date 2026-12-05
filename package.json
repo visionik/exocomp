@@ -20,6 +20,7 @@
     "bench": "node experiments/bench.ts",
     "oracle:jit": "node scripts/oracle-jit.ts",
     "build:dist": "node scripts/build-dist.ts",
+    "build:pure-native": "npm run build:dist && bash native/jit/build-jit.sh --with-native",
     "build:jit": "bash native/tpde-jit/build-core.sh",
     "build:native": "bash native/tpde-jit/build-native.sh",
     "build:tpde": "bash native/tpde-jit/build.sh",

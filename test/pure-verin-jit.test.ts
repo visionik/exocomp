@@ -13,7 +13,7 @@ const HAS_EXOJ_JIT = existsSync(EXOJ_JIT_BIN);
 const HAS_EXOJ_NATIVE = existsSync(EXOJ_NATIVE_BIN);
 
 function runV8(code: string): number {
-  const js = code.replace(/:\s*number/g, "");
+  const js = code.replace(/:\s*(?:number|Float64Array|Float32Array|Int32Array|Uint32Array|Int16Array|Uint16Array|Int8Array|Uint8Array)/g, "");
   return new Function(js)() as number;
 }
 
@@ -346,6 +346,67 @@ test("Standalone Pure-C11 `native/jit/exocomp-native` (zero C++, zero TPDE): aut
   assert.equal(rArr.status, "completed");
   assert.equal(rArr.backend, "pure-verin-jit");
   assert.equal(rArr.value, runV8(dynArrCode));
+
+  // Raw multi-byte UTF-8 string literals in dyn VM (lexer srcBytes byte-offset fix)
+  const rawUtf8 = JSON.parse(execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", 'const a = 42; const s = "héllo"; return a + s.length;', "--mode", "auto"], { encoding: "utf8" }));
+  assert.equal(rawUtf8.status, "completed");
+  assert.equal(rawUtf8.value, 48);
+
+  // Remaining TypedArrays (Uint32Array, Int16Array, Uint16Array, Int8Array) + param .length folding
+  const taCode = `
+    function sumU32(a: Uint32Array): number {
+      let s = 0;
+      for (let i = 0; i < a.length; i++) s += a[i];
+      return s;
+    }
+    const u32 = new Uint32Array(4);
+    u32[0] = 0xffffffff; u32[1] = 1; u32[2] = -1; u32[3] = 100;
+    const i16 = new Int16Array(4);
+    i16[0] = 32767; i16[1] = -32768; i16[2] = 40000; i16[3] = -5;
+    const u16 = new Uint16Array(4);
+    u16[0] = 65535; u16[1] = -1; u16[2] = 70000; u16[3] = 12;
+    const i8 = new Int8Array(4);
+    i8[0] = 127; i8[1] = -128; i8[2] = 200; i8[3] = -1;
+    let acc = sumU32(u32);
+    for (let i = 0; i < 4; i++) acc += i16[i] + u16[i] + i8[i];
+    return acc;
+  `;
+  const rTa = JSON.parse(execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", taCode, "--mode", "jit"], { encoding: "utf8" }));
+  assert.equal(rTa.status, "completed");
+  assert.equal(rTa.backend, "pure-verin-jit");
+  assert.equal(rTa.value, runV8(taCode));
+
+  // Pure-C11 --stdio persistent daemon (NDJSON + framed EVAL + QUIT)
+  const stdioIn = [
+    JSON.stringify({ op: "eval", code: "function sq(x: number): number { return x * x; } return sq(9);", mode: "jit" }),
+    JSON.stringify({ op: "check", code: 'const r = await tools.kv.get("k"); return r;' }),
+    "EVAL jit 1 0 1000000 1048576 64 13",
+    "return 6 * 7;",
+    "QUIT",
+    "",
+  ].join("\n");
+  const stdioLines = execFileSync(EXOJ_NATIVE_BIN, ["--stdio"], { input: stdioIn, encoding: "utf8" }).trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(stdioLines.length, 3);
+  assert.equal(stdioLines[0].value, 81);
+  assert.equal(stdioLines[0].backend, "pure-verin-jit");
+  assert.deepEqual(stdioLines[1].tools, ["kv.get"]);
+  assert.equal(stdioLines[2].value, 42);
+
+  // Pure-C11 --mcp JSON-RPC 2.0 server
+  const mcpIn = [
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "exocomp_eval", arguments: { code: "return 123 + 456;", mode: "jit" } } }),
+    "",
+  ].join("\n");
+  const mcpLines = execFileSync(EXOJ_NATIVE_BIN, ["--mcp"], { input: mcpIn, encoding: "utf8" }).trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(mcpLines.length, 3);
+  assert.equal(mcpLines[0].result.serverInfo.name, "exocomp-native");
+  assert.equal(mcpLines[1].result.tools.length, 2);
+  const mcpEval = JSON.parse(mcpLines[2].result.content[0].text);
+  assert.equal(mcpEval.status, "completed");
+  assert.equal(mcpEval.backend, "pure-verin-jit");
+  assert.equal(mcpEval.value, 579);
 });
 
 test("Pure-Verin JIT Compound State Machine (`exo_jit_pipeline.verin`): verified 10-state lifecycle & safety invariants", () => {

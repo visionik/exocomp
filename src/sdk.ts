@@ -8,8 +8,14 @@
  *   const agent = await sb.runAgent(code, { "kv.get": async (k) => 21 });
  *   sb.close();
  */
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import { explainCode, loadExocompEngine, renderToolsDts, type ExocompEnvelope } from "../bin/exocomp.ts";
+
+const SDK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export type { ExocompEnvelope };
 
@@ -90,7 +96,42 @@ export interface WasmAotInstance {
   resetAlloc(): void;
 }
 
-export type KernelArg = number | Float64Array | Float32Array | Int32Array | Uint8Array;
+export type KernelArg =
+  | number
+  | Float64Array
+  | Float32Array
+  | Int32Array
+  | Uint32Array
+  | Int16Array
+  | Uint16Array
+  | Int8Array
+  | Uint8Array;
+
+export interface ExojCompileOptions {
+  arch?: "native" | "x64-sse2" | "x64-avx" | "x64-avx2" | "arm64";
+  strictMath?: boolean;
+}
+
+export interface ExojCompileResult {
+  ok: boolean;
+  target?: string;
+  arch?: string;
+  entryOffset?: number;
+  codeBytes?: number;
+  staticMemBytes?: number;
+  exojBytes?: number;
+  exojHex?: string;
+  bytes?: Uint8Array;
+  error?: string;
+}
+
+export interface NativeJitEvalOptions extends EvalOptions {
+  mode?: "auto" | "jit" | "jit-sse2" | "jit-avx" | "jit-avx2" | "dyn";
+  strictMath?: boolean;
+  iters?: number;
+  warmup?: number;
+  maxDepth?: number;
+}
 
 export interface CompiledKernel extends WasmAotInstance {
   /** Auto-marshaled JS functions accepting native TypedArrays & numbers (zero-copy for WASM-backed views). */
@@ -159,6 +200,10 @@ export interface ExocompSandbox {
   snapshot(code: string, results?: unknown[], opts?: EvalOptions): any;
   resume(snapshotHex: string, results?: unknown[], opts?: EvalOptions): any;
   runAgent(code: string, handlers: Record<string, ToolHandler>, opts?: AgentRunOptions): Promise<AgentRunResult>;
+  /** Compile strict TS/JS into a signed `EXOJ` native machine-code binary via the Pure-Verin JIT. */
+  compileExoj(code: string, opts?: ExojCompileOptions): ExojCompileResult;
+  /** Evaluate via standalone Pure-Verin native binary (`native/jit/exocomp-native`), falling back to `evalHybrid`. */
+  evalNativeJit(code: string, opts?: NativeJitEvalOptions): Promise<ExocompEnvelope>;
   close(): void;
 }
 
@@ -761,6 +806,39 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
         snapshots,
         toolTrace,
       };
+    },
+
+    compileExoj(code: string, opts?: ExojCompileOptions): ExojCompileResult {
+      const arch = opts?.arch ?? "native";
+      const base = arch === "native" ? "exoj" : `exoj-${arch}`;
+      const target = opts?.strictMath ? `${base}-strict` : base;
+      const res = eng.aotCompileJs(code, target);
+      if (res && res.ok === true && typeof res.exojHex === "string") {
+        return { ...res, bytes: Buffer.from(res.exojHex, "hex") };
+      }
+      return { ok: false, error: res?.error ?? res?.message ?? "EXOJ compilation failed" };
+    },
+
+    async evalNativeJit(code: string, opts?: NativeJitEvalOptions): Promise<ExocompEnvelope> {
+      const nativeBin = process.env.EXOCOMP_NATIVE_BIN || resolve(SDK_ROOT, "native", "jit", "exocomp-native");
+      if (!existsSync(nativeBin)) {
+        return sandbox.evalHybrid(code, opts);
+      }
+      const cliArgs = ["eval", "-e", code, "--mode", opts?.mode ?? "auto"];
+      if (opts?.strictMath) cliArgs.push("--strict-math");
+      if (opts?.fuel != null) cliArgs.push("--fuel", String(opts.fuel));
+      if (opts?.maxMem != null) cliArgs.push("--max-mem", String(opts.maxMem));
+      if (opts?.iters != null) cliArgs.push("--iters", String(opts.iters));
+      if (opts?.warmup != null) cliArgs.push("--warmup", String(opts.warmup));
+      if (opts?.maxDepth != null) cliArgs.push("--max-depth", String(opts.maxDepth));
+      let raw = "";
+      try {
+        raw = execFileSync(nativeBin, cliArgs, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }).trim();
+      } catch (err: any) {
+        raw = String(err?.stdout ?? "").trim();
+        if (!raw) throw err;
+      }
+      return JSON.parse(raw);
     },
 
     close(): void {

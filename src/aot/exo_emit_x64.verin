@@ -568,6 +568,18 @@ impl {
   fn gpLoadIdxU8(a: X64Asm, dst: int, base: int, idx: int) {
     rex(a, 0, dst, idx, base); b2(a, 0x0F, 0xB6); emitMemIdx(a, dst, base, idx, 0)
   }
+  fn gpLoadIdxI8(a: X64Asm, dst: int, base: int, idx: int) {
+    rex(a, 0, dst, idx, base); b2(a, 0x0F, 0xBE); emitMemIdx(a, dst, base, idx, 0)
+  }
+  fn gpLoadIdxI16(a: X64Asm, dst: int, base: int, idx: int) {
+    rex(a, 0, dst, idx, base); b2(a, 0x0F, 0xBF); emitMemIdx(a, dst, base, idx, 1)
+  }
+  fn gpLoadIdxU16(a: X64Asm, dst: int, base: int, idx: int) {
+    rex(a, 0, dst, idx, base); b2(a, 0x0F, 0xB7); emitMemIdx(a, dst, base, idx, 1)
+  }
+  fn gpStoreIdxI16(a: X64Asm, base: int, idx: int, src: int) {
+    b1(a, 0x66); rex(a, 0, src, idx, base); b1(a, 0x89); emitMemIdx(a, src, base, idx, 1)
+  }
   fn gpStoreIdxU8(a: X64Asm, base: int, idx: int, src: int) {
     if src >= 4 || base >= 8 || idx >= 8 { rexForce(a, 0, src, idx, base) }
     b1(a, 0x88); emitMemIdx(a, src, base, idx, 0)
@@ -1680,6 +1692,10 @@ impl {
               if ek == 1 { fpLoadIdxF64(a, dst, ptrR, idxR) }
               else if ek == 2 { gpLoadIdxI32(a, R11, ptrR, idxR); fpCvtsi2sd32(a, dst, R11) }
               else if ek == 3 { gpLoadIdxU8(a, R11, ptrR, idxR); fpCvtsi2sd32(a, dst, R11) }
+              else if ek == 5 { gpLoadIdxI32(a, R11, ptrR, idxR); fpCvtsi2sd64(a, dst, R11) }
+              else if ek == 6 { gpLoadIdxI16(a, R11, ptrR, idxR); fpCvtsi2sd32(a, dst, R11) }
+              else if ek == 7 { gpLoadIdxU16(a, R11, ptrR, idxR); fpCvtsi2sd32(a, dst, R11) }
+              else if ek == 8 { gpLoadIdxI8(a, R11, ptrR, idxR); fpCvtsi2sd32(a, dst, R11) }
               else { fpLoadIdxF32(a, dst, ptrR, idxR); fpCvtss2sd(a, dst, dst) }
               if checked {
                 jmpLbl(a, lblDone)
@@ -1718,7 +1734,7 @@ impl {
               if ek == 1 {
                 vf = loadFpVal(a, plan, csrCnt, valVid, X14)
                 fpStoreIdxF64(a, ptrR, idxR, vf)
-              } else if ek == 2 {
+              } else if ek == 2 || ek == 5 {
                 if m.valIsI64[valVid] != 0 {
                   vr = loadGpVal(a, plan, csrCnt, valVid, R11)
                   gpStoreIdxI32(a, ptrR, idxR, vr)
@@ -1727,7 +1743,7 @@ impl {
                   fpCvttsd2si64(a, R11, vf)
                   gpStoreIdxI32(a, ptrR, idxR, R11)
                 }
-              } else if ek == 3 {
+              } else if ek == 3 || ek == 8 {
                 if m.valIsI64[valVid] != 0 {
                   vr = loadGpVal(a, plan, csrCnt, valVid, R11)
                   gpStoreIdxU8(a, ptrR, idxR, vr)
@@ -1735,6 +1751,15 @@ impl {
                   vf = loadFpVal(a, plan, csrCnt, valVid, X14)
                   fpCvttsd2si64(a, R11, vf)
                   gpStoreIdxU8(a, ptrR, idxR, R11)
+                }
+              } else if ek == 6 || ek == 7 {
+                if m.valIsI64[valVid] != 0 {
+                  vr = loadGpVal(a, plan, csrCnt, valVid, R11)
+                  gpStoreIdxI16(a, ptrR, idxR, vr)
+                } else {
+                  vf = loadFpVal(a, plan, csrCnt, valVid, X14)
+                  fpCvttsd2si64(a, R11, vf)
+                  gpStoreIdxI16(a, ptrR, idxR, R11)
                 }
               } else {
                 vf = loadFpVal(a, plan, csrCnt, valVid, X14)

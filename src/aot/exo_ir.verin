@@ -131,13 +131,16 @@ impl {
     if vt == guard.VT_F64_ARR { return 1 }
     if vt == guard.VT_I32_ARR { return 2 }
     if vt == guard.VT_U8_ARR || vt == guard.VT_STR { return 3 }
+    if vt == guard.VT_F32_ARR { return 4 }
+    if vt == guard.VT_U32_ARR { return 5 }
+    if vt == guard.VT_I16_ARR { return 6 }
+    if vt == guard.VT_U16_ARR { return 7 }
+    if vt == guard.VT_I8_ARR { return 8 }
     return 4
   }
 
   pure fn arrElemBytes(vt: int): int {
-    if vt == guard.VT_F64_ARR { return 8 }
-    if vt == guard.VT_U8_ARR || vt == guard.VT_STR { return 1 }
-    return 4
+    return guard.typedArrElemBytes(vt)
   }
 
   fn emitCompoundAssign(fb: FnBuf, opTok: int, lhsV: int, rhsV: int): int {

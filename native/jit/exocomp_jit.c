@@ -151,13 +151,17 @@ static double exo_h_dyn_load(ExoCtx *ctx, double ekF, double offF, double idxF) 
   int64_t offI = (int64_t)offF;
   int64_t idxI = (int64_t)idxF;
   if (offI < 0 || idxI < 0) return NAN;
-  uint64_t eb = (ek == 1) ? 8 : (ek == 3 ? 1 : 4);
+  uint64_t eb = (ek == 1) ? 8 : ((ek == 3 || ek == 8) ? 1 : ((ek == 6 || ek == 7) ? 2 : 4));
   uint64_t pos = (uint64_t)offI + (uint64_t)idxI * eb;
   if (pos < (uint64_t)offI || pos + eb > (uint64_t)ctx->scratchCap) return NAN;
   const uint8_t *p = ctx->scratchBase + pos;
   if (ek == 1) { double d; memcpy(&d, p, 8); return d; }
   if (ek == 2) { int32_t v; memcpy(&v, p, 4); return (double)v; }
   if (ek == 3) { return (double)(*p); }
+  if (ek == 5) { uint32_t v; memcpy(&v, p, 4); return (double)v; }
+  if (ek == 6) { int16_t v; memcpy(&v, p, 2); return (double)v; }
+  if (ek == 7) { uint16_t v; memcpy(&v, p, 2); return (double)v; }
+  if (ek == 8) { int8_t v = (int8_t)(*p); return (double)v; }
   float f; memcpy(&f, p, 4); return (double)f;
 }
 
@@ -166,13 +170,14 @@ static double exo_h_dyn_store(ExoCtx *ctx, double ekF, double offF, double idxF,
   int64_t offI = (int64_t)offF;
   int64_t idxI = (int64_t)idxF;
   if (offI < 0 || idxI < 0) return 0.0;
-  uint64_t eb = (ek == 1) ? 8 : (ek == 3 ? 1 : 4);
+  uint64_t eb = (ek == 1) ? 8 : ((ek == 3 || ek == 8) ? 1 : ((ek == 6 || ek == 7) ? 2 : 4));
   uint64_t pos = (uint64_t)offI + (uint64_t)idxI * eb;
   if (pos < (uint64_t)offI || pos + eb > (uint64_t)ctx->scratchCap) return 0.0;
   uint8_t *p = ctx->scratchBase + pos;
   if (ek == 1) { memcpy(p, &valF, 8); }
-  else if (ek == 2) { int32_t v = (int32_t)(int64_t)valF; memcpy(p, &v, 4); }
-  else if (ek == 3) { *p = (uint8_t)(int64_t)valF; }
+  else if (ek == 2 || ek == 5) { int32_t v = (int32_t)(int64_t)valF; memcpy(p, &v, 4); }
+  else if (ek == 3 || ek == 8) { *p = (uint8_t)(int64_t)valF; }
+  else if (ek == 6 || ek == 7) { int16_t v = (int16_t)(int64_t)valF; memcpy(p, &v, 2); }
   else { float f = (float)valF; memcpy(p, &f, 4); }
   return 0.0;
 }
@@ -699,6 +704,7 @@ static ExoJitResult exo_run_exoj(
   return out;
 }
 
+#ifndef EXO_JIT_AS_LIBRARY
 static void exo_print_result_json(FILE *fp, const ExoJitResult *r) {
 #if defined(EXO_ARCH_X64)
   const char *arch = (r->archCode == 4) ? "x86_64-avx2" : ((r->archCode == 2) ? "x86_64-avx" : "x86_64-sse2");
@@ -727,7 +733,6 @@ static void exo_print_result_json(FILE *fp, const ExoJitResult *r) {
   }
 }
 
-#ifndef EXO_JIT_AS_LIBRARY
 static int hex_val(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;

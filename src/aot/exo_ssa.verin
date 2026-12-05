@@ -938,15 +938,15 @@ impl {
               }
             }
             16, 27 => {
-              if aux < 1 || aux > 4 { return emptyErr("Invalid ARR_LOAD elemKind") }
-              eb = aux == 1 ? 8 : (aux == 3 ? 1 : 4)
+              if aux < 1 || aux > 8 { return emptyErr("Invalid ARR_LOAD elemKind") }
+              eb = aux == 1 ? 8 : ((aux == 3 || aux == 8) ? 1 : ((aux == 6 || aux == 7) ? 2 : 4))
               if ia < 0 || ib < 0 || (ia + ib * eb) > maxMemBytes { return emptyErr("ARR_LOAD exceeds maxMem") }
               lop = op == 27 ? SOP_ARR_LOAD_INBOUNDS : SOP_ARR_LOAD
               rawValMap[ri] = emitInst2(w, curBb, lop, aux, ia, ib, ctxVal, rawValMap[ic])
             }
             17, 28 => {
-              if aux < 1 || aux > 4 || ic < 0 || ic + 2 > nExtra { return emptyErr("Invalid ARR_STORE") }
-              eb = aux == 1 ? 8 : (aux == 3 ? 1 : 4)
+              if aux < 1 || aux > 8 || ic < 0 || ic + 2 > nExtra { return emptyErr("Invalid ARR_STORE") }
+              eb = aux == 1 ? 8 : ((aux == 3 || aux == 8) ? 1 : ((aux == 6 || aux == 7) ? 2 : 4))
               if ia < 0 || ib < 0 || (ia + ib * eb) > maxMemBytes { return emptyErr("ARR_STORE exceeds maxMem") }
               sop = op == 28 ? SOP_ARR_STORE_INBOUNDS : SOP_ARR_STORE
               emitInst3(w, curBb, sop, aux, ia, ib, ctxVal, rawValMap[rExtra[ic]], rawValMap[rExtra[ic + 1]])
@@ -1043,7 +1043,7 @@ impl {
               emitInst1(w, curBb, SOP_RET, 0, 0, 0, rawValMap[ia])
             }
             24 => {
-              if aux < 1 || aux > 4 { return emptyErr("Invalid DYN_ARR_LOAD") }
+              if aux < 1 || aux > 8 { return emptyErr("Invalid DYN_ARR_LOAD") }
               hasCall = true
               ekV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(aux + 0.0), f64Hi(aux + 0.0))
               opsD = i32[4]
@@ -1051,7 +1051,7 @@ impl {
               rawValMap[ri] = emitInstOps(w, curBb, SOP_CALL, 0, fnCount + H_DYN_LOAD, 0, opsD)
             }
             25 => {
-              if aux < 1 || aux > 4 || ia < 0 || ia + 3 > nExtra { return emptyErr("Invalid DYN_ARR_STORE") }
+              if aux < 1 || aux > 8 || ia < 0 || ia + 3 > nExtra { return emptyErr("Invalid DYN_ARR_STORE") }
               hasCall = true
               ekV = emitInst0(w, curBb, SOP_CONST_F64, 0, f64Lo(aux + 0.0), f64Hi(aux + 0.0))
               opsS = i32[5]

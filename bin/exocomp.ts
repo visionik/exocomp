@@ -173,7 +173,7 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
       if (hint) env.hint = hint;
       return env;
     },
-    aotCompileJs(code: string, target: "wasm" | "llvm" = "wasm"): any {
+    aotCompileJs(code: string, target: string = "wasm"): any {
       const raw = String(machine.view("aotCompileJs", code, target));
       const env = JSON.parse(raw);
       const hint = axHintForEnvelope(env);
@@ -221,8 +221,9 @@ Options:
   --force             Overwrite existing starter files on 'init'
   --filter <substr>   Run only matching filenames in 'test'
   --fail-fast         Stop on first failure in 'test'
-  --target wasm|jit|aot  Backend target for 'aot' command (default: wasm; aliases: tpde->jit, llvm->aot)
-  --run                  Compile & execute natively (for --target aot with cached clang -O3)
+  --target wasm|exoj|jit|aot  Backend target for 'aot' command (default: wasm; exoj=Pure-Verin JIT, jit=TPDE, aot=LLVM)
+  --strict-math               Disable FMA contraction & coupled-FMA substitution (strict IEEE-754)
+  --run                       Compile & execute natively (for --target exoj or --target aot)
   --bench             Run Tier 0 VM vs Tier 1 WASM AOT vs V8 speedup benchmark on 'aot'
   --results <json>    JSON array of host tool results for 'snapshot' / 'resume'
   --port <n>          HTTP port for 'serve' (default: 8787; 0 for ephemeral)
@@ -1459,30 +1460,44 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     }
     const tgtIdx = args.indexOf("--target");
     const rawTarget = tgtIdx >= 0 ? args[tgtIdx + 1] : "wasm";
-    const target: "wasm" | "llvm" | "tpde" | "jit" =
+    const strictMath = args.includes("--strict-math");
+    const target: "wasm" | "llvm" | "tpde" | "jit" | "exoj" =
       rawTarget === "llvm" || rawTarget === "aot"
         ? "llvm"
-        : rawTarget === "jit"
-          ? "jit"
-          : rawTarget === "tpde"
-            ? "tpde"
-            : "wasm";
+        : rawTarget === "exoj" || rawTarget.startsWith("exoj-")
+          ? "exoj"
+          : rawTarget === "jit"
+            ? "jit"
+            : rawTarget === "tpde"
+              ? "tpde"
+              : "wasm";
     const displayTarget = rawTarget === "aot" ? "aot" : target;
     const outIdx = args.indexOf("--out");
     const outPath = outIdx >= 0 && outIdx + 1 < args.length ? resolve(args[outIdx + 1]) : null;
     const doBench = args.includes("--bench");
-    const doRun = args.includes("--run") || (rawTarget === "aot" && doBench);
+    const doRun = args.includes("--run") || ((rawTarget === "aot" || target === "exoj") && doBench);
     const benchIters = parseFlagNum(args, "--iters", 20);
 
     const eng = await loadExocompEngine(mode);
     const t0 = performance.now();
-    const engTarget = target === "jit" ? "exoir" : target === "tpde" ? "llvm" : target;
+    const engTarget =
+      target === "exoj"
+        ? (rawTarget.startsWith("exoj-")
+            ? (strictMath && !rawTarget.endsWith("-strict") ? `${rawTarget}-strict` : rawTarget)
+            : (strictMath ? "exoj-strict" : "exoj"))
+        : target === "jit"
+          ? "exoir"
+          : target === "tpde"
+            ? "llvm"
+            : target;
     const res = eng.aotCompileJs(code, engTarget);
     const dt = performance.now() - t0;
 
-    if (res.status === "completed" && outPath) {
+    if ((res.status === "completed" || res.ok === true) && outPath) {
       if (target === "wasm") {
         writeFileSync(outPath, Buffer.from(res.wasmHex, "hex"));
+      } else if (target === "exoj") {
+        writeFileSync(outPath, Buffer.from(String(res.exojHex ?? ""), "hex"));
       } else if (target === "jit") {
         writeFileSync(outPath, Buffer.from(res.exoIrHex, "hex"));
       } else {
@@ -1493,7 +1508,50 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     let tpdeReport: any = undefined;
     let aotNativeReport: any = undefined;
     let benchReport: any = undefined;
-    if (target === "llvm" && (doRun || doBench) && res.status === "completed" && res.hasMain) {
+    if (target === "exoj" && (doRun || doBench) && res.ok === true && typeof res.exojHex === "string") {
+      const exojBin = process.env.EXOCOMP_EXOJ_BIN || join(ROOT_DIR, "native", "jit", "exocomp-jit");
+      if (!existsSync(exojBin)) {
+        eng.close();
+        const errPayload = {
+          status: "faulted",
+          kind: "ExojRunnerNotBuilt",
+          message: `Pure-C11 EXOJ trampoline not found at ${exojBin}`,
+          hint: "Build it once with: npm run build:pure-native",
+          elapsedMs: Number(dt.toFixed(3)),
+        };
+        if (jsonOut) console.log(JSON.stringify(errPayload));
+        else console.error(`Error: ${errPayload.message}\nHint: ${errPayload.hint}`);
+        process.exit(1);
+      }
+      const exojIters = doBench ? benchIters : parseFlagNum(args, "--iters", 1);
+      const exojWarmup = doBench ? Math.min(5, Math.max(1, Math.floor(exojIters / 4))) : 0;
+      const exojMem = Math.max(maxMem, 1024 * 1024);
+      const exojFuel = Math.max(fuel, 10_000_000);
+      const runOut = execFileSync(
+        exojBin,
+        ["-", "--iters", String(exojIters), "--warmup", String(exojWarmup), "--fuel", String(exojFuel), "--max-mem", String(exojMem)],
+        { input: Buffer.from(res.exojHex, "hex"), encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+      ).trim();
+      aotNativeReport = JSON.parse(runOut);
+      if (doBench) {
+        const jsStripped = stripTypeScriptTypes(`function __v8(){\n${code}\n}`, { mode: "transform" });
+        const v8Fn = new Function(`${jsStripped}\nreturn __v8;`)() as () => unknown;
+        const v8Val = v8Fn();
+        for (let i = 0; i < 10; i++) v8Fn();
+        const v8Reps = Math.max(benchIters, 20);
+        const tV80 = performance.now();
+        for (let i = 0; i < v8Reps; i++) v8Fn();
+        const v8Us = ((performance.now() - tV80) * 1000) / v8Reps;
+        const jitUs = Number(aotNativeReport.runUs ?? 0);
+        benchReport = {
+          value: aotNativeReport.value,
+          parity: v8Val === aotNativeReport.value || (typeof v8Val === "number" && typeof aotNativeReport.value === "number" && Math.abs(v8Val - aotNativeReport.value) <= 1e-11 * Math.max(1, Math.abs(v8Val))),
+          exojRunUs: jitUs,
+          v8Us: Number(v8Us.toFixed(3)),
+          speedupVsV8: Number((v8Us / Math.max(jitUs, 0.001)).toFixed(2)),
+        };
+      }
+    } else if (target === "llvm" && (doRun || doBench) && res.status === "completed" && res.hasMain) {
       if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true });
       const irText = String(res.llvmIr ?? "");
       const irHash = createHash("sha256").update(irText).digest("hex").slice(0, 16);
@@ -1713,10 +1771,22 @@ int main(int argc, char** argv){
           ...(benchReport ? { bench: benchReport } : {}),
         }),
       );
-    } else if (res.status === "completed") {
+    } else if (res.status === "completed" || res.ok === true) {
       const expNames = (res.exported ?? []).map((e: any) => (e.simd ? `${e.name}[SIMD]` : e.name)).join(", ") || "none";
       const skipCount = (res.skipped ?? []).length;
-      if ((target === "tpde" || target === "jit") && tpdeReport) {
+      if (target === "exoj") {
+        const runPart = aotNativeReport
+          ? ` · value=${aotNativeReport.value} · fuel=${aotNativeReport.fuelUsed} · run=${aotNativeReport.runUs}us`
+          : "";
+        console.log(
+          `AOT (exoj/${res.arch ?? "native"}) · ${res.exojBytes}B .exoj (code=${res.codeBytes}B)${runPart} · ${dt.toFixed(2)}ms${outPath ? ` · wrote ${outPath}` : ""}`,
+        );
+        if (benchReport) {
+          console.log(
+            `  BENCH: value=${benchReport.value} · parity=${benchReport.parity ? "OK" : "DIFF"} · EXOJ=${benchReport.exojRunUs}us · V8=${benchReport.v8Us}us (${benchReport.speedupVsV8}x vs V8)`,
+          );
+        }
+      } else if ((target === "tpde" || target === "jit") && tpdeReport) {
         console.log(
           `AOT (${displayTarget}) · ${tpdeReport.arch}/${tpdeReport.os} · value=${tpdeReport.value} · jitCompile=${tpdeReport.tpdeCompileMs}ms (total=${tpdeReport.totalCompileMs}ms) · run=${tpdeReport.runUs}us · mapped=${tpdeReport.mappedBytes}B · scratch=${tpdeReport.scratchBytesUsed}B${outPath ? ` · wrote ${outPath}` : ""}`,
         );
@@ -1751,7 +1821,7 @@ int main(int argc, char** argv){
     } else {
       console.log(formatHuman(res, dt));
     }
-    process.exit(res.status === "completed" ? 0 : 1);
+    process.exit(res.status === "completed" || res.ok === true ? 0 : 1);
   } else if (cmd === "diff") {
     const inlineIdx = args.indexOf("-e");
     const code =

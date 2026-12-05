@@ -245,12 +245,13 @@ impl {
   /// Emit i32 byte address `baseOffset + (i32(idx) << shift)` onto the WASM stack.
   fn emitElemAddr(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, fnIdx: int, arrSlot: int, idxNode: int, buf: u8[], tmpSlot: int, tmpAddrSlot: int): int {
     vt = plan.varTypes[arrSlot]
-    shift = vt == guard.VT_F64_ARR ? 3 : (vt == guard.VT_U8_ARR ? 0 : 2)
+    eb = guard.typedArrElemBytes(vt)
+    shift = eb == 8 ? 3 : (eb == 1 ? 0 : (eb == 2 ? 1 : 2))
     buf.push(32); pushUleb(buf, arrSlot) // local.get $arr (i32 byte offset)
     emitExpr(ast, tbl, plan, fnIdx, idxNode, buf, tmpSlot, tmpAddrSlot)
     emitToI32(buf)
     if shift > 0 {
-      buf.push(65); buf.push(shift) // i32.const 3 or 2
+      buf.push(65); buf.push(shift) // i32.const 3, 2, or 1
       buf.push(116)                 // 0x74 i32.shl
     }
     buf.push(106)                   // 0x6A i32.add
@@ -263,8 +264,20 @@ impl {
     } else if vt == guard.VT_I32_ARR {
       buf.push(40); buf.push(2); buf.push(0) // 0x28 i32.load align=2 offset=0
       emitBoolToF64(buf)                     // 0xB7 f64.convert_i32_s
+    } else if vt == guard.VT_U32_ARR {
+      buf.push(40); buf.push(2); buf.push(0) // 0x28 i32.load align=2 offset=0
+      buf.push(184)                          // 0xB8 f64.convert_i32_u
     } else if vt == guard.VT_U8_ARR {
       buf.push(45); buf.push(0); buf.push(0) // 0x2D i32.load8_u align=0 offset=0
+      buf.push(184)                          // 0xB8 f64.convert_i32_u
+    } else if vt == guard.VT_I8_ARR {
+      buf.push(44); buf.push(0); buf.push(0) // 0x2C i32.load8_s align=0 offset=0
+      emitBoolToF64(buf)                     // 0xB7 f64.convert_i32_s
+    } else if vt == guard.VT_I16_ARR {
+      buf.push(46); buf.push(1); buf.push(0) // 0x2E i32.load16_s align=1 offset=0
+      emitBoolToF64(buf)                     // 0xB7 f64.convert_i32_s
+    } else if vt == guard.VT_U16_ARR {
+      buf.push(47); buf.push(1); buf.push(0) // 0x2F i32.load16_u align=1 offset=0
       buf.push(184)                          // 0xB8 f64.convert_i32_u
     } else {
       buf.push(42); buf.push(2); buf.push(0) // 0x2A f32.load align=2 offset=0
@@ -275,12 +288,15 @@ impl {
   pure fn emitTypedStore(buf: u8[], vt: int) {
     if vt == guard.VT_F64_ARR {
       buf.push(57); buf.push(3); buf.push(0) // 0x39 f64.store align=3 offset=0
-    } else if vt == guard.VT_I32_ARR {
+    } else if vt == guard.VT_I32_ARR || vt == guard.VT_U32_ARR {
       emitToI32(buf)
       buf.push(54); buf.push(2); buf.push(0) // 0x36 i32.store align=2 offset=0
-    } else if vt == guard.VT_U8_ARR {
+    } else if vt == guard.VT_U8_ARR || vt == guard.VT_I8_ARR {
       emitToI32(buf)
       buf.push(58); buf.push(0); buf.push(0) // 0x3A i32.store8 align=0 offset=0
+    } else if vt == guard.VT_I16_ARR || vt == guard.VT_U16_ARR {
+      emitToI32(buf)
+      buf.push(59); buf.push(1); buf.push(0) // 0x3B i32.store16 align=1 offset=0
     } else {
       buf.push(182)                          // 0xB6 f32.demote_f64
       buf.push(56); buf.push(2); buf.push(0) // 0x38 f32.store align=2 offset=0
@@ -3577,7 +3593,7 @@ impl {
         off = plan.varStaticOff[sl]
         sLen = plan.varStaticLen[sl]
         vtA = plan.varTypes[sl]
-        elemB = vtA == guard.VT_F64_ARR ? 8 : ((vtA == guard.VT_U8_ARR || vtA == guard.VT_STR) ? 1 : 4)
+        elemB = guard.typedArrElemBytes(vtA)
         byteLen = sLen * elemB
         buf.push(65); pushSleb(buf, off)
         buf.push(33); pushUleb(buf, sl)

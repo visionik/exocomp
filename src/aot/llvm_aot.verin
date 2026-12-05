@@ -49,12 +49,20 @@ impl {
     return sb.str()
   }
 
+  pure fn llvmElemTy(vt: int): str {
+    if vt == guard.VT_F64_ARR { return "double" }
+    if vt == guard.VT_I32_ARR || vt == guard.VT_U32_ARR { return "i32" }
+    if vt == guard.VT_I16_ARR || vt == guard.VT_U16_ARR { return "i16" }
+    if vt == guard.VT_U8_ARR || vt == guard.VT_I8_ARR || vt == guard.VT_STR { return "i8" }
+    return "float"
+  }
+
   fn emitGep(ast: parser.AstPool, tbl: guard.AotModTable, plan: guard.AotFnPlan, arrSlot: int, idxNode: int, sb: any, st: i32[], usedMath: u8[]): str {
     idxF = emitExpr(ast, tbl, plan, idxNode, sb, st, usedMath)
     idxI = reg(nextId(st))
     gep = reg(nextId(st))
     vt = plan.varTypes[arrSlot]
-    elemTy = vt == guard.VT_F64_ARR ? "double" : (vt == guard.VT_I32_ARR ? "i32" : (vt == guard.VT_U8_ARR ? "i8" : "float"))
+    elemTy = llvmElemTy(vt)
     arrPtr = arrSlot < plan.paramCount ? paramReg(arrSlot) : slotPtr(arrSlot)
     sb.push("  "); sb.push(idxI); sb.push(" = fptosi double "); sb.push(idxF); sb.push(" to i64\n")
     sb.push("  "); sb.push(gep); sb.push(" = getelementptr inbounds "); sb.push(elemTy); sb.push(", ptr "); sb.push(arrPtr); sb.push(", i64 "); sb.push(idxI); sb.push("\n")
@@ -67,16 +75,22 @@ impl {
       sb.push("  "); sb.push(r); sb.push(" = load double, ptr "); sb.push(gep); sb.push("\n")
       return r
     }
-    if vt == guard.VT_I32_ARR {
+    if vt == guard.VT_I32_ARR || vt == guard.VT_U32_ARR {
       iv = reg(nextId(st)); rv = reg(nextId(st))
       sb.push("  "); sb.push(iv); sb.push(" = load i32, ptr "); sb.push(gep); sb.push("\n")
-      sb.push("  "); sb.push(rv); sb.push(" = sitofp i32 "); sb.push(iv); sb.push(" to double\n")
+      sb.push("  "); sb.push(rv); sb.push(vt == guard.VT_I32_ARR ? " = sitofp i32 " : " = uitofp i32 "); sb.push(iv); sb.push(" to double\n")
       return rv
     }
-    if vt == guard.VT_U8_ARR {
+    if vt == guard.VT_I16_ARR || vt == guard.VT_U16_ARR {
+      hv = reg(nextId(st)); rv = reg(nextId(st))
+      sb.push("  "); sb.push(hv); sb.push(" = load i16, ptr "); sb.push(gep); sb.push("\n")
+      sb.push("  "); sb.push(rv); sb.push(vt == guard.VT_I16_ARR ? " = sitofp i16 " : " = uitofp i16 "); sb.push(hv); sb.push(" to double\n")
+      return rv
+    }
+    if vt == guard.VT_U8_ARR || vt == guard.VT_I8_ARR {
       bv = reg(nextId(st)); rv = reg(nextId(st))
       sb.push("  "); sb.push(bv); sb.push(" = load i8, ptr "); sb.push(gep); sb.push("\n")
-      sb.push("  "); sb.push(rv); sb.push(" = uitofp i8 "); sb.push(bv); sb.push(" to double\n")
+      sb.push("  "); sb.push(rv); sb.push(vt == guard.VT_I8_ARR ? " = sitofp i8 " : " = uitofp i8 "); sb.push(bv); sb.push(" to double\n")
       return rv
     }
     fv = reg(nextId(st)); rv = reg(nextId(st))
@@ -88,14 +102,20 @@ impl {
   fn emitLlvmTypedStore(vt: int, res: str, gep: str, sb: any, st: i32[]) {
     if vt == guard.VT_F64_ARR {
       sb.push("  store double "); sb.push(res); sb.push(", ptr "); sb.push(gep); sb.push("\n")
-    } else if vt == guard.VT_I32_ARR {
-      si = reg(nextId(st))
-      sb.push("  "); sb.push(si); sb.push(" = fptosi double "); sb.push(res); sb.push(" to i32\n")
-      sb.push("  store i32 "); sb.push(si); sb.push(", ptr "); sb.push(gep); sb.push("\n")
-    } else if vt == guard.VT_U8_ARR {
+    } else if vt == guard.VT_I32_ARR || vt == guard.VT_U32_ARR {
+      si = reg(nextId(st)); t32 = reg(nextId(st))
+      sb.push("  "); sb.push(si); sb.push(" = fptosi double "); sb.push(res); sb.push(" to i64\n")
+      sb.push("  "); sb.push(t32); sb.push(" = trunc i64 "); sb.push(si); sb.push(" to i32\n")
+      sb.push("  store i32 "); sb.push(t32); sb.push(", ptr "); sb.push(gep); sb.push("\n")
+    } else if vt == guard.VT_I16_ARR || vt == guard.VT_U16_ARR {
+      si = reg(nextId(st)); t16 = reg(nextId(st))
+      sb.push("  "); sb.push(si); sb.push(" = fptosi double "); sb.push(res); sb.push(" to i64\n")
+      sb.push("  "); sb.push(t16); sb.push(" = trunc i64 "); sb.push(si); sb.push(" to i16\n")
+      sb.push("  store i16 "); sb.push(t16); sb.push(", ptr "); sb.push(gep); sb.push("\n")
+    } else if vt == guard.VT_U8_ARR || vt == guard.VT_I8_ARR {
       si = reg(nextId(st)); sb8 = reg(nextId(st))
-      sb.push("  "); sb.push(si); sb.push(" = fptosi double "); sb.push(res); sb.push(" to i32\n")
-      sb.push("  "); sb.push(sb8); sb.push(" = trunc i32 "); sb.push(si); sb.push(" to i8\n")
+      sb.push("  "); sb.push(si); sb.push(" = fptosi double "); sb.push(res); sb.push(" to i64\n")
+      sb.push("  "); sb.push(sb8); sb.push(" = trunc i64 "); sb.push(si); sb.push(" to i8\n")
       sb.push("  store i8 "); sb.push(sb8); sb.push(", ptr "); sb.push(gep); sb.push("\n")
     } else {
       sf = reg(nextId(st))
@@ -735,7 +755,7 @@ impl {
       }
       if plan.varTypes[sl] != guard.VT_F64 {
         vtA = plan.varTypes[sl]
-        elemB = vtA == guard.VT_F64_ARR ? 8 : ((vtA == guard.VT_U8_ARR || vtA == guard.VT_STR) ? 1 : 4)
+        elemB = guard.typedArrElemBytes(vtA)
         sLen = plan.varStaticLen[sl]
         byteLen = sLen * elemB
         if vtA == guard.VT_STR {
@@ -1055,7 +1075,7 @@ impl {
       for v in 0..mainPlan.localCount {
         if mainPlan.varTypes[v] != guard.VT_F64 && mainPlan.varTypes[v] != guard.VT_OBJ {
           vtV = mainPlan.varTypes[v]
-          elemTyV = vtV == guard.VT_F64_ARR ? "double" : (vtV == guard.VT_I32_ARR ? "i32" : ((vtV == guard.VT_U8_ARR || vtV == guard.VT_STR) ? "i8" : "float"))
+          elemTyV = llvmElemTy(vtV)
           allocLen = mainPlan.varStaticLen[v] > 0 ? mainPlan.varStaticLen[v] : 1
           bodyLl.push("  "); bodyLl.push(slotPtr(v)); bodyLl.push(" = alloca ["); bodyLl.push(builtins.formatNum(allocLen + 0.0)); bodyLl.push(" x "); bodyLl.push(elemTyV); bodyLl.push("], align 16\n")
         } else {

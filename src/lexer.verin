@@ -122,6 +122,7 @@ interface {
   /// Flat SoA token stream produced by lex().
   object TokenStream {
     src: str
+    srcBytes: u8[]
     kind: u32[]
     start: u32[]
     length: u32[]
@@ -397,15 +398,21 @@ impl {
   fn TokenStream.sliceOf {
     st = self.start[idx]
     ln = self.length[idx]
-    return self.src.slice(st, st + ln)
+    if ln == 0 { return "" }
+    sb = str.builder(cap: ln)
+    for i in 0..ln {
+      sb.push.byte(self.srcBytes[st + i])
+    }
+    return sb.str()
   }
 
   fn TokenStream.textIs {
+    tb = bytes(text)
     ln = self.length[idx]
-    if ln != text.len { return false }
+    if ln != tb.len { return false }
     st = self.start[idx]
     for i in 0..ln {
-      if self.src.byte(st + i) != text.byte(i) { return false }
+      if self.srcBytes[st + i] != tb[i] { return false }
     }
     return true
   }
@@ -427,6 +434,7 @@ impl {
     n = b.len
     ts = TokenStream {
       src: src,
+      srcBytes: b,
       kind: u32[](cap: 128),
       start: u32[](cap: 128),
       length: u32[](cap: 128),

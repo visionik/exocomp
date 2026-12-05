@@ -15,6 +15,10 @@ interface {
   const VT_F32_ARR: int = 4
   const VT_OBJ: int = 5
   const VT_STR: int = 6
+  const VT_U32_ARR: int = 7
+  const VT_I16_ARR: int = 8
+  const VT_U16_ARR: int = 9
+  const VT_I8_ARR: int = 10
 
   // Supported native hardware Math.* intrinsics (lowered to WASM f64.* & LLVM intrinsics)
   const MATH_NONE: int = 0
@@ -89,6 +93,7 @@ interface {
     fnParams: u32[]
     fnParamOff: u32[]
     fnParamTypes: u8[]
+    fnParamLens: i32[]
     fnEligible: u8[]
     fnExportIdx: i32[]
     count: int
@@ -132,7 +137,13 @@ interface {
   /// Look up a node's Type Sidecar kind (`parser.TY_*`), returning TY_ANY if unannotated.
   pure fn lookupNodeType(ast: parser.AstPool, nodeId: int): int
 
-  /// Look up a parameter node's AOT variable type (`VT_F64`, `VT_F64_ARR`, `VT_I32_ARR`, or -1 if unsupported).
+  /// True if `vt` is a numeric TypedArray (`Float64/Float32/Int32/Uint32/Int16/Uint16/Int8/Uint8`).
+  pure fn isTypedArrType(vt: int): bool
+
+  /// Element byte width for any `VT_*` buffer/string type (8, 4, 2, or 1).
+  pure fn typedArrElemBytes(vt: int): int
+
+  /// Look up a parameter node's AOT variable type (`VT_F64`, `VT_*_ARR`, or -1 if unsupported).
   pure fn lookupParamAotType(ast: parser.AstPool, nodeId: int): int
 
   /// Resolve a variable identifier nodeId to its flat AOT slot index, or -1 if not found.
@@ -273,6 +284,17 @@ impl {
     return parser.TY_ANY
   }
 
+  fn isTypedArrType {
+    return (vt >= VT_F64_ARR && vt <= VT_F32_ARR) || (vt >= VT_U32_ARR && vt <= VT_I8_ARR)
+  }
+
+  fn typedArrElemBytes {
+    if vt == VT_F64_ARR { return 8 }
+    if vt == VT_U8_ARR || vt == VT_I8_ARR || vt == VT_STR { return 1 }
+    if vt == VT_I16_ARR || vt == VT_U16_ARR { return 2 }
+    return 4
+  }
+
   fn lookupParamAotType {
     for i in 0..ast.typeCount {
       if ast.typeOwner[i] == nodeId {
@@ -285,6 +307,10 @@ impl {
             if astNameEqStr(ast, tn, "Int32Array") { return VT_I32_ARR }
             if astNameEqStr(ast, tn, "Uint8Array") { return VT_U8_ARR }
             if astNameEqStr(ast, tn, "Float32Array") { return VT_F32_ARR }
+            if astNameEqStr(ast, tn, "Uint32Array") { return VT_U32_ARR }
+            if astNameEqStr(ast, tn, "Int16Array") { return VT_I16_ARR }
+            if astNameEqStr(ast, tn, "Uint16Array") { return VT_U16_ARR }
+            if astNameEqStr(ast, tn, "Int8Array") { return VT_I8_ARR }
           }
         }
         return -1
@@ -746,6 +772,10 @@ impl {
       if astNameEqStr(ast, cid, "Float32Array") { return VT_F32_ARR }
       if astNameEqStr(ast, cid, "Int32Array") { return VT_I32_ARR }
       if astNameEqStr(ast, cid, "Uint8Array") { return VT_U8_ARR }
+      if astNameEqStr(ast, cid, "Uint32Array") { return VT_U32_ARR }
+      if astNameEqStr(ast, cid, "Int16Array") { return VT_I16_ARR }
+      if astNameEqStr(ast, cid, "Uint16Array") { return VT_U16_ARR }
+      if astNameEqStr(ast, cid, "Int8Array") { return VT_I8_ARR }
       return -1
     }
     // Dense numeric JS array literal `[e0, e1, ...]` (<= 1024 const numeric elements, no holes/spreads)
@@ -793,7 +823,10 @@ impl {
     if !astNameEqStr(ast, ast.b[nodeId], "length") { return -1 }
     sl = resolveVarSlot(ast, plan, ast.a[objN])
     if (sl < 0 || sl >= plan.varStaticLen.len) { return -1 }
-    return plan.varStaticLen[sl]
+    ln = plan.varStaticLen[sl]
+    if ln >= 0 { return ln }
+    if ln <= -2 { return -(ln + 2) }
+    return -1
   }
 
   fn topFnNode {
@@ -874,7 +907,7 @@ impl {
     sl = resolveSlotList(ast, vars, ast.a[objN])
     if sl < 0 { return false }
     vt = vTypes[sl]
-    if vt < VT_F64_ARR || vt > VT_F32_ARR { return false }
+    if !isTypedArrType(vt) { return false }
     return checkExpr(ast, tbl, ast.b[memNode], vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth + 1)
   }
 
@@ -904,7 +937,7 @@ impl {
       if matchMathConst(ast, nodeId, vars) != MC_NONE { return true }
       if (c == 0 && ast.d[nodeId] == 0 && ast.kind[a] == parser.NK_IDENT && astNameEqStr(ast, b, "length")) {
         slLen = resolveSlotList(ast, vars, ast.a[a])
-        if (slLen >= 0 && slLen < vLens.len && vLens[slLen] >= 0) { return true }
+        if (slLen >= 0 && slLen < vLens.len && (vLens[slLen] >= 0 || vLens[slLen] <= -2)) { return true }
       }
       if checkObjProp(ast, nodeId, vars, vTypes, oOwn, oKey, oSlot) { return true }
       return checkTypedArrElem(ast, tbl, nodeId, vars, vTypes, vLens, oOwn, oKey, oSlot, rNodes, rAcc, rIdx, depth)
@@ -1363,7 +1396,7 @@ impl {
     return true
   }
 
-  fn collectCallArgTypes(ast: parser.AstPool, tbl: AotModTable, nodeId: int, envNames: u32[], envTypes: u8[], infState: u8[], depth: int) {
+  fn collectCallArgTypes(ast: parser.AstPool, tbl: AotModTable, nodeId: int, envNames: u32[], envTypes: u8[], envLens: i32[], infState: u8[], lenState: i32[], depth: int) {
     if (nodeId == parser.NO_NODE || depth > 32) { return }
     k = ast.kind[nodeId]
     a = ast.a[nodeId]
@@ -1371,94 +1404,110 @@ impl {
     c = ast.c[nodeId]
     d = ast.d[nodeId]
     if k == parser.NK_BLOCK {
-      for i in 0..b { collectCallArgTypes(ast, tbl, ast.children[a + i], envNames, envTypes, infState, depth + 1) }
+      for i in 0..b { collectCallArgTypes(ast, tbl, ast.children[a + i], envNames, envTypes, envLens, infState, lenState, depth + 1) }
       return
     }
     if k == parser.NK_VAR_DECL {
-      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, envLens, infState, lenState, depth + 1)
       return
     }
     if k == parser.NK_EXPR_STMT || k == parser.NK_RETURN {
-      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, envLens, infState, lenState, depth + 1)
       return
     }
     if k == parser.NK_IF {
-      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, envLens, infState, lenState, depth + 1)
       return
     }
     if (k == parser.NK_SWITCH) {
-      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, envLens, infState, lenState, depth + 1)
       for i in 0..c {
         cs = ast.children[b + i]
-        collectCallArgTypes(ast, tbl, ast.a[cs], envNames, envTypes, infState, depth + 1)
+        collectCallArgTypes(ast, tbl, ast.a[cs], envNames, envTypes, envLens, infState, lenState, depth + 1)
         sOff = ast.b[cs]; sLen = ast.c[cs]
-        for j in 0..sLen { collectCallArgTypes(ast, tbl, ast.children[sOff + j], envNames, envTypes, infState, depth + 1) }
+        for j in 0..sLen { collectCallArgTypes(ast, tbl, ast.children[sOff + j], envNames, envTypes, envLens, infState, lenState, depth + 1) }
       }
       return
     }
     if k == parser.NK_WHILE || k == parser.NK_DO_WHILE {
-      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, envLens, infState, lenState, depth + 1)
       return
     }
     if k == parser.NK_FOR {
-      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, d, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, d, envNames, envTypes, envLens, infState, lenState, depth + 1)
       return
     }
     if (k == parser.NK_FOR_OF) {
-      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, d, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, d, envNames, envTypes, envLens, infState, lenState, depth + 1)
       return
     }
     if k == parser.NK_UNARY {
-      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, envLens, infState, lenState, depth + 1)
       return
     }
     if k == parser.NK_BINARY || k == parser.NK_LOGICAL || k == parser.NK_ASSIGN {
-      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, envLens, infState, lenState, depth + 1)
       return
     }
     if k == parser.NK_COND {
-      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1)
-      collectCallArgTypes(ast, tbl, c, envNames, envTypes, infState, depth + 1)
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, b, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      collectCallArgTypes(ast, tbl, c, envNames, envTypes, envLens, infState, lenState, depth + 1)
       return
     }
     if k == parser.NK_MEMBER {
-      collectCallArgTypes(ast, tbl, a, envNames, envTypes, infState, depth + 1)
-      if c == 1 { collectCallArgTypes(ast, tbl, b, envNames, envTypes, infState, depth + 1) }
+      collectCallArgTypes(ast, tbl, a, envNames, envTypes, envLens, infState, lenState, depth + 1)
+      if c == 1 { collectCallArgTypes(ast, tbl, b, envNames, envTypes, envLens, infState, lenState, depth + 1) }
       return
     }
     if k == parser.NK_CALL {
       for i in 0..c {
-        collectCallArgTypes(ast, tbl, ast.children[b + i], envNames, envTypes, infState, depth + 1)
+        collectCallArgTypes(ast, tbl, ast.children[b + i], envNames, envTypes, envLens, infState, lenState, depth + 1)
       }
       if a != parser.NO_NODE && ast.kind[a] == parser.NK_IDENT {
         cid = ast.a[a]
         if resolveSlotList(ast, envNames, cid) < 0 {
           for r in 0..tbl.count {
-            if tbl.fnEligible[r] == 1 && tbl.fnInferred[r] == 1 && tbl.fnParams[r] == c && astNamesEq(ast, tbl.fnNameIds[r], cid) {
+            if tbl.fnEligible[r] == 1 && tbl.fnParams[r] == c && astNamesEq(ast, tbl.fnNameIds[r], cid) {
               pOff = tbl.fnParamOff[r]
               for j in 0..c {
                 argN = ast.children[b + j]
                 argTy = VT_F64
+                argLen = -1
                 if argN != parser.NO_NODE && ast.kind[argN] == parser.NK_IDENT {
                   ei = resolveSlotList(ast, envNames, ast.a[argN])
-                  if ei >= 0 { argTy = envTypes[ei] }
+                  if ei >= 0 {
+                    argTy = envTypes[ei]
+                    argLen = envLens[ei]
+                  }
                 }
-                wantSt = argTy + 1
                 stIdx = pOff + j
-                curSt = infState[stIdx]
-                if curSt == 0 {
-                  infState[stIdx] = wantSt
-                } else if curSt != wantSt {
-                  infState[stIdx] = 255
+                if tbl.fnInferred[r] == 1 {
+                  wantSt = argTy + 1
+                  curSt = infState[stIdx]
+                  if curSt == 0 {
+                    infState[stIdx] = wantSt
+                  } else if curSt != wantSt {
+                    infState[stIdx] = 255
+                  }
+                }
+                curLen = lenState[stIdx]
+                if argLen >= 0 {
+                  if curLen == -2 {
+                    lenState[stIdx] = argLen
+                  } else if curLen != argLen {
+                    lenState[stIdx] = -1
+                  }
+                } else {
+                  lenState[stIdx] = -1
                 }
               }
               break
@@ -1481,6 +1530,7 @@ impl {
     fnParams = u32[](cap: 16)
     fnParamOff = u32[](cap: 16)
     fnParamTypes = u8[](cap: 32)
+    fnParamLens = i32[](cap: 32)
     fnEligible = u8[](cap: 16)
     fnInferred = u8[](cap: 16)
     fnExportIdx = i32[](cap: 16)
@@ -1569,6 +1619,7 @@ impl {
       for p in 0..pLen {
         pt = lookupParamAotType(ast, ast.children[pOff + p])
         fnParamTypes.push(pt >= 0 ? pt : VT_F64)
+        fnParamLens.push(-1)
       }
       isExpl = checkSignature(ast, stmt)
       isInf = !isExpl && hasTopReturn && checkInferredSignature(ast, stmt)
@@ -1585,6 +1636,7 @@ impl {
       fnParams: fnParams,
       fnParamOff: fnParamOff,
       fnParamTypes: fnParamTypes,
+      fnParamLens: fnParamLens,
       fnEligible: fnEligible,
       fnExportIdx: fnExportIdx,
       count: cnt,
@@ -1596,33 +1648,44 @@ impl {
       fnInferred: fnInferred,
     }
 
-    // Call-site TypedArray parameter inference for unannotated JS helpers in closed scripts
-    if hasTopReturn && anyInferred {
+    // Call-site TypedArray parameter type & uniform `.length` inference in closed scripts
+    anyParamLen = false
+    if hasTopReturn && cnt > 0 {
       topArrNames = u32[](cap: 8)
       topArrTypes = u8[](cap: 8)
+      topArrLens = i32[](cap: 8)
       for i in 0..rootLen {
         stA = ast.children[rootOff + i]
         if (ast.kind[stA] == parser.NK_VAR_DECL && ast.d[stA] == parser.NO_NODE && ast.c[stA] != parser.NO_NODE) {
           aTy = matchNewTypedArr(ast, tbl, ast.c[stA], emptyVars)
+          aLen = -1
+          if aTy >= 0 {
+            aLen = newTypedArrLen(ast, tbl, ast.c[stA])
+          } else if ast.kind[ast.c[stA]] == parser.NK_ARRAY_LIT && ast.b[ast.c[stA]] <= 256 {
+            aTy = VT_F64_ARR
+            aLen = ast.b[ast.c[stA]]
+          }
           if aTy >= 0 && resolveSlotList(ast, topArrNames, ast.b[stA]) < 0 {
             topArrNames.push(ast.b[stA])
             topArrTypes.push(aTy)
+            topArrLens.push(aLen)
           }
         }
       }
       if topArrNames.len > 0 {
         infState = u8[](cap: tbl.fnParamTypes.len)
-        for z in 0..tbl.fnParamTypes.len { infState.push(0) }
+        lenState = i32[](cap: tbl.fnParamTypes.len)
+        for z in 0..tbl.fnParamTypes.len { infState.push(0); lenState.push(-2) }
         for i in 0..rootLen {
           stA = ast.children[rootOff + i]
           if (ast.kind[stA] == parser.NK_EMPTY || topFnNode(ast, stA) != parser.NO_NODE) { continue }
-          collectCallArgTypes(ast, tbl, stA, topArrNames, topArrTypes, infState, 0)
+          collectCallArgTypes(ast, tbl, stA, topArrNames, topArrTypes, topArrLens, infState, lenState, 0)
         }
         // Up to 4 rounds of monotone propagation across helper-to-helper calls
         for propRound in 0..4 {
           propChanged = false
           for r in 0..cnt {
-            if tbl.fnEligible[r] == 0 || tbl.fnInferred[r] == 0 { continue }
+            if tbl.fnEligible[r] == 0 { continue }
             fnN = topFnNode(ast, tbl.fnNodeIds[r])
             pOff = fnParamsOff(ast, fnN)
             pLen = fnParamsLen(ast, fnN)
@@ -1630,16 +1693,28 @@ impl {
             conflict = false
             for p in 0..pLen {
               pNode = ast.children[pOff + p]
-              if hasTypeAnnotation(ast, pNode) { continue }
-              stV = infState[tpOff + p]
-              if stV == 255 {
-                conflict = true
-              } else if stV >= 2 && stV <= 5 {
-                newTy = stV - 1
-                if tbl.fnParamTypes[tpOff + p] != newTy {
-                  tbl.fnParamTypes[tpOff + p] = newTy
+              if tbl.fnInferred[r] == 1 && !hasTypeAnnotation(ast, pNode) {
+                stV = infState[tpOff + p]
+                if stV == 255 {
+                  conflict = true
+                } else if stV >= 2 && isTypedArrType(stV - 1) {
+                  newTy = stV - 1
+                  if tbl.fnParamTypes[tpOff + p] != newTy {
+                    tbl.fnParamTypes[tpOff + p] = newTy
+                    propChanged = true
+                  }
+                }
+              }
+              lsV = lenState[tpOff + p]
+              if lsV >= 0 && isTypedArrType(tbl.fnParamTypes[tpOff + p]) {
+                if tbl.fnParamLens[tpOff + p] != lsV {
+                  tbl.fnParamLens[tpOff + p] = lsV
+                  anyParamLen = true
                   propChanged = true
                 }
+              } else if lsV == -1 && tbl.fnParamLens[tpOff + p] >= 0 {
+                tbl.fnParamLens[tpOff + p] = -1
+                propChanged = true
               }
             }
             if conflict {
@@ -1662,11 +1737,13 @@ impl {
             if !hasArrP { continue }
             hNames = u32[](cap: pLen)
             hTypes = u8[](cap: pLen)
+            hLens = i32[](cap: pLen)
             for p in 0..pLen {
               hNames.push(ast.a[ast.children[pOff + p]])
               hTypes.push(tbl.fnParamTypes[tpOff + p])
+              hLens.push(tbl.fnParamLens[tpOff + p])
             }
-            collectCallArgTypes(ast, tbl, fnBodyNode(ast, fnN), hNames, hTypes, infState, 0)
+            collectCallArgTypes(ast, tbl, fnBodyNode(ast, fnN), hNames, hTypes, hLens, infState, lenState, 0)
           }
         }
       }
@@ -1700,7 +1777,8 @@ impl {
         for p in 0..pLen {
           vars.push(ast.a[ast.children[pOff + p]])
           vTypes.push(tbl.fnParamTypes[tpOff + p])
-          vLens.push(-1)
+          pLn = tbl.fnParamLens[tpOff + p]
+          vLens.push(pLn >= 0 ? -(pLn + 2) : -1)
         }
         okBody = isExprB ? checkExpr(ast, tbl, bNode, vars, vTypes, vLens, oOwn, oKey, oSlot, rN, rA, rI, 0) : checkStmt(ast, tbl, bNode, vars, vTypes, vLens, oOwn, oKey, oSlot, foN, foS, rN, rA, rI, false, 0, 0, 0)
         if okBody && tbl.fnInferred[i] == 1 {
@@ -1714,9 +1792,9 @@ impl {
       }
     }
 
-    // Soundness closure: inferred unannotated helpers are ONLY valid if the entire closed script passes analyzeMainScript!
-    if anyInferred {
-      stillInf = false
+    // Soundness closure: inferred helpers & call-site param `.length` folding are ONLY valid if the closed script passes analyzeMainScript!
+    if anyInferred || anyParamLen {
+      stillInf = anyParamLen
       for i in 0..cnt {
         if tbl.fnEligible[i] == 1 && tbl.fnInferred[i] == 1 { stillInf = true }
       }
@@ -1729,6 +1807,7 @@ impl {
               tbl.fnInferred[i] = 0
             }
           }
+          for z in 0..tbl.fnParamLens.len { tbl.fnParamLens[z] = -1 }
           // Re-prune any explicit functions that depended on a dropped inferred helper
           ch2 = true
           r2 = 0
@@ -1843,7 +1922,8 @@ impl {
       if pt != VT_F64 { usesMem = true }
       vars.push(ast.a[pNode])
       vTypes.push(pt)
-      vLens.push(-1)
+      pLn2 = tbl.fnParamLens[tbl.fnParamOff[tblRow] + i]
+      vLens.push(pLn2 >= 0 ? -(pLn2 + 2) : -1)
     }
 
     okBody = isExprB ? checkExpr(ast, tbl, bodyNode, vars, vTypes, vLens, oOwn, oKey, oSlot, rN, rA, rI, 0) : checkStmt(ast, tbl, bodyNode, vars, vTypes, vLens, oOwn, oKey, oSlot, foN, foS, rN, rA, rI, false, 0, 0, 0)
@@ -1861,7 +1941,7 @@ impl {
       usesMemory: usesMem,
       varNameIds: vars,
       varTypes: vTypes,
-      varStaticLen: emptyI,
+      varStaticLen: vLens,
       varStaticOff: emptyI,
       staticMemBytes: 0,
       objFieldOwner: oOwn,
@@ -2000,7 +2080,7 @@ impl {
         usesMem = true
         memOff = (memOff + 15) & -16
         vOffs.push(memOff)
-        elemB = vTypes[v] == VT_F64_ARR ? 8 : ((vTypes[v] == VT_U8_ARR || vTypes[v] == VT_STR) ? 1 : 4)
+        elemB = typedArrElemBytes(vTypes[v])
         memOff = memOff + vLens[v] * elemB
         if memOff > 8388608 {
           return AotFnPlan { eligible: false, reason: "static TypedArray allocation exceeds 8MB Tier 1 cap", fnNodeId: ast.rootNode, fnName: "__exo_main", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI, forOfNodes: empty, forOfIdxSlots: emptyI, redNodes: empty, redAccSlots: emptyI, redIdxSlots: emptyI }

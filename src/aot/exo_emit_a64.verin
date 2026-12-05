@@ -343,8 +343,20 @@ impl {
   fn ldrbIdx(a: A64Asm, wt: int, base: int, idx: int) {
     emitW(a, 0x38606800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
   }
+  fn ldrsbwIdx(a: A64Asm, wt: int, base: int, idx: int) {
+    emitW(a, 0x38E06800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
+  }
   fn strbIdx(a: A64Asm, wt: int, base: int, idx: int) {
     emitW(a, 0x38206800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
+  }
+  fn ldrhIdx(a: A64Asm, wt: int, base: int, idx: int) {
+    emitW(a, 0x78607800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
+  }
+  fn ldrshwIdx(a: A64Asm, wt: int, base: int, idx: int) {
+    emitW(a, 0x78E07800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
+  }
+  fn strhIdx(a: A64Asm, wt: int, base: int, idx: int) {
+    emitW(a, 0x78207800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
   }
   fn ldrwIdx(a: A64Asm, wt: int, base: int, idx: int) {
     emitW(a, 0xB8607800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
@@ -1580,6 +1592,18 @@ impl {
               } else if ek == 3 {
                 ldrbIdx(a, T2, ptrR, idxR)
                 ucvtfDW(a, dst, T2)
+              } else if ek == 5 {
+                ldrwIdx(a, T2, ptrR, idxR)
+                ucvtfDW(a, dst, T2)
+              } else if ek == 6 {
+                ldrshwIdx(a, T2, ptrR, idxR)
+                scvtfDW(a, dst, T2)
+              } else if ek == 7 {
+                ldrhIdx(a, T2, ptrR, idxR)
+                ucvtfDW(a, dst, T2)
+              } else if ek == 8 {
+                ldrsbwIdx(a, T2, ptrR, idxR)
+                scvtfDW(a, dst, T2)
               } else {
                 ldrsIdx(a, dst, ptrR, idxR)
                 fcvtDS(a, dst, dst)
@@ -1621,7 +1645,7 @@ impl {
               if ek == 1 {
                 vf = loadFpVal(a, plan, valVid, D30)
                 strdIdx(a, vf, ptrR, idxR)
-              } else if ek == 2 {
+              } else if ek == 2 || ek == 5 {
                 if m.valIsI64[valVid] != 0 {
                   vr = loadGpVal(a, plan, valVid, T2)
                   strwIdx(a, vr, ptrR, idxR)
@@ -1630,7 +1654,7 @@ impl {
                   fcvtzsXD(a, T2, vf)
                   strwIdx(a, T2, ptrR, idxR)
                 }
-              } else if ek == 3 {
+              } else if ek == 3 || ek == 8 {
                 if m.valIsI64[valVid] != 0 {
                   vr = loadGpVal(a, plan, valVid, T2)
                   strbIdx(a, vr, ptrR, idxR)
@@ -1638,6 +1662,15 @@ impl {
                   vf = loadFpVal(a, plan, valVid, D30)
                   fcvtzsXD(a, T2, vf)
                   strbIdx(a, T2, ptrR, idxR)
+                }
+              } else if ek == 6 || ek == 7 {
+                if m.valIsI64[valVid] != 0 {
+                  vr = loadGpVal(a, plan, valVid, T2)
+                  strhIdx(a, vr, ptrR, idxR)
+                } else {
+                  vf = loadFpVal(a, plan, valVid, D30)
+                  fcvtzsXD(a, T2, vf)
+                  strhIdx(a, T2, ptrR, idxR)
                 }
               } else {
                 vf = loadFpVal(a, plan, valVid, D30)

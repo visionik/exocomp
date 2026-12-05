@@ -305,7 +305,7 @@ impl {
     id = ctx.st[ST_NAMES]
     off = ctx.nameBytes.len
     for i in 0..ln {
-      ctx.nameBytes.push(ctx.ts.src.byte(st + i))
+      ctx.nameBytes.push(ctx.ts.srcBytes[st + i])
     }
     ctx.nameOff.push(off)
     ctx.nameLen.push(ln)
