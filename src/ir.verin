@@ -32,6 +32,9 @@ interface {
 
   /// Compile AST + ScopeInfo into a verified-ready BytecodeModule and register ICs/strings in `a`.
   fn compile(ast: parser.AstPool, sc: scope.ScopeInfo, var a: arena.Arena): bytecode.BytecodeModule
+
+  /// Compile a stateful REPL session turn, relocate & append into `sessionMod`, and return its entry fnId (or -1 on error).
+  fn compileSessionTurn(ast: parser.AstPool, sc: scope.ScopeInfo, var a: arena.Arena, var sessionMod: bytecode.BytecodeModule): int
 }
 
 impl {
@@ -45,6 +48,7 @@ impl {
   const ST_ERR_KIND: int = 7
   const ST_ERR_LINE: int = 8
   const ST_ERR_COL: int = 9
+  const ST_IS_SESSION: int = 10
 
   const NO_PATCH: int = 4294967295
 
@@ -382,6 +386,26 @@ impl {
     }
   }
 
+  fn emitStoreSessionGlobal(ctx: CompCtx, nameId: int, srcReg: int, ln: int) {
+    savedTop = ctx.st[ST_REG_TOP]
+    gR = allocReg(ctx)
+    kR = allocReg(ctx)
+    emitABx(ctx, bytecode.OP_GET_GLOBAL, gR, scope.GLOB_GLOBAL_THIS, ln)
+    emitLoadStrName(ctx, kR, nameId, ln)
+    emitABC(ctx, bytecode.OP_SET_ELEM, gR, kR, srcReg, ln)
+    ctx.st[ST_REG_TOP] = savedTop
+  }
+
+  fn emitLoadSessionGlobal(ctx: CompCtx, nameId: int, dst: int, ln: int) {
+    savedTop = ctx.st[ST_REG_TOP]
+    gR = allocReg(ctx)
+    kR = allocReg(ctx)
+    emitABx(ctx, bytecode.OP_GET_GLOBAL, gR, scope.GLOB_GLOBAL_THIS, ln)
+    emitLoadStrName(ctx, kR, nameId, ln)
+    emitABC(ctx, bytecode.OP_GET_ELEM, dst, gR, kR, ln)
+    ctx.st[ST_REG_TOP] = savedTop
+  }
+
   fn emitStoreIdent(ctx: CompCtx, identNode: int, srcReg: int, ln: int) {
     rk = ctx.sc.resKind[identNode]
     rs = ctx.sc.resSlot[identNode]
@@ -395,6 +419,8 @@ impl {
       if rs != srcReg { emitABC(ctx, bytecode.OP_MOV, rs, srcReg, 0, ln) }
     } else if rk == scope.RES_UPVAL {
       emitABx(ctx, bytecode.OP_SET_UPVAL, srcReg, rs, ln)
+    } else if rk == scope.RES_SESSION_GLOBAL {
+      emitStoreSessionGlobal(ctx, rs, srcReg, ln)
     } else {
       // Strict mode forbids assigning to undeclared/ROM globals -> TypeError / ReferenceError
       emitABx(ctx, bytecode.OP_NEW_CLASS, srcReg, HELPER_THROW_CONST, ln)
@@ -408,6 +434,8 @@ impl {
       if rs != dst { emitABC(ctx, bytecode.OP_MOV, dst, rs, 0, ln) }
     } else if rk == scope.RES_UPVAL {
       emitABx(ctx, bytecode.OP_GET_UPVAL, dst, rs, ln)
+    } else if rk == scope.RES_SESSION_GLOBAL {
+      emitLoadSessionGlobal(ctx, rs, dst, ln)
     } else {
       emitABx(ctx, bytecode.OP_GET_GLOBAL, dst, rs, ln)
     }
@@ -422,7 +450,8 @@ impl {
       for i in 0..lnN {
         el = ctx.ast.children[off + i]
         if (el == parser.NO_NODE) { continue }
-        slot = ctx.sc.resSlot[el]
+        isSess = ctx.sc.resKind[el] == scope.RES_SESSION_GLOBAL
+        slot = isSess ? allocReg(ctx) : ctx.sc.resSlot[el]
         isRest = ctx.ast.c[el]
         if isRest == 1 {
           // Rest slice: copy elements from i..rhs.length into a new array
@@ -449,6 +478,7 @@ impl {
           backJ = emitJump(ctx, bytecode.OP_JMP, 0, ln)
           patchJump(ctx, backJ, loopTop)
           patchJump(ctx, exitJ, curPc(ctx))
+          if isSess { emitStoreSessionGlobal(ctx, ctx.sc.resSlot[el], slot, ln) }
           ctx.st[ST_REG_TOP] = savedTop
         } else {
           idxR = allocReg(ctx)
@@ -464,6 +494,7 @@ impl {
             emitExpr(ctx, defE, slot)
             patchJump(ctx, skipJ, curPc(ctx))
           }
+          if isSess { emitStoreSessionGlobal(ctx, ctx.sc.resSlot[el], slot, ln) }
           ctx.st[ST_REG_TOP] = savedTop
         }
       }
@@ -473,7 +504,8 @@ impl {
       for i in 0..lnN {
         pr = ctx.ast.children[off + i]
         keyId = ctx.ast.a[pr]
-        slot = ctx.sc.resSlot[pr]
+        isSess = ctx.sc.resKind[pr] == scope.RES_SESSION_GLOBAL
+        slot = isSess ? allocReg(ctx) : ctx.sc.resSlot[pr]
         ic = allocIc(ctx, keyId)
         emitABC(ctx, bytecode.OP_GET_PROP_IC, slot, rhsReg, ic, ln)
         defE = ctx.ast.c[pr]
@@ -486,6 +518,7 @@ impl {
           emitExpr(ctx, defE, slot)
           patchJump(ctx, skipJ, curPc(ctx))
         }
+        if isSess { emitStoreSessionGlobal(ctx, ctx.sc.resSlot[pr], slot, ln) }
         ctx.st[ST_REG_TOP] = savedTop
       }
     }
@@ -1305,8 +1338,16 @@ impl {
       if (st == parser.NO_NODE) { continue }
       if ctx.ast.kind[st] == parser.NK_FUNC_DECL {
         fid = ctx.sc.nodeFnId[st]
-        slot = ctx.sc.resSlot[st]
-        emitABx(ctx, bytecode.OP_NEW_CLOSURE, slot, fid, ctx.ast.line[st])
+        if ctx.sc.resKind[st] == scope.RES_SESSION_GLOBAL {
+          savedTop = ctx.st[ST_REG_TOP]
+          tmpR = allocReg(ctx)
+          emitABx(ctx, bytecode.OP_NEW_CLOSURE, tmpR, fid, ctx.ast.line[st])
+          emitStoreSessionGlobal(ctx, ctx.sc.resSlot[st], tmpR, ctx.ast.line[st])
+          ctx.st[ST_REG_TOP] = savedTop
+        } else {
+          slot = ctx.sc.resSlot[st]
+          emitABx(ctx, bytecode.OP_NEW_CLOSURE, slot, fid, ctx.ast.line[st])
+        }
       }
     }
   }
@@ -1381,6 +1422,15 @@ impl {
           rhsR = allocReg(ctx)
           emitExpr(ctx, c, rhsR)
           emitDestructure(ctx, d, rhsR, ln)
+        } else if ctx.sc.resKind[nodeId] == scope.RES_SESSION_GLOBAL {
+          tmpR = allocReg(ctx)
+          if c != parser.NO_NODE {
+            emitExpr(ctx, c, tmpR)
+            emitStoreSessionGlobal(ctx, ctx.sc.resSlot[nodeId], tmpR, ln)
+          } else if a != parser.VAR_VAR {
+            emitABC(ctx, bytecode.OP_LOAD_PRIM, tmpR, val.PRIM_UNDEFINED, 0, ln)
+            emitStoreSessionGlobal(ctx, ctx.sc.resSlot[nodeId], tmpR, ln)
+          }
         } else {
           slot = ctx.sc.resSlot[nodeId]
           if c != parser.NO_NODE {
@@ -1633,7 +1683,8 @@ impl {
         ctx.st[ST_LOOP_DEPTH] = ld
       }
       22 => { // NK_ENUM_DECL -> lowered to frozen constant object (SPEC Section 2.3.3)
-        slot = ctx.sc.resSlot[nodeId]
+        isSessE = ctx.sc.resKind[nodeId] == scope.RES_SESSION_GLOBAL
+        slot = isSessE ? allocReg(ctx) : ctx.sc.resSlot[nodeId]
         emitABx(ctx, bytecode.OP_NEW_OBJECT, slot, shape.SHAPE_ROOT, ln)
         vR = allocReg(ctx)
         for i in 0..c {
@@ -1643,9 +1694,11 @@ impl {
           emitABC(ctx, bytecode.OP_SET_PROP_IC, slot, vR, ic, ln)
         }
         emitABx(ctx, bytecode.OP_NEW_CLASS, slot, HELPER_FREEZE_OBJ, ln)
+        if isSessE { emitStoreSessionGlobal(ctx, ctx.sc.resSlot[nodeId], slot, ln) }
       }
       21 => { // NK_CLASS_DECL -> constructor closure + prototype methods + optional extends
-        slot = ctx.sc.resSlot[nodeId]
+        isSessC = ctx.sc.resKind[nodeId] == scope.RES_SESSION_GLOBAL
+        slot = isSessC ? allocReg(ctx) : ctx.sc.resSlot[nodeId]
         // Find constructor method (marked d == 1 on NK_PROP_INIT)
         ctorFnId = -1
         for i in 0..d {
@@ -1717,6 +1770,7 @@ impl {
         emitABC(ctx, bytecode.OP_MOV, fBase, slot, 0, ln)
         emitABC(ctx, bytecode.OP_MOV, fBase + 1, protoR, 0, ln)
         emitABx(ctx, bytecode.OP_NEW_CLASS, fBase, HELPER_SET_FN_PROTO, ln)
+        if isSessC { emitStoreSessionGlobal(ctx, ctx.sc.resSlot[nodeId], slot, ln) }
       }
       _ => {}
     }
@@ -1893,13 +1947,30 @@ impl {
       pOffProg = ctx.ast.a[astNode]
       pLenProg = ctx.ast.b[astNode]
       emitHoistedFuncs(ctx, pOffProg, pLenProg)
-      for i in 0..pLenProg {
-        emitStmt(ctx, ctx.ast.children[pOffProg + i])
+      replLastExpr = false
+      if ctx.st[ST_IS_SESSION] == 1 && pLenProg > 0 {
+        lastSt = ctx.ast.children[pOffProg + pLenProg - 1]
+        if lastSt != parser.NO_NODE && ctx.ast.kind[lastSt] == parser.NK_EXPR_STMT {
+          replLastExpr = true
+        }
       }
-      // Implicit `return undefined` at end of program
-      retR = allocReg(ctx)
-      emitABC(ctx, bytecode.OP_LOAD_PRIM, retR, val.PRIM_UNDEFINED, 0, ln)
-      emitReturn(ctx, retR, ln)
+      if replLastExpr {
+        for i in 0..(pLenProg - 1) {
+          emitStmt(ctx, ctx.ast.children[pOffProg + i])
+        }
+        lastSt = ctx.ast.children[pOffProg + pLenProg - 1]
+        retR = allocReg(ctx)
+        emitExpr(ctx, ctx.ast.a[lastSt], retR)
+        emitReturn(ctx, retR, ctx.ast.line[lastSt])
+      } else {
+        for i in 0..pLenProg {
+          emitStmt(ctx, ctx.ast.children[pOffProg + i])
+        }
+        // Implicit `return undefined` at end of program
+        retR = allocReg(ctx)
+        emitABC(ctx, bytecode.OP_LOAD_PRIM, retR, val.PRIM_UNDEFINED, 0, ln)
+        emitReturn(ctx, retR, ln)
+      }
     } else if isExprBody == 1 {
       retR = allocReg(ctx)
       emitExpr(ctx, bodyNode, retR)
@@ -1947,15 +2018,26 @@ impl {
     return sb.str()
   }
 
-  fn compile {
+  fn findOrAllocArenaIc(var a: arena.Arena, kh: int): int {
+    cnt = a.ics.count
+    for i in 0..cnt {
+      if a.ics.keyHandle[i] == kh { return i }
+    }
+    if cnt >= 255 { return 255 }
+    return a.allocIcSlot(kh)
+  }
+
+  fn compileImpl(ast: parser.AstPool, sc: scope.ScopeInfo, var a: arena.Arena, isSession: int, outIcMap: u32[]): bytecode.BytecodeModule {
     if sc.errKind != parser.ERR_NONE {
       return bytecode.BytecodeModule.makeErr(sc.errKind, sc.errMsg, sc.errLine, sc.errCol)
     }
 
+    stArr = i32[12]
+    stArr[ST_IS_SESSION] = isSession
     ctx = CompCtx {
       ast: ast,
       sc: sc,
-      st: i32[12],
+      st: stArr,
       errBytes: u8[](cap: 64),
       code: u32[](cap: 256),
       codeLine: u32[](cap: 256),
@@ -2012,7 +2094,6 @@ impl {
         }
       }
     }
-    icBase = a.ics.count
     for i in 0..ctx.icNameIds.len {
       rawId = ctx.icNameIds[i]
       kh = 0
@@ -2022,9 +2103,13 @@ impl {
       } else {
         kh = a.internSlice(ast.nameBytes, ast.nameOff[rawId], ast.nameLen[rawId])
       }
-      a.allocIcSlot(kh)
+      if isSession == 1 {
+        mapped = findOrAllocArenaIc(a, kh)
+        outIcMap.push(mapped)
+      } else {
+        a.allocIcSlot(kh)
+      }
     }
-    // If icBase > 0, no-op for fresh isolate (icBase == 0)
 
     staticTools = u32[](cap: ctx.toolSynIds.len + 1)
     for i in 0..ctx.toolSynIds.len {
@@ -2041,5 +2126,22 @@ impl {
       ctx.exTryStart, ctx.exTryEnd, ctx.exCatchPc, ctx.exCatchReg,
       a.ics.count, staticTools, ctx.st[ST_ERR_KIND], bytesToStr(ctx.errBytes), ctx.st[ST_ERR_LINE], ctx.st[ST_ERR_COL]
     )
+  }
+
+  fn compile {
+    return compileImpl(ast, sc, a, 0, u32[](cap: 0))
+  }
+
+  fn compileSessionTurn {
+    icMap = u32[](cap: 32)
+    turnMod = compileImpl(ast, sc, a, 1, icMap)
+    if turnMod.errKind != parser.ERR_NONE {
+      sessionMod.errKind = turnMod.errKind
+      sessionMod.errMsg = turnMod.errMsg
+      sessionMod.errLine = turnMod.errLine
+      sessionMod.errCol = turnMod.errCol
+      return -1
+    }
+    return sessionMod.appendRelocated(turnMod, icMap)
   }
 }

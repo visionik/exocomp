@@ -15,6 +15,7 @@ interface {
   const RES_LOCAL: int = 1
   const RES_UPVAL: int = 2
   const RES_GLOBAL: int = 3
+  const RES_SESSION_GLOBAL: int = 4
 
   // Resolution flags
   const FLAG_CONST: int = 1
@@ -93,6 +94,9 @@ interface {
     upvalIndex: u32[]
     upvalCount: int
 
+    sessDeclNames: u32[]
+    sessDeclConst: u8[]
+
     errKind: int
     errMsg: str
     errLine: int
@@ -104,6 +108,9 @@ interface {
 
   /// Statically resolve all lexical bindings and closure upvalues for `ast`.
   pure fn resolve(ast: parser.AstPool): ScopeInfo
+
+  /// Resolve `ast` as a stateful REPL session turn with persisted top-level globals.
+  pure fn resolveSession(ast: parser.AstPool, envBytes: u8[], envOff: u32[], envLen: u32[], envConst: u8[]): ScopeInfo
 }
 
 impl {
@@ -115,6 +122,7 @@ impl {
   const ST_ERR_KIND: int = 5
   const ST_ERR_LINE: int = 6
   const ST_ERR_COL: int = 7
+  const ST_IS_SESSION: int = 8
 
   struct ResCtx {
     ast: parser.AstPool
@@ -129,6 +137,7 @@ impl {
     fnAstNode: u32[]
     fnParent: u32[]
     fnLocalCount: u32[]
+    fnCurLocal: u32[]
     fnParamCount: u32[]
     fnIsArrow: u8[]
     fnIsAsync: u8[]
@@ -151,6 +160,13 @@ impl {
     uvIndex: u32[]
     uvName: u32[]
     uvIsConst: u8[]
+
+    envBytes: u8[]
+    envOff: u32[]
+    envLen: u32[]
+    envConst: u8[]
+    sessDeclNames: u32[]
+    sessDeclConst: u8[]
   }
 
   fn failScope(ctx: ResCtx, kind: int, msg: str, nodeId: int) {
@@ -215,11 +231,71 @@ impl {
     return GLOB_UNDECLARED
   }
 
+  pure fn isSessionTop(ctx: ResCtx): bool {
+    return ctx.st[ST_IS_SESSION] == 1 && ctx.st[ST_CUR_FN] == 0 && ctx.st[ST_DEPTH] == 0
+  }
+
+  pure fn envNameEq(ctx: ResCtx, envIdx: int, nameId: int): bool {
+    ln = ctx.envLen[envIdx]
+    if ln != ctx.ast.nameLen[nameId] { return false }
+    eo = ctx.envOff[envIdx]
+    no = ctx.ast.nameOff[nameId]
+    for i in 0..ln {
+      if ctx.envBytes[eo + i] != ctx.ast.nameBytes[no + i] { return false }
+    }
+    return true
+  }
+
+  fn declareSessionBinding(ctx: ResCtx, nameId: int, symKind: int, nodeId: int) {
+    if nameId == parser.NO_NODE { return }
+    n = ctx.sessDeclNames.len
+    for i in 0..n {
+      if ctx.ast.nameEquals(ctx.sessDeclNames[i], nameId) {
+        if symKind == 0 || symKind == 4 {
+          ctx.resKind[nodeId] = RES_SESSION_GLOBAL
+          ctx.resSlot[nodeId] = nameId
+          ctx.resFlags[nodeId] = ctx.sessDeclConst[i] == 1 ? FLAG_CONST : 0
+          return
+        }
+        failScope(ctx, parser.ERR_SYNTAX, "Identifier has already been declared", nodeId)
+        return
+      }
+    }
+    isC = symKind == 2 ? 1 : 0
+    ctx.sessDeclNames.push(nameId)
+    ctx.sessDeclConst.push(isC)
+    ctx.resKind[nodeId] = RES_SESSION_GLOBAL
+    ctx.resSlot[nodeId] = nameId
+    ctx.resFlags[nodeId] = isC == 1 ? FLAG_CONST : 0
+  }
+
+  fn popBlockScope(ctx: ResCtx, savedSyms: int, savedCurLocal: int) {
+    curFn = ctx.st[ST_CUR_FN]
+    symCount = ctx.st[ST_SYMS]
+    canRecycle = true
+    i = savedSyms
+    while i < symCount {
+      if ctx.symFnId[i] == curFn {
+        if ctx.symCaptured[i] != 0 || ctx.symKind[i] == 0 {
+          canRecycle = false
+          break
+        }
+      }
+      i += 1
+    }
+    if canRecycle && savedCurLocal < ctx.fnCurLocal[curFn] {
+      ctx.fnCurLocal[curFn] = savedCurLocal
+    }
+    ctx.st[ST_SYMS] = savedSyms
+  }
+
   fn allocFn(ctx: ResCtx, astNode: int, parentFn: int, paramCount: int, isArrow: int): int {
     fid = ctx.st[ST_FNS]
+    initC = isArrow == 1 ? 0 : 1
     ctx.fnAstNode.push(astNode)
     ctx.fnParent.push(parentFn)
-    ctx.fnLocalCount.push(isArrow == 1 ? 0 : 1)
+    ctx.fnLocalCount.push(initC)
+    ctx.fnCurLocal.push(initC)
     ctx.fnParamCount.push(paramCount)
     ctx.fnIsArrow.push(isArrow)
     fl = (astNode != parser.NO_NODE && astNode < ctx.ast.nodeCount) ? ctx.ast.flags[astNode] : 0
@@ -259,8 +335,11 @@ impl {
       }
       i -= 1
     }
-    slot = ctx.fnLocalCount[curFn]
-    ctx.fnLocalCount[curFn] = slot + 1
+    slot = ctx.fnCurLocal[curFn]
+    ctx.fnCurLocal[curFn] = slot + 1
+    if slot + 1 > ctx.fnLocalCount[curFn] {
+      ctx.fnLocalCount[curFn] = slot + 1
+    }
     if symCount < ctx.symName.len {
       ctx.symName[symCount] = nameId
       ctx.symFnId[symCount] = curFn
@@ -352,6 +431,26 @@ impl {
       ctx.resFlags[nodeId] = outC[0] == 1 ? FLAG_CONST : 0
       return
     }
+    if ctx.st[ST_IS_SESSION] == 1 {
+      sn = ctx.sessDeclNames.len
+      for i in 0..sn {
+        if ctx.ast.nameEquals(ctx.sessDeclNames[i], nameId) {
+          ctx.resKind[nodeId] = RES_SESSION_GLOBAL
+          ctx.resSlot[nodeId] = nameId
+          ctx.resFlags[nodeId] = ctx.sessDeclConst[i] == 1 ? FLAG_CONST : 0
+          return
+        }
+      }
+      en = ctx.envOff.len
+      for i in 0..en {
+        if envNameEq(ctx, i, nameId) {
+          ctx.resKind[nodeId] = RES_SESSION_GLOBAL
+          ctx.resSlot[nodeId] = nameId
+          ctx.resFlags[nodeId] = ctx.envConst[i] == 1 ? FLAG_CONST : 0
+          return
+        }
+      }
+    }
     g = lookupGlobal(ctx.ast, nameId)
     ctx.resKind[nodeId] = RES_GLOBAL
     ctx.resSlot[nodeId] = g
@@ -367,9 +466,13 @@ impl {
     d = ctx.ast.d[nodeId]
     if k == parser.NK_VAR_DECL && a == parser.VAR_VAR {
       if b != parser.NO_NODE {
-        slot = declareSym(ctx, b, 0, nodeId)
-        ctx.resKind[nodeId] = RES_LOCAL
-        ctx.resSlot[nodeId] = slot
+        if ctx.st[ST_IS_SESSION] == 1 && ctx.st[ST_CUR_FN] == 0 {
+          declareSessionBinding(ctx, b, 0, nodeId)
+        } else {
+          slot = declareSym(ctx, b, 0, nodeId)
+          ctx.resKind[nodeId] = RES_LOCAL
+          ctx.resSlot[nodeId] = slot
+        }
       }
     } else if k == parser.NK_BLOCK {
       for i in 0..b { hoistVarsDeep(ctx, ctx.ast.children[a + i]) }
@@ -404,9 +507,13 @@ impl {
       k = ctx.ast.kind[st]
       if k == parser.NK_FUNC_DECL {
         nm = ctx.ast.a[st]
-        slot = declareSym(ctx, nm, 4, st)
-        ctx.resKind[st] = RES_LOCAL
-        ctx.resSlot[st] = slot
+        if isSessionTop(ctx) {
+          declareSessionBinding(ctx, nm, 4, st)
+        } else {
+          slot = declareSym(ctx, nm, 4, st)
+          ctx.resKind[st] = RES_LOCAL
+          ctx.resSlot[st] = slot
+        }
       } else if ctx.st[ST_DEPTH] == 0 {
         hoistVarsDeep(ctx, st)
       }
@@ -459,6 +566,7 @@ impl {
 
   fn resolvePatternDecl(ctx: ResCtx, patNode: int, symKind: int) {
     pk = ctx.ast.kind[patNode]
+    topSess = isSessionTop(ctx)
     if pk == parser.NK_ARRAY_PAT {
       off = ctx.ast.a[patNode]
       ln = ctx.ast.b[patNode]
@@ -466,10 +574,14 @@ impl {
         el = ctx.ast.children[off + i]
         if (el == parser.NO_NODE) { continue }
         nm = ctx.ast.a[el]
-        slot = declareSym(ctx, nm, symKind, el)
-        ctx.resKind[el] = RES_LOCAL
-        ctx.resSlot[el] = slot
-        ctx.resFlags[el] = symKind == 2 ? FLAG_CONST : 0
+        if topSess {
+          declareSessionBinding(ctx, nm, symKind, el)
+        } else {
+          slot = declareSym(ctx, nm, symKind, el)
+          ctx.resKind[el] = RES_LOCAL
+          ctx.resSlot[el] = slot
+          ctx.resFlags[el] = symKind == 2 ? FLAG_CONST : 0
+        }
         if ctx.ast.b[el] != parser.NO_NODE {
           resolveNode(ctx, ctx.ast.b[el])
         }
@@ -480,10 +592,14 @@ impl {
       for i in 0..ln {
         pr = ctx.ast.children[off + i]
         localNm = ctx.ast.b[pr]
-        slot = declareSym(ctx, localNm, symKind, pr)
-        ctx.resKind[pr] = RES_LOCAL
-        ctx.resSlot[pr] = slot
-        ctx.resFlags[pr] = symKind == 2 ? FLAG_CONST : 0
+        if topSess {
+          declareSessionBinding(ctx, localNm, symKind, pr)
+        } else {
+          slot = declareSym(ctx, localNm, symKind, pr)
+          ctx.resKind[pr] = RES_LOCAL
+          ctx.resSlot[pr] = slot
+          ctx.resFlags[pr] = symKind == 2 ? FLAG_CONST : 0
+        }
         if ctx.ast.c[pr] != parser.NO_NODE {
           resolveNode(ctx, ctx.ast.c[pr])
         }
@@ -513,13 +629,14 @@ impl {
           }
         } else {
           savedSyms = ctx.st[ST_SYMS]
+          savedLoc = ctx.fnCurLocal[ctx.st[ST_CUR_FN]]
           ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
           hoistDecls(ctx, a, b)
           for i in 0..b {
             resolveNode(ctx, ctx.ast.children[a + i])
           }
           ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
-          ctx.st[ST_SYMS] = savedSyms
+          popBlockScope(ctx, savedSyms, savedLoc)
         }
       }
       3, 13, 14, 30, 31, 32, 33, 34, 55 => {}
@@ -531,6 +648,14 @@ impl {
           resolvePatternDecl(ctx, d, symK)
         } else {
           if a != parser.VAR_VAR {
+            if isSessionTop(ctx) {
+              // Resolve initializer BEFORE declaring so `const x = x + 1` reads prior turn's x if needed,
+              // or wait: JS declares binding then evaluates init; declare after resolving init if same-name in prev env?
+              // Wait: in session mode `let x = 1; ...` then turn 2 `let x = x + 1;` works cleanly if we resolve init first!
+              resolveNode(ctx, c)
+              declareSessionBinding(ctx, b, symK, nodeId)
+              return
+            }
             slot = declareSym(ctx, b, symK, nodeId)
             ctx.resKind[nodeId] = RES_LOCAL
             ctx.resSlot[nodeId] = slot
@@ -551,17 +676,19 @@ impl {
       }
       9 => { // NK_FOR
         savedSyms = ctx.st[ST_SYMS]
+        savedLoc = ctx.fnCurLocal[ctx.st[ST_CUR_FN]]
         ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
         resolveNode(ctx, a)
         resolveNode(ctx, b)
         resolveNode(ctx, c)
         resolveNode(ctx, d)
         ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
-        ctx.st[ST_SYMS] = savedSyms
+        popBlockScope(ctx, savedSyms, savedLoc)
       }
       10, 11 => { // NK_FOR_OF / NK_FOR_IN
         resolveNode(ctx, c)
         savedSyms = ctx.st[ST_SYMS]
+        savedLoc = ctx.fnCurLocal[ctx.st[ST_CUR_FN]]
         ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
         symK = a == parser.VAR_CONST ? 2 : (a == parser.VAR_LET ? 1 : 0)
         slot = declareSym(ctx, b, symK, nodeId)
@@ -570,12 +697,13 @@ impl {
         ctx.resFlags[nodeId] = a == parser.VAR_CONST ? FLAG_CONST : 0
         resolveNode(ctx, d)
         ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
-        ctx.st[ST_SYMS] = savedSyms
+        popBlockScope(ctx, savedSyms, savedLoc)
       }
       16 => { // NK_TRY
         resolveNode(ctx, a)
         if c != parser.NO_NODE {
           savedSyms = ctx.st[ST_SYMS]
+          savedLoc = ctx.fnCurLocal[ctx.st[ST_CUR_FN]]
           ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
           if b != parser.NO_NODE {
             cSlot = declareSym(ctx, b, 1, nodeId)
@@ -584,13 +712,14 @@ impl {
           }
           resolveNode(ctx, c)
           ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
-          ctx.st[ST_SYMS] = savedSyms
+          popBlockScope(ctx, savedSyms, savedLoc)
         }
         resolveNode(ctx, d)
       }
       17 => { // NK_SWITCH
         resolveNode(ctx, a)
         savedSyms = ctx.st[ST_SYMS]
+        savedLoc = ctx.fnCurLocal[ctx.st[ST_CUR_FN]]
         ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] + 1
         for i in 0..c {
           caseN = ctx.ast.children[b + i]
@@ -602,25 +731,33 @@ impl {
           }
         }
         ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
-        ctx.st[ST_SYMS] = savedSyms
+        popBlockScope(ctx, savedSyms, savedLoc)
       }
       19 => { resolveFunc(ctx, nodeId, parser.NO_NODE, b, c, d, 0, 0) }
       49 => { resolveFunc(ctx, nodeId, a, b, c, d, 0, 0) }
       50 => { resolveFunc(ctx, nodeId, parser.NO_NODE, a, b, c, 1, d) }
       22 => { // NK_ENUM_DECL
-        slot = declareSym(ctx, a, 2, nodeId)
-        ctx.resKind[nodeId] = RES_LOCAL
-        ctx.resSlot[nodeId] = slot
-        ctx.resFlags[nodeId] = FLAG_CONST
+        if isSessionTop(ctx) {
+          declareSessionBinding(ctx, a, 2, nodeId)
+        } else {
+          slot = declareSym(ctx, a, 2, nodeId)
+          ctx.resKind[nodeId] = RES_LOCAL
+          ctx.resSlot[nodeId] = slot
+          ctx.resFlags[nodeId] = FLAG_CONST
+        }
         for i in 0..c {
           propN = ctx.ast.children[b + i]
           resolveNode(ctx, ctx.ast.c[propN])
         }
       }
       21 => { // NK_CLASS_DECL
-        slot = declareSym(ctx, a, 1, nodeId)
-        ctx.resKind[nodeId] = RES_LOCAL
-        ctx.resSlot[nodeId] = slot
+        if isSessionTop(ctx) {
+          declareSessionBinding(ctx, a, 1, nodeId)
+        } else {
+          slot = declareSym(ctx, a, 1, nodeId)
+          ctx.resKind[nodeId] = RES_LOCAL
+          ctx.resSlot[nodeId] = slot
+        }
         resolveNode(ctx, b)
         for i in 0..d {
           mProp = ctx.ast.children[c + i]
@@ -667,7 +804,7 @@ impl {
     return sb.str()
   }
 
-  fn resolve {
+  pure fn resolveImpl(ast: parser.AstPool, isSession: int, envBytes: u8[], envOff: u32[], envLen: u32[], envConst: u8[]): ScopeInfo {
     nNodes = ast.nodeCount
     resK = u8[nNodes]
     resS = u32[nNodes]
@@ -682,13 +819,16 @@ impl {
         fnParamCount: u32[](cap: 4), fnIsArrow: u8[](cap: 4), fnIsAsync: u8[](cap: 4), fnIsGen: u8[](cap: 4), fnHasCaptured: u8[](cap: 4),
         fnUpvalOff: u32[](cap: 4), fnUpvalCount: u32[](cap: 4), fnCount: 0,
         upvalIsLocal: u8[](cap: 4), upvalIndex: u32[](cap: 4), upvalCount: 0,
+        sessDeclNames: u32[](cap: 0), sessDeclConst: u8[](cap: 0),
         errKind: ast.errKind, errMsg: ast.errMsg, errLine: ast.errLine, errCol: ast.errCol,
       }
     }
 
+    stArr = i32[10]
+    stArr[ST_IS_SESSION] = isSession
     ctx = ResCtx {
       ast: ast,
-      st: i32[8],
+      st: stArr,
       errBytes: u8[](cap: 64),
       resKind: resK,
       resSlot: resS,
@@ -697,6 +837,7 @@ impl {
       fnAstNode: u32[](cap: 16),
       fnParent: u32[](cap: 16),
       fnLocalCount: u32[](cap: 16),
+      fnCurLocal: u32[](cap: 16),
       fnParamCount: u32[](cap: 16),
       fnIsArrow: u8[](cap: 16),
       fnIsAsync: u8[](cap: 16),
@@ -717,6 +858,12 @@ impl {
       uvIndex: u32[](cap: 32),
       uvName: u32[](cap: 32),
       uvIsConst: u8[](cap: 32),
+      envBytes: envBytes,
+      envOff: envOff,
+      envLen: envLen,
+      envConst: envConst,
+      sessDeclNames: u32[](cap: 16),
+      sessDeclConst: u8[](cap: 16),
     }
 
     allocFn(ctx, ast.rootNode, NO_SCOPE, 0, 0)
@@ -768,10 +915,20 @@ impl {
       upvalIsLocal: flatIsLocal,
       upvalIndex: flatIndex,
       upvalCount: uvCount,
+      sessDeclNames: ctx.sessDeclNames,
+      sessDeclConst: ctx.sessDeclConst,
       errKind: ctx.st[ST_ERR_KIND],
       errMsg: bytesToStr(ctx.errBytes),
       errLine: ctx.st[ST_ERR_LINE],
       errCol: ctx.st[ST_ERR_COL],
     }
+  }
+
+  fn resolve {
+    return resolveImpl(ast, 0, u8[](cap: 0), u32[](cap: 0), u32[](cap: 0), u8[](cap: 0))
+  }
+
+  fn resolveSession {
+    return resolveImpl(ast, 1, envBytes, envOff, envLen, envConst)
   }
 }

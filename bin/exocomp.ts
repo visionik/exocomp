@@ -180,6 +180,57 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
       if (hint) env.hint = hint;
       return env;
     },
+    sessionCreateJs(maxMem = 4 * 1024 * 1024, metadataJson = "null"): Uint8Array {
+      const raw = machine.view("sessionCreateJs", maxMem, metadataJson);
+      return raw instanceof Uint8Array ? new Uint8Array(raw) : new Uint8Array(raw as ArrayLike<number>);
+    },
+    sessionEvalJs(
+      stateBytes: Uint8Array,
+      code: string,
+      toolResultsJson = "",
+      fuel = 100_000,
+      maxMem = 4 * 1024 * 1024,
+    ): { envelope: ExocompEnvelope; stateBytes: Uint8Array | null } {
+      const raw = machine.view("sessionEvalJs", stateBytes, code, toolResultsJson, fuel, maxMem);
+      const buf = raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayLike<number>);
+      if (buf.length < 4) {
+        return { envelope: { status: "faulted", kind: "SessionError", message: "Empty session reply" }, stateBytes: null };
+      }
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const jsonLen = dv.getUint32(0, true);
+      const jsonText = new TextDecoder("utf-8").decode(buf.subarray(4, 4 + jsonLen));
+      const env = JSON.parse(jsonText) as ExocompEnvelope;
+      const hint = axHintForEnvelope(env);
+      if (hint) env.hint = hint;
+      const nextState = buf.length > 4 + jsonLen ? new Uint8Array(buf.subarray(4 + jsonLen)) : null;
+      return { envelope: env, stateBytes: nextState };
+    },
+    sessionCallJs(
+      stateBytes: Uint8Array,
+      fnName: string,
+      argsJson = "[]",
+      toolResultsJson = "",
+      fuel = 100_000,
+      maxMem = 4 * 1024 * 1024,
+    ): { envelope: ExocompEnvelope; stateBytes: Uint8Array | null } {
+      const raw = machine.view("sessionCallJs", stateBytes, fnName, argsJson, toolResultsJson, fuel, maxMem);
+      const buf = raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayLike<number>);
+      if (buf.length < 4) {
+        return { envelope: { status: "faulted", kind: "SessionError", message: "Empty session reply" }, stateBytes: null };
+      }
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const jsonLen = dv.getUint32(0, true);
+      const jsonText = new TextDecoder("utf-8").decode(buf.subarray(4, 4 + jsonLen));
+      const env = JSON.parse(jsonText) as ExocompEnvelope;
+      const hint = axHintForEnvelope(env);
+      if (hint) env.hint = hint;
+      const nextState = buf.length > 4 + jsonLen ? new Uint8Array(buf.subarray(4 + jsonLen)) : null;
+      return { envelope: env, stateBytes: nextState };
+    },
+    sessionVerifyJs(stateBytes: Uint8Array): any {
+      const raw = String(machine.view("sessionVerifyJs", stateBytes));
+      return JSON.parse(raw);
+    },
     close() {
       (machine as any)?.destroy?.();
     },

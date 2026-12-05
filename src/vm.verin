@@ -22,11 +22,28 @@ interface {
   const MAX_CALL_DEPTH: int = 256
   const REG_STACK_CAP: int = 8192
 
+  const STATUS_COMPLETED: int = 0
+  const STATUS_SUSPENDED: int = 1
+  const STATUS_FAULTED: int = 2
+  const STATUS_REJECTED: int = 3
+
+  struct ExecOutcome {
+    status: int
+    retHi: int
+    retLo: int
+    fuelUsed: int
+    json: str
+  }
+
   /// Verify and execute a compiled BytecodeModule on `a` with deterministic `fuelLimit`.
   /// Returns a SPEC Section 13.2 compact JSON envelope string.
   fn execute(mod: bytecode.BytecodeModule, var a: arena.Arena, fuelLimit: int): str
   /// Execute with optional pre-supplied host tool call results JSON (`[{"id":0,"ok":true,"value":...}]`).
   fn executeWithTools(mod: bytecode.BytecodeModule, var a: arena.Arena, fuelLimit: int, toolResultsJson: str): str
+  /// Execute a specific entry function ID (used by stateful REPL sessions) and return structured outcome.
+  fn executeEntry(mod: bytecode.BytecodeModule, var a: arena.Arena, entryFnId: int, fuelLimit: int, toolResultsJson: str): ExecOutcome
+  /// Directly invoke a persisted closure in `mod` with `this` and JSON array `argsJson` (zero re-parsing).
+  fn callSessionFn(mod: bytecode.BytecodeModule, var a: arena.Arena, fnHi: int, fnLo: int, thisHi: int, thisLo: int, argsJson: str, fuelLimit: int, toolResultsJson: str): ExecOutcome
 }
 
 impl {
@@ -757,9 +774,9 @@ impl {
     return stdlib_dispatch.StdResult { hi: resV.hi, lo: resV.lo, stepsUsed: steps, errKind: stdlib_dispatch.ERR_NONE, errMsg: "" }
   }
 
-  fn execInstanceof(a: arena.Arena, closProtoObj: u32[], oh: int, ol: int, ch: int, cl: int): bool {
+  fn execInstanceof(a: arena.Arena, oh: int, ol: int, ch: int, cl: int): bool {
     if ch == val.HI_CLOSURE && oh == val.HI_OBJ && !val.isRomHandle(ol) && ol < builtins.NS_BASE {
-      tpEnc = cl < 2048 ? closProtoObj[cl] : 0
+      tpEnc = cl < a.closCount ? a.closProtoObj[cl] : 0
       if tpEnc != 0 {
         targetProto = tpEnc - 1
         cur = a.objProto[ol]
@@ -839,7 +856,7 @@ impl {
 
   fn execNewClassHelper(
     var a: arena.Arena, bx: int, base: int, ra: int, curClos: int,
-    regsHi: u32[], regsLo: u32[], closProtoObj: u32[], closSuperCtor: u32[], closPropsObj: u32[]
+    regsHi: u32[], regsLo: u32[]
   ): bool {
     if bx == ir.HELPER_FREEZE_OBJ {
       if regsHi[base + ra] == val.HI_OBJ { a.freezeObj(regsLo[base + ra]) }
@@ -875,7 +892,7 @@ impl {
     } else if bx == ir.HELPER_SET_FN_PROTO {
       if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_OBJ {
         cl = regsLo[base + ra]
-        if cl < 2048 { closProtoObj[cl] = regsLo[base + ra + 1] + 1 }
+        if cl < a.closCount { a.closProtoObj[cl] = regsLo[base + ra + 1] + 1 }
       }
     } else if bx == ir.HELPER_OBJ_INHERIT {
       if regsHi[base + ra] == val.HI_OBJ && regsHi[base + ra + 1] == val.HI_OBJ {
@@ -892,7 +909,7 @@ impl {
         supUvOff = a.closUpvalOff[supClos]
         newC = a.allocClosure(supFn, supUvCnt)
         if newC != arena.NULL_HANDLE {
-          if newC < 2048 { closProtoObj[newC] = 0 }
+          a.closProtoObj[newC] = 0
           dstOff = a.closUpvalOff[newC]
           for i in 0..supUvCnt {
             a.closUpvalIds[dstOff + i] = a.closUpvalIds[supUvOff + i]
@@ -908,11 +925,12 @@ impl {
       ks = kH == val.HI_STR ? kL : a.internStr(builtins.valToStr(a, kH, kL))
       targetObj = arena.NULL_HANDLE
       if tH == val.HI_OBJ { targetObj = tL }
-      else if tH == val.HI_CLOSURE && tL < 2048 {
-        if closPropsObj[tL] == 0 {
-          closPropsObj[tL] = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT) + 1
+      else if tH == val.HI_CLOSURE && tL < a.closCount {
+        if a.closPropsObj[tL] == 0 {
+          newCp = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+          a.closPropsObj[tL] = newCp + 1
         }
-        targetObj = closPropsObj[tL] - 1
+        targetObj = a.closPropsObj[tL] - 1
       }
       if targetObj != arena.NULL_HANDLE {
         if bx == ir.HELPER_DEFINE_GETTER {
@@ -924,10 +942,10 @@ impl {
     } else if bx == ir.HELPER_SET_SUPER_CTOR {
       if regsHi[base + ra] == val.HI_CLOSURE && regsHi[base + ra + 1] == val.HI_CLOSURE {
         cl = regsLo[base + ra]
-        if cl < 2048 { closSuperCtor[cl] = regsLo[base + ra + 1] + 1 }
+        if cl < a.closCount { a.closSuperCtor[cl] = regsLo[base + ra + 1] + 1 }
       }
     } else if bx == ir.HELPER_GET_SUPER_CTOR {
-      scEnc = curClos < 2048 ? closSuperCtor[curClos] : 0
+      scEnc = curClos < a.closCount ? a.closSuperCtor[curClos] : 0
       if scEnc != 0 {
         regsHi[base + ra] = val.HI_CLOSURE; regsLo[base + ra] = scEnc - 1
       } else {
@@ -1593,8 +1611,69 @@ impl {
   }
 
   fn executeWithTools {
+    outVal = u32[4]
+    return executeCore(mod, a, 0, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, toolResultsJson, outVal)
+  }
+
+  fn executeEntry {
+    outVal = u32[4]
+    js = executeCore(mod, a, entryFnId, arena.NULL_HANDLE, val.HI_PRIM, val.PRIM_UNDEFINED, arena.NULL_HANDLE, fuelLimit, toolResultsJson, outVal)
+    return ExecOutcome {
+      status: outVal[0],
+      retHi: outVal[1],
+      retLo: outVal[2],
+      fuelUsed: outVal[3],
+      json: js,
+    }
+  }
+
+  fn callSessionFn {
+    outVal = u32[4]
+    if fnHi != val.HI_CLOSURE || fnLo >= a.closCount {
+      js = builtins.mkFaultedJson("TypeError", "Session target is not a function", 1, 0)
+      return ExecOutcome { status: STATUS_FAULTED, retHi: val.HI_PRIM, retLo: val.PRIM_UNDEFINED, fuelUsed: 0, json: js }
+    }
+    argsArr = arena.NULL_HANDLE
+    if argsJson.len > 0 {
+      ab = bytes(argsJson)
+      astSt = i32[2]
+      astSt[0] = 0; astSt[1] = 0
+      av = jsonParseVal(a, argsJson, ab, astSt, 0)
+      if astSt[1] == 0 && av.hi == val.HI_ARR {
+        argsArr = av.lo
+      }
+    }
+    targetFnId = a.closFnId[fnLo]
+    js = executeCore(mod, a, targetFnId, fnLo, thisHi, thisLo, argsArr, fuelLimit, toolResultsJson, outVal)
+    return ExecOutcome {
+      status: outVal[0],
+      retHi: outVal[1],
+      retLo: outVal[2],
+      fuelUsed: outVal[3],
+      json: js,
+    }
+  }
+
+  fn executeCore(
+    mod: bytecode.BytecodeModule,
+    var a: arena.Arena,
+    entryFnId: int,
+    initClosId: int,
+    initThisHi: int,
+    initThisLo: int,
+    initArgsArr: int,
+    fuelLimit: int,
+    toolResultsJson: str,
+    outVal: u32[]
+  ): str {
+    outVal[0] = STATUS_FAULTED
+    outVal[1] = val.HI_PRIM
+    outVal[2] = val.PRIM_UNDEFINED
+    outVal[3] = 0
+
     // 1. Check compile-time errors first
     if mod.errKind != parser.ERR_NONE {
+      outVal[0] = STATUS_REJECTED
       ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
       return builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol)
     }
@@ -1602,16 +1681,52 @@ impl {
     // 2. MANDATORY pre-execution static Bytecode Verifier (SPEC Section 4.3)
     vr = bytecode.verify(mod, 50)
     if !vr.ok {
+      outVal[0] = STATUS_REJECTED
       return builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0)
     }
+    if entryFnId < 0 || entryFnId >= mod.fnCount {
+      outVal[0] = STATUS_REJECTED
+      return builtins.mkRejectedJson("VerifyError", "Invalid entry function ID", entryFnId, 0)
+    }
 
-    // 3. Allocate explicit VM operand stack, call-frame stack, iterators, and fn prototype table
+    // 3. Allocate explicit VM operand stack, call-frame stack, and iterators
     regsHi = u32[REG_STACK_CAP]
     regsLo = u32[REG_STACK_CAP]
-    initRegs = mod.fnNumRegs[0]
+    initRegs = mod.fnNumRegs[entryFnId]
     for i in 0..initRegs {
       regsHi[i] = val.HI_PRIM
       regsLo[i] = val.PRIM_UNDEFINED
+    }
+    if initClosId != arena.NULL_HANDLE {
+      isArrFn0 = mod.fnIsArrow[entryFnId] == 1
+      pBase0 = isArrFn0 ? 0 : 1
+      if !isArrFn0 {
+        regsHi[0] = initThisHi
+        regsLo[0] = initThisLo
+      }
+      nParams0 = mod.fnNumParams[entryFnId]
+      argc0 = initArgsArr != arena.NULL_HANDLE ? a.arrLength(initArgsArr) : 0
+      for pi in 0..nParams0 {
+        if pi < argc0 {
+          el = a.getArrElem(initArgsArr, pi)
+          regsHi[pBase0 + pi] = el.hi
+          regsLo[pBase0 + pi] = el.lo
+        }
+      }
+      if mod.fnHasRest[entryFnId] == 1 {
+        restA0 = a.allocArr(argc0 > nParams0 ? (argc0 - nParams0) : 0)
+        if restA0 != arena.NULL_HANDLE {
+          ri = nParams0
+          while ri < argc0 {
+            el = a.getArrElem(initArgsArr, ri)
+            a.arrPush(restA0, el.hi, el.lo)
+            ri += 1
+          }
+          rSlot0 = mod.fnRestSlot[entryFnId]
+          regsHi[rSlot0] = val.HI_ARR
+          regsLo[rSlot0] = restA0
+        }
+      }
     }
 
     // Call frame parallel SoA arrays (depth <= MAX_CALL_DEPTH)
@@ -1672,20 +1787,14 @@ impl {
     iterPos = u32[256]
     iterCount = 0
 
-    // Per-closure `.prototype`, superclass constructor, and static properties tables
-    // Encoded as (handle + 1), with 0 = NULL_HANDLE so zero-initialized slabs need no init loop!
-    closProtoObj = u32[2048]
-    closSuperCtor = u32[2048]
-    closPropsObj = u32[2048]
-
-    // Initialize top-level script frame (fnId 0)
-    rootClos = a.allocClosure(0, 0)
+    // Initialize top-level script or session call frame (entryFnId)
+    rootClos = initClosId != arena.NULL_HANDLE ? initClosId : a.allocClosure(entryFnId, 0)
     if rootClos == arena.NULL_HANDLE || a.oom {
       return builtins.mkFaultedJson("OutOfMemory", "Isolate memory limit exceeded", 1, 0)
     }
 
     fp = 0
-    frFn[0] = 0
+    frFn[0] = entryFnId
     frClos[0] = rootClos
     frBase[0] = 0
     frPc[0] = 0
@@ -1694,15 +1803,15 @@ impl {
     frCtorObj[0] = arena.NULL_HANDLE
     frCbKind[0] = CB_NONE
 
-    sp = mod.fnNumRegs[0]
+    sp = mod.fnNumRegs[entryFnId]
     initialFuel = fuelLimit > 0 ? fuelLimit : 100000
     fuel = initialFuel
 
     // Cached active frame scalars (reloaded only when fp changes or a frame pops)
     cachedFp = 0
-    fid = 0
+    fid = entryFnId
     base = 0
-    cOff = mod.fnCodeOff[0]
+    cOff = mod.fnCodeOff[entryFnId]
 
     // Pending exception flag & value
     throwing = false
@@ -1879,18 +1988,30 @@ impl {
           if a.toolResolved[ti] == 0 { hasPendingTool = true; break }
         }
         if hasPendingTool {
+          outVal[0] = STATUS_SUSPENDED
+          outVal[3] = initialFuel - fuel
           return builtins.mkSuspendedJson(a, initialFuel - fuel, a.memPeak)
         }
         // Unwrap settled top-level Promise if returned directly
         if rootHi == val.HI_PROMISE && rootLo < a.promCount {
           if a.promState[rootLo] == arena.PROM_FULFILLED {
+            outVal[0] = STATUS_COMPLETED
+            outVal[1] = a.promValHi[rootLo]
+            outVal[2] = a.promValLo[rootLo]
+            outVal[3] = initialFuel - fuel
             return builtins.mkCompletedJson(a, a.promValHi[rootLo], a.promValLo[rootLo], initialFuel - fuel, a.memPeak)
           }
           if a.promState[rootLo] == arena.PROM_REJECTED {
+            outVal[0] = STATUS_FAULTED
+            outVal[3] = initialFuel - fuel
             msg = builtins.valToStr(a, a.promValHi[rootLo], a.promValLo[rootLo])
             return builtins.mkFaultedJson("UncaughtException", msg, 1, initialFuel - fuel)
           }
         }
+        outVal[0] = STATUS_COMPLETED
+        outVal[1] = rootHi
+        outVal[2] = rootLo
+        outVal[3] = initialFuel - fuel
         return builtins.mkCompletedJson(a, rootHi, rootLo, initialFuel - fuel, a.memPeak)
       }
 
@@ -2011,13 +2132,18 @@ impl {
         // 0x08 GET_GLOBAL ABx
         8 => {
           bx = (w >>> 16) & 65535
-          gv = resolveGlobalVal(bx)
-          if val.isUninit(gv.hi, gv.lo) {
-            err = mkErrorObj(a, arena.ROM_STR_REF_ERROR, "Identifier is not defined")
-            throwHi = err.hi; throwLo = err.lo; throwing = true
+          if bx == scope.GLOB_GLOBAL_THIS {
+            regsHi[base + ra] = val.HI_OBJ
+            regsLo[base + ra] = a.ensureGlobalObj()
           } else {
-            regsHi[base + ra] = gv.hi
-            regsLo[base + ra] = gv.lo
+            gv = resolveGlobalVal(bx)
+            if val.isUninit(gv.hi, gv.lo) {
+              err = mkErrorObj(a, arena.ROM_STR_REF_ERROR, "Identifier is not defined")
+              throwHi = err.hi; throwLo = err.lo; throwing = true
+            } else {
+              regsHi[base + ra] = gv.hi
+              regsLo[base + ra] = gv.lo
+            }
           }
         }
 
@@ -2351,7 +2477,7 @@ impl {
         // 0x1D INSTANCEOF ABC (R[b] instanceof R[c])
         29 => {
           fuel -= 1
-          res = execInstanceof(a, closProtoObj, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
+          res = execInstanceof(a, regsHi[base + rb], regsLo[base + rb], regsHi[base + rc], regsLo[base + rc])
           regsHi[base + ra] = val.HI_PRIM
           regsLo[base + ra] = res ? val.PRIM_TRUE : val.PRIM_FALSE
         }
@@ -2447,11 +2573,6 @@ impl {
           uvOff = mod.fnUpvalOff[targetFn]
           ch = a.allocClosure(targetFn, uvCnt)
           if ch != arena.NULL_HANDLE {
-            if ch < 2048 {
-              closProtoObj[ch] = 0
-              closSuperCtor[ch] = 0
-              closPropsObj[ch] = 0
-            }
             curClos = frClos[fp]
             curUvOff = a.closUpvalOff[curClos]
             dstUvOff = a.closUpvalOff[ch]
@@ -2589,17 +2710,17 @@ impl {
             }
           } else if oh == val.HI_CLOSURE {
             if val.isRomHandle(kh) && val.handleIndex(kh) == arena.ROM_STR_PROTOTYPE {
-              prEnc = ol < 2048 ? closProtoObj[ol] : 0
+              prEnc = ol < a.closCount ? a.closProtoObj[ol] : 0
               pr = arena.NULL_HANDLE
               if prEnc == 0 {
                 pr = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
-                if ol < 2048 { closProtoObj[ol] = pr + 1 }
+                if ol < a.closCount { a.closProtoObj[ol] = pr + 1 }
               } else {
                 pr = prEnc - 1
               }
               regsHi[base + ra] = val.HI_OBJ; regsLo[base + ra] = pr
             } else {
-              cpEnc = ol < 2048 ? closPropsObj[ol] : 0
+              cpEnc = ol < a.closCount ? a.closPropsObj[ol] : 0
               if cpEnc != 0 {
                 cpObj = cpEnc - 1
                 ai = a.findAccessor(cpObj, kh)
@@ -2673,12 +2794,12 @@ impl {
             // Done
           } else if oh == val.HI_REGEX && a.strToVerin(kh) == "lastIndex" {
             a.reLastIndex[ol] = int(builtins.valToFloat(a, vh, vl))
-          } else if oh == val.HI_CLOSURE && ol < 2048 {
-            cpEnc = closPropsObj[ol]
+          } else if oh == val.HI_CLOSURE && ol < a.closCount {
+            cpEnc = a.closPropsObj[ol]
             cpObj = arena.NULL_HANDLE
             if cpEnc == 0 {
               cpObj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
-              closPropsObj[ol] = cpObj + 1
+              a.closPropsObj[ol] = cpObj + 1
             } else {
               cpObj = cpEnc - 1
             }
@@ -2822,9 +2943,9 @@ impl {
                 regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
               }
             }
-          } else if oh == val.HI_CLOSURE && ol < 2048 {
+          } else if oh == val.HI_CLOSURE && ol < a.closCount {
             ks = kh == val.HI_STR ? kl : a.internStr(builtins.valToStr(a, kh, kl))
-            cpEnc = closPropsObj[ol]
+            cpEnc = a.closPropsObj[ol]
             if cpEnc != 0 && a.hasOwnProp(cpEnc - 1, ks) {
               pv = a.getObjPropByKey(cpEnc - 1, ks)
               regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
@@ -3127,7 +3248,7 @@ impl {
             }
             ctorObj = arena.NULL_HANDLE
             if isCtor {
-              prEnc = fnLo < 2048 ? closProtoObj[fnLo] : 0
+              prEnc = fnLo < a.closCount ? a.closProtoObj[fnLo] : 0
               pr = prEnc != 0 ? (prEnc - 1) : val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO)
               ctorObj = a.allocObj(pr, shape.SHAPE_ROOT)
               thisHi = val.HI_OBJ
@@ -3269,9 +3390,13 @@ impl {
           if fp == 0 {
             // If there are no pending microtasks/combinators/tool calls and result is not a Promise, fast exit!
             if a.reactCount == 0 && a.combCount == 0 && a.toolCount == 0 && retHi != val.HI_PROMISE {
+              outVal[0] = STATUS_COMPLETED
+              outVal[1] = retHi
+              outVal[2] = retLo
+              outVal[3] = initialFuel - fuel
               return builtins.mkCompletedJson(a, retHi, retLo, initialFuel - fuel, a.memPeak)
             }
-            if frFn[0] == 0 {
+            if frFn[0] == entryFnId {
               rootDone = true; rootHi = retHi; rootLo = retLo
             }
             fp = -1
@@ -3388,7 +3513,7 @@ impl {
         // 0x34 NEW_CLASS / helper sub-operations ABx
         52 => {
           bx = (w >>> 16) & 65535
-          if execNewClassHelper(a, bx, base, ra, frClos[fp], regsHi, regsLo, closProtoObj, closSuperCtor, closPropsObj) {
+          if execNewClassHelper(a, bx, base, ra, frClos[fp], regsHi, regsLo) {
             err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Assignment to constant variable.")
             throwHi = err.hi; throwLo = err.lo; throwing = true
           }
@@ -3567,6 +3692,10 @@ impl {
       }
     }
 
+    outVal[0] = STATUS_COMPLETED
+    outVal[1] = val.HI_PRIM
+    outVal[2] = val.PRIM_UNDEFINED
+    outVal[3] = initialFuel - fuel
     return builtins.mkCompletedJson(a, val.HI_PRIM, val.PRIM_UNDEFINED, initialFuel - fuel, a.memPeak)
   }
 }

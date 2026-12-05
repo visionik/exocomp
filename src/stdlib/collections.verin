@@ -63,6 +63,8 @@ interface {
     fn setDelete(var self, handle: int, kHi: int, kLo: int): bool
     fn setClear(var self, handle: int)
     pure fn setGetSize(self, handle: int): int
+    /// Rebuild open-addressed hash index from live entries (used by EXOC v2 snapshot restore).
+    fn rebuildHashIndex(var self)
   }
 
   /// Construct a fresh CollectionSlab (top-level helper for cross-unit calls).
@@ -162,6 +164,35 @@ impl {
     }
     s.hashBuckets[slot] = eid + 1
     s.hashUsed += 1
+  }
+
+  fn CollectionSlab.rebuildHashIndex {
+    live = 0
+    for i in 0..self.entCount {
+      if self.entState[i] == ENTRY_LIVE { live += 1 }
+    }
+    if live == 0 {
+      self.hashBuckets = u32[](cap: 0)
+      self.hashCap = 0
+      self.hashUsed = 0
+      return
+    }
+    cap = 64
+    while cap * 3 <= (live + 4) * 5 { cap = cap * 2 }
+    nb = u32[cap]
+    mask = cap - 1
+    used = 0
+    for i in 0..self.entCount {
+      if self.entState[i] == ENTRY_LIVE {
+        sl = hashKey(self.entOwner[i], self.entKeyHi[i], self.entKeyLo[i]) & mask
+        while nb[sl] != 0 { sl = (sl + 1) & mask }
+        nb[sl] = i + 1
+        used += 1
+      }
+    }
+    self.hashBuckets = nb
+    self.hashCap = cap
+    self.hashUsed = used
   }
 
   fn CollectionSlab.new {

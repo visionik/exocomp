@@ -16,6 +16,7 @@ use ./builtins
 use ./stdlib_dispatch
 use ./vm
 use ./snapshot
+use ./session
 use ./host_bridge
 use ./aot/guard
 use ./aot/wasm_aot
@@ -260,5 +261,9 @@ view checkJs(src: str): str = checkGuest(src)
 view inspectJs(src: str): str = inspectGuest(src)
 view aotCompileJs(src: str, target: str): str = aotGuest(src, target)
 view compileExojBytes(src: str, arch: int, strictMath: int): bytes = compileExojRawGuest(src, arch, strictMath)
+view sessionCreateJs(maxMem: int, metadataJson: str): bytes = session.sessionCreate(maxMem, metadataJson)
+view sessionEvalJs(stateBytes: bytes, src: str, toolResultsJson: str, fuel: int, maxMem: int): bytes = session.sessionEval(stateBytes, src, toolResultsJson, fuel, maxMem)
+view sessionCallJs(stateBytes: bytes, fnName: str, argsJson: str, toolResultsJson: str, fuel: int, maxMem: int): bytes = session.sessionCall(stateBytes, fnName, argsJson, toolResultsJson, fuel, maxMem)
+view sessionVerifyJs(stateBytes: bytes): str = session.sessionVerify(stateBytes)
 
 final state ready

@@ -1,0 +1,1055 @@
+/// Stateful Code Mode REPL Sessions & EXOC v2 Binary Full-Heap Slab Snapshots.
+///
+/// Provides zero-replay variable/closure/class persistence across turns, Psychoscript-compatible
+/// `sessionCall` on exported/top-level functions, O(1) snapshot-based `fork()`, and cryptographically
+/// verified (SHA-256) + structurally validated binary `EXOC v2` checkpoints that never panic on forged input.
+unit session
+
+use ./val
+use ./shape
+use ./arena
+use ./parser
+use ./scope
+use ./bytecode
+use ./ir
+use ./builtins
+use ./vm
+use ./snapshot
+use ./stdlib/collections
+use ./stdlib/typed_array
+
+interface {
+  const EXOC_V2_VERSION: int = 2
+  const EXOC_V2_FLAG_SHA256: int = 1
+
+  // EXOC v2 typed binary section tags
+  const SEC2_META: int = 10
+  const SEC2_STRINGS: int = 11
+  const SEC2_SHAPES_ICS: int = 12
+  const SEC2_OBJECTS: int = 13
+  const SEC2_ARRAYS: int = 14
+  const SEC2_CLOSURES: int = 15
+  const SEC2_EXTRAS: int = 16
+  const SEC2_ASYNC: int = 17
+  const SEC2_BYTECODE: int = 18
+
+  /// Create a fresh stateful REPL session and return its signed `EXOC v2` binary state.
+  fn sessionCreate(maxMem: int, metadataJson: str): bytes
+
+  /// Execute a TS/JS turn inside a stateful session.
+  /// Returns framed bytes: `[jsonLen: u32le][resultJson utf8][newExocV2Bytes]`.
+  /// On fault/reject, `newExocV2Bytes` is empty (atomic transactional rollback).
+  fn sessionEval(stateBytes: bytes, src: str, toolResultsJson: str, fuel: int, maxMem: int): bytes
+
+  /// Directly invoke a persisted function (on `exports` or `globalThis`) with JSON args array (zero parsing).
+  /// Returns framed bytes: `[jsonLen: u32le][resultJson utf8][newExocV2Bytes]`.
+  fn sessionCall(stateBytes: bytes, fnName: str, argsJson: str, toolResultsJson: str, fuel: int, maxMem: int): bytes
+
+  /// Strictly verify an `EXOC v2` binary snapshot and return JSON diagnostics without executing guest code.
+  fn sessionVerify(stateBytes: bytes): str
+}
+
+impl {
+  const MAX_SLAB_ELEMS: int = 4194304 // 4M cap to prevent DoS allocations on forged snapshots
+
+  struct SessionState {
+    ok: bool
+    errMsg: str
+    a: arena.Arena
+    mod: bytecode.BytecodeModule
+    turnCount: int
+    totalFuel: int
+    exportsHi: int
+    exportsLo: int
+    constKeys: u32[]
+    metadataJson: str
+    durableJson: str
+  }
+
+  // ---- Safe binary writer helpers ----
+  pure fn wU8(buf: u8[], v: int) {
+    buf.push(v & 255)
+  }
+
+  pure fn wU32(buf: u8[], v: int) {
+    buf.push.u32le(v)
+  }
+
+  pure fn wI32(buf: u8[], v: int) {
+    buf.push.u32le(v < 0 ? (v + val.U32_MOD) : v)
+  }
+
+  pure fn wStr(buf: u8[], s: str) {
+    sb = bytes(s)
+    buf.push.u32le(sb.len)
+    for i in 0..sb.len { buf.push(sb[i]) }
+  }
+
+  pure fn wU8Arr(buf: u8[], arr: u8[], count: int) {
+    buf.push.u32le(count)
+    for i in 0..count { buf.push(arr[i]) }
+  }
+
+  pure fn wU32Arr(buf: u8[], arr: u32[], count: int) {
+    buf.push.u32le(count)
+    for i in 0..count { buf.push.u32le(arr[i]) }
+  }
+
+  pure fn wI32Arr(buf: u8[], arr: i32[], count: int) {
+    buf.push.u32le(count)
+    for i in 0..count {
+      v = arr[i]
+      buf.push.u32le(v < 0 ? (v + val.U32_MOD) : v)
+    }
+  }
+
+  pure fn wSection(out: u8[], tag: int, sec: u8[]) {
+    out.push(tag & 255)
+    out.push.u32le(sec.len)
+    for i in 0..sec.len { out.push(sec[i]) }
+  }
+
+  // ---- Safe bounds-checked binary reader (`cur = [off, end, err]`) ----
+  pure fn rU8(buf: u8[], cur: i32[]): int {
+    if cur[2] != 0 || cur[0] + 1 > cur[1] { cur[2] = 1; return 0 }
+    v = buf[cur[0]]
+    cur[0] = cur[0] + 1
+    return v
+  }
+
+  pure fn rU32(buf: u8[], cur: i32[]): int {
+    if cur[2] != 0 || cur[0] + 4 > cur[1] { cur[2] = 1; return 0 }
+    v = buf.as.u32le(cur[0])
+    cur[0] = cur[0] + 4
+    return v
+  }
+
+  pure fn rI32(buf: u8[], cur: i32[]): int {
+    u = rU32(buf, cur)
+    return u >= val.ROM_BIT ? (u - val.U32_MOD) : u
+  }
+
+  pure fn rStr(buf: u8[], cur: i32[]): str {
+    n = rU32(buf, cur)
+    if cur[2] != 0 || n < 0 || n > MAX_SLAB_ELEMS || cur[0] + n > cur[1] { cur[2] = 1; return "" }
+    sb = str.builder(cap: n)
+    off = cur[0]
+    for i in 0..n { sb.push.byte(buf[off + i]) }
+    cur[0] = off + n
+    return sb.str()
+  }
+
+  pure fn rU8Arr(buf: u8[], cur: i32[]): u8[] {
+    n = rU32(buf, cur)
+    if cur[2] != 0 || n < 0 || n > MAX_SLAB_ELEMS || cur[0] + n > cur[1] { cur[2] = 1; return u8[](cap: 0) }
+    out = u8[](cap: n)
+    off = cur[0]
+    for i in 0..n { out.push(buf[off + i]) }
+    cur[0] = off + n
+    return out
+  }
+
+  pure fn rU32Arr(buf: u8[], cur: i32[]): u32[] {
+    n = rU32(buf, cur)
+    if cur[2] != 0 || n < 0 || n > MAX_SLAB_ELEMS || cur[0] + n * 4 > cur[1] { cur[2] = 1; return u32[](cap: 0) }
+    out = u32[](cap: n)
+    off = cur[0]
+    for i in 0..n { out.push(buf.as.u32le(off + i * 4)) }
+    cur[0] = off + n * 4
+    return out
+  }
+
+  pure fn rI32Arr(buf: u8[], cur: i32[]): i32[] {
+    n = rU32(buf, cur)
+    if cur[2] != 0 || n < 0 || n > MAX_SLAB_ELEMS || cur[0] + n * 4 > cur[1] { cur[2] = 1; return i32[](cap: 0) }
+    out = i32[](cap: n)
+    off = cur[0]
+    for i in 0..n {
+      u = buf.as.u32le(off + i * 4)
+      out.push(u >= val.ROM_BIT ? (u - val.U32_MOD) : u)
+    }
+    cur[0] = off + n * 4
+    return out
+  }
+
+  pure fn hexNib(c: int): int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+  }
+
+  pure fn pushHex32(buf: u8[], hex64: str) {
+    for i in 0..32 {
+      hi = i * 2 < hex64.len ? hexNib(hex64.byte(i * 2)) : 0
+      lo = i * 2 + 1 < hex64.len ? hexNib(hex64.byte(i * 2 + 1)) : 0
+      if hi < 0 { hi = 0 }
+      if lo < 0 { lo = 0 }
+      buf.push(hi * 16 + lo)
+    }
+  }
+
+  pure fn bytesHex32(buf: u8[], off: int): str {
+    hex = "0123456789abcdef"
+    sb = str.builder(cap: 64)
+    for i in 0..32 {
+      b = buf[off + i]
+      sb.push.byte(hex.byte((b >>> 4) & 15))
+      sb.push.byte(hex.byte(b & 15))
+    }
+    return sb.str()
+  }
+
+  pure fn frameReply(jsonStr: str, stateBytes: u8[]): bytes {
+    jb = bytes(jsonStr)
+    out = u8[](cap: 4 + jb.len + stateBytes.len)
+    out.push.u32le(jb.len)
+    for i in 0..jb.len { out.push(jb[i]) }
+    for i in 0..stateBytes.len { out.push(stateBytes[i]) }
+    return out
+  }
+
+  /// Serialize full stateful session (Arena delta-from-ROM + BytecodeModule + metadata) into signed `EXOC v2`.
+  fn serializeV2(
+    a: arena.Arena,
+    mod: bytecode.BytecodeModule,
+    turnCount: int,
+    totalFuel: int,
+    exportsHi: int,
+    exportsLo: int,
+    constKeys: u32[],
+    metadataJson: str,
+    durableJson: str
+  ): u8[] {
+    out = u8[](cap: 1024 + a.strBytes.len + a.slotHi.len * 8 + mod.codeCount * 4)
+
+    // Header (48 bytes): Magic "EXOC" (4) + Version 2 (4) + Flags (4) + ROM SHA-256 (32) + SectionCount 9 (4)
+    out.push(snapshot.MAGIC_0)
+    out.push(snapshot.MAGIC_1)
+    out.push(snapshot.MAGIC_2)
+    out.push(snapshot.MAGIC_3)
+    wU32(out, EXOC_V2_VERSION)
+    wU32(out, EXOC_V2_FLAG_SHA256)
+    romHex = snapshot.computeRomHash(a)
+    pushHex32(out, romHex)
+    wU32(out, 9)
+
+    // Section 10: SESSION META
+    sMeta = u8[](cap: 128)
+    wU32(sMeta, turnCount)
+    wU32(sMeta, totalFuel)
+    wU32(sMeta, a.maxMemoryBytes)
+    wU32(sMeta, a.memBytes)
+    wU32(sMeta, a.memPeak)
+    wU32(sMeta, a.globalObj)
+    wU32(sMeta, exportsHi)
+    wU32(sMeta, exportsLo)
+    wU32(sMeta, a.rngState)
+    wU32(sMeta, a.virtualTimeMs & 4294967295)
+    wU32(sMeta, int(a.virtualTimeMs / 4294967296))
+    wU32Arr(sMeta, constKeys, constKeys.len)
+    wStr(sMeta, metadataJson)
+    wStr(sMeta, durableJson)
+    wSection(out, SEC2_META, sMeta)
+
+    // Section 11: ISOLATE STRINGS (0 ROM bytes!)
+    sStr = u8[](cap: 32 + a.strBytes.len + a.strCount * 12)
+    wU32(sStr, a.strCount)
+    wU32Arr(sStr, a.strOff, a.strCount)
+    wU32Arr(sStr, a.strLen, a.strCount)
+    wU32Arr(sStr, a.strHash, a.strCount)
+    wU8Arr(sStr, a.strBytes, a.strBytes.len)
+    wSection(out, SEC2_STRINGS, sStr)
+
+    // Section 12: SHAPES & ICs
+    sSh = u8[](cap: 64 + a.shapes.count * 20 + a.shapes.edgeCount * 12 + a.ics.count * 4)
+    wU32(sSh, a.shapes.count)
+    wU32Arr(sSh, a.shapes.parentShape, a.shapes.count)
+    wU32Arr(sSh, a.shapes.propKey, a.shapes.count)
+    wU32Arr(sSh, a.shapes.slotOffset, a.shapes.count)
+    wU32Arr(sSh, a.shapes.propCount, a.shapes.count)
+    wU32Arr(sSh, a.shapes.firstChild, a.shapes.count)
+    wU32(sSh, a.shapes.edgeCount)
+    wU32Arr(sSh, a.shapes.transKey, a.shapes.edgeCount)
+    wU32Arr(sSh, a.shapes.transTo, a.shapes.edgeCount)
+    wU32Arr(sSh, a.shapes.transNext, a.shapes.edgeCount)
+    wU32Arr(sSh, a.ics.keyHandle, a.ics.count)
+    wSection(out, SEC2_SHAPES_ICS, sSh)
+
+    // Section 13: OBJECTS, SLOTS & ACCESSORS
+    sObj = u8[](cap: 64 + a.objCount * 28 + a.slotHi.len * 8 + a.accCount * 24)
+    wU32(sObj, a.objCount)
+    wU32(sObj, a.objFreeHead)
+    wU32Arr(sObj, a.objShape, a.objCount)
+    wU32Arr(sObj, a.objProto, a.objCount)
+    wU32Arr(sObj, a.objSlotsOff, a.objCount)
+    wU32Arr(sObj, a.objSlotsLen, a.objCount)
+    wU32Arr(sObj, a.objSlotsCap, a.objCount)
+    wU8Arr(sObj, a.objFlags, a.objCount)
+    wU32Arr(sObj, a.objNextFree, a.objCount)
+    wU32Arr(sObj, a.slotHi, a.slotHi.len)
+    wU32Arr(sObj, a.slotLo, a.slotLo.len)
+    wU32(sObj, a.accCount)
+    wU32Arr(sObj, a.accObj, a.accCount)
+    wU32Arr(sObj, a.accKey, a.accCount)
+    wU32Arr(sObj, a.accGetHi, a.accCount)
+    wU32Arr(sObj, a.accGetLo, a.accCount)
+    wU32Arr(sObj, a.accSetHi, a.accCount)
+    wU32Arr(sObj, a.accSetLo, a.accCount)
+    wSection(out, SEC2_OBJECTS, sObj)
+
+    // Section 14: ARRAYS
+    sArr = u8[](cap: 32 + a.arrCount * 20 + a.arrElemHi.len * 8)
+    wU32(sArr, a.arrCount)
+    wU32(sArr, a.arrFreeHead)
+    wU32Arr(sArr, a.arrOff, a.arrCount)
+    wU32Arr(sArr, a.arrLen, a.arrCount)
+    wU32Arr(sArr, a.arrCap, a.arrCount)
+    wU8Arr(sArr, a.arrFlags, a.arrCount)
+    wU32Arr(sArr, a.arrNextFree, a.arrCount)
+    wU32Arr(sArr, a.arrElemHi, a.arrElemHi.len)
+    wU32Arr(sArr, a.arrElemLo, a.arrElemLo.len)
+    wSection(out, SEC2_ARRAYS, sArr)
+
+    // Section 15: CLOSURES & UPVALUES
+    sCl = u8[](cap: 64 + a.closCount * 32 + a.upvalCount * 20)
+    wU32(sCl, a.closCount)
+    wU32(sCl, a.closFreeHead)
+    wU32Arr(sCl, a.closFnId, a.closCount)
+    wU32Arr(sCl, a.closUpvalOff, a.closCount)
+    wU32Arr(sCl, a.closUpvalCount, a.closCount)
+    wU8Arr(sCl, a.closFlags, a.closCount)
+    wU32Arr(sCl, a.closNextFree, a.closCount)
+    wU32Arr(sCl, a.closProtoObj, a.closCount)
+    wU32Arr(sCl, a.closSuperCtor, a.closCount)
+    wU32Arr(sCl, a.closPropsObj, a.closCount)
+    wU32Arr(sCl, a.closUpvalIds, a.closUpvalIds.len)
+    wU32(sCl, a.upvalCount)
+    wU32(sCl, a.upvalFreeHead)
+    wU32Arr(sCl, a.upvalHi, a.upvalCount)
+    wU32Arr(sCl, a.upvalLo, a.upvalCount)
+    wU8Arr(sCl, a.upvalIsOpen, a.upvalCount)
+    wU32Arr(sCl, a.upvalRegIdx, a.upvalCount)
+    wU8Arr(sCl, a.upvalFlags, a.upvalCount)
+    wU32Arr(sCl, a.upvalNextFree, a.upvalCount)
+    wSection(out, SEC2_CLOSURES, sCl)
+
+    // Section 16: EXTRAS (Proxy, Map/Set, Buffers/TypedArrays, RegExp, Symbol, Date, URL, URLSearchParams, BoundFn)
+    sEx = u8[](cap: 128 + a.bufs.rawBytes.len)
+    wU32(sEx, a.proxyCount)
+    wU32Arr(sEx, a.proxyTargetHi, a.proxyCount)
+    wU32Arr(sEx, a.proxyTargetLo, a.proxyCount)
+    wU32Arr(sEx, a.proxyHandlerHi, a.proxyCount)
+    wU32Arr(sEx, a.proxyHandlerLo, a.proxyCount)
+    wU8Arr(sEx, a.proxyRevoked, a.proxyCount)
+
+    wU32(sEx, a.cols.mapCount)
+    wU32Arr(sEx, a.cols.mapHead, a.cols.mapCount)
+    wU32Arr(sEx, a.cols.mapTail, a.cols.mapCount)
+    wU32Arr(sEx, a.cols.mapSize, a.cols.mapCount)
+    wU32(sEx, a.cols.setCount)
+    wU32Arr(sEx, a.cols.setHead, a.cols.setCount)
+    wU32Arr(sEx, a.cols.setTail, a.cols.setCount)
+    wU32Arr(sEx, a.cols.setSize, a.cols.setCount)
+    wU32(sEx, a.cols.entCount)
+    wU32Arr(sEx, a.cols.entOwner, a.cols.entCount)
+    wU32Arr(sEx, a.cols.entKeyHi, a.cols.entCount)
+    wU32Arr(sEx, a.cols.entKeyLo, a.cols.entCount)
+    wU32Arr(sEx, a.cols.entValHi, a.cols.entCount)
+    wU32Arr(sEx, a.cols.entValLo, a.cols.entCount)
+    wU32Arr(sEx, a.cols.entNext, a.cols.entCount)
+    wU8Arr(sEx, a.cols.entState, a.cols.entCount)
+
+    wU8Arr(sEx, a.bufs.rawBytes, a.bufs.rawBytes.len)
+    wU32(sEx, a.bufs.bufCount)
+    wU32Arr(sEx, a.bufs.bufOff, a.bufs.bufCount)
+    wU32Arr(sEx, a.bufs.bufLen, a.bufs.bufCount)
+    wU32(sEx, a.bufs.viewCount)
+    wU8Arr(sEx, a.bufs.viewKind, a.bufs.viewCount)
+    wU32Arr(sEx, a.bufs.viewBufId, a.bufs.viewCount)
+    wU32Arr(sEx, a.bufs.viewByteOff, a.bufs.viewCount)
+    wU32Arr(sEx, a.bufs.viewByteLen, a.bufs.viewCount)
+    wU32Arr(sEx, a.bufs.viewElemLen, a.bufs.viewCount)
+
+    wU32(sEx, a.reCount)
+    wU32Arr(sEx, a.rePatHandle, a.reCount)
+    wU32Arr(sEx, a.reFlagsHandle, a.reCount)
+    wU32Arr(sEx, a.reFlagsBits, a.reCount)
+    wI32Arr(sEx, a.reLastIndex, a.reCount)
+
+    wU32(sEx, a.symCount)
+    wU32Arr(sEx, a.symDesc, a.symCount)
+    wU32(sEx, a.symForCount)
+    wU32Arr(sEx, a.symForKey, a.symForCount)
+    wU32Arr(sEx, a.symForId, a.symForCount)
+
+    wU32(sEx, a.dateCount)
+    wU32Arr(sEx, a.dateMsHi, a.dateCount)
+    wU32Arr(sEx, a.dateMsLo, a.dateCount)
+
+    wU32(sEx, a.urlCount)
+    wU32Arr(sEx, a.urlHref, a.urlCount)
+    wU32Arr(sEx, a.urlProto, a.urlCount)
+    wU32Arr(sEx, a.urlHost, a.urlCount)
+    wU32Arr(sEx, a.urlHostname, a.urlCount)
+    wU32Arr(sEx, a.urlPort, a.urlCount)
+    wU32Arr(sEx, a.urlPathname, a.urlCount)
+    wU32Arr(sEx, a.urlSearch, a.urlCount)
+    wU32Arr(sEx, a.urlHash, a.urlCount)
+    wU32Arr(sEx, a.urlOrigin, a.urlCount)
+    wU32Arr(sEx, a.urlParamsId, a.urlCount)
+
+    wU32(sEx, a.spCount)
+    wU32(sEx, a.spEntryCount)
+    wU32Arr(sEx, a.spEntryOwner, a.spEntryCount)
+    wU32Arr(sEx, a.spEntryKey, a.spEntryCount)
+    wU32Arr(sEx, a.spEntryVal, a.spEntryCount)
+    wU8Arr(sEx, a.spEntryDel, a.spEntryCount)
+
+    wU32(sEx, a.boundCount)
+    wU32Arr(sEx, a.boundFnHi, a.boundCount)
+    wU32Arr(sEx, a.boundFnLo, a.boundCount)
+    wU32Arr(sEx, a.boundThisHi, a.boundCount)
+    wU32Arr(sEx, a.boundThisLo, a.boundCount)
+    wU32Arr(sEx, a.boundArgsArr, a.boundCount)
+    wSection(out, SEC2_EXTRAS, sEx)
+
+    // Section 17: ASYNC / PROMISES / FRAMES / TOOLS / COMBINATORS
+    sAs = u8[](cap: 64)
+    wU32(sAs, a.promCount)
+    wU8Arr(sAs, a.promState, a.promCount)
+    wU32Arr(sAs, a.promValHi, a.promCount)
+    wU32Arr(sAs, a.promValLo, a.promCount)
+    wU32(sAs, a.reactCount)
+    wU32Arr(sAs, a.reactPromId, a.reactCount)
+    wU32Arr(sAs, a.reactOnFulHi, a.reactCount)
+    wU32Arr(sAs, a.reactOnFulLo, a.reactCount)
+    wU32Arr(sAs, a.reactOnRejHi, a.reactCount)
+    wU32Arr(sAs, a.reactOnRejLo, a.reactCount)
+    wU32Arr(sAs, a.reactChildProm, a.reactCount)
+    wI32Arr(sAs, a.reactFrameId, a.reactCount)
+    wU8Arr(sAs, a.reactFired, a.reactCount)
+    wU32(sAs, a.frameCount)
+    wU32Arr(sAs, a.frameFnId, a.frameCount)
+    wU32Arr(sAs, a.frameClosId, a.frameCount)
+    wU32Arr(sAs, a.framePc, a.frameCount)
+    wU32Arr(sAs, a.frameRegOff, a.frameCount)
+    wU32Arr(sAs, a.frameRegCount, a.frameCount)
+    wU32Arr(sAs, a.frameDstReg, a.frameCount)
+    wI32Arr(sAs, a.framePromId, a.frameCount)
+    wU8Arr(sAs, a.frameDone, a.frameCount)
+    wU8Arr(sAs, a.frameIsGen, a.frameCount)
+    wU32Arr(sAs, a.frameThisHi, a.frameCount)
+    wU32Arr(sAs, a.frameThisLo, a.frameCount)
+    wU32Arr(sAs, a.frameRegsHi, a.frameRegsHi.len)
+    wU32Arr(sAs, a.frameRegsLo, a.frameRegsLo.len)
+    wU32(sAs, a.toolCount)
+    wU32Arr(sAs, a.toolNameHandle, a.toolCount)
+    wU32Arr(sAs, a.toolArgsJsonHandle, a.toolCount)
+    wU32Arr(sAs, a.toolPromId, a.toolCount)
+    wU8Arr(sAs, a.toolResolved, a.toolCount)
+    wU32(sAs, a.combCount)
+    wU8Arr(sAs, a.combKind, a.combCount)
+    wU32Arr(sAs, a.combPromId, a.combCount)
+    wU32Arr(sAs, a.combSrcArr, a.combCount)
+    wU8Arr(sAs, a.combDone, a.combCount)
+    wSection(out, SEC2_ASYNC, sAs)
+
+    // Section 18: CUMULATIVE BYTECODE MODULE
+    sBc = u8[](cap: 64 + mod.codeCount * 8 + mod.constCount * 8)
+    wU32Arr(sBc, mod.code, mod.codeCount)
+    wU32Arr(sBc, mod.codeLine, mod.codeCount)
+    wU32Arr(sBc, mod.constHi, mod.constCount)
+    wU32Arr(sBc, mod.constLo, mod.constCount)
+    wU32(sBc, mod.fnCount)
+    wU32Arr(sBc, mod.fnCodeOff, mod.fnCount)
+    wU32Arr(sBc, mod.fnCodeLen, mod.fnCount)
+    wU32Arr(sBc, mod.fnNumRegs, mod.fnCount)
+    wU32Arr(sBc, mod.fnNumParams, mod.fnCount)
+    wU8Arr(sBc, mod.fnIsArrow, mod.fnCount)
+    wU8Arr(sBc, mod.fnIsAsync, mod.fnCount)
+    wU8Arr(sBc, mod.fnIsGen, mod.fnCount)
+    wU8Arr(sBc, mod.fnHasCaptured, mod.fnCount)
+    wU8Arr(sBc, mod.fnHasRest, mod.fnCount)
+    wU32Arr(sBc, mod.fnRestSlot, mod.fnCount)
+    wU32Arr(sBc, mod.fnUpvalOff, mod.fnCount)
+    wU32Arr(sBc, mod.fnUpvalCount, mod.fnCount)
+    wU32Arr(sBc, mod.fnExOff, mod.fnCount)
+    wU32Arr(sBc, mod.fnExLen, mod.fnCount)
+    wU8Arr(sBc, mod.uvIsLocal, mod.uvCount)
+    wU32Arr(sBc, mod.uvIndex, mod.uvCount)
+    wU32Arr(sBc, mod.exTryStart, mod.exCount)
+    wU32Arr(sBc, mod.exTryEnd, mod.exCount)
+    wU32Arr(sBc, mod.exCatchPc, mod.exCount)
+    wU32Arr(sBc, mod.exCatchReg, mod.exCount)
+    wU32(sBc, mod.icCount)
+    wU32Arr(sBc, mod.staticTools, mod.staticToolCount)
+    wSection(out, SEC2_BYTECODE, sBc)
+
+    // Trailing 32-byte SHA-256 digest over entire preceding binary payload
+    digest = crypto.sha256.bytes(out)
+    for i in 0..32 { out.push(digest[i]) }
+    return out
+  }
+
+  fn failRestore(msg: str): SessionState {
+    return SessionState {
+      ok: false,
+      errMsg: msg,
+      a: arena.Arena.new(4096),
+      mod: bytecode.BytecodeModule.makeEmpty(),
+      turnCount: 0,
+      totalFuel: 0,
+      exportsHi: val.HI_PRIM,
+      exportsLo: val.PRIM_UNDEFINED,
+      constKeys: u32[](cap: 0),
+      metadataJson: "null",
+      durableJson: "[]",
+    }
+  }
+
+  /// Verify and deserialize an `EXOC v2` binary snapshot with strict bounds, SHA-256, and bytecode verification.
+  fn deserializeV2(buf: u8[], maxMemOverride: int): SessionState {
+    // Header (48) + trailing SHA-256 (32) = minimum 80 bytes
+    if buf.len < 80 {
+      return failRestore("Snapshot truncated (minimum 80 bytes)")
+    }
+    if buf[0] != snapshot.MAGIC_0 || buf[1] != snapshot.MAGIC_1 || buf[2] != snapshot.MAGIC_2 || buf[3] != snapshot.MAGIC_3 {
+      return failRestore("Invalid EXOC magic header")
+    }
+    ver = buf.as.u32le(4)
+    if ver != EXOC_V2_VERSION {
+      return failRestore("Unsupported EXOC snapshot version (expected v2)")
+    }
+    flags = buf.as.u32le(8)
+    if flags != EXOC_V2_FLAG_SHA256 {
+      return failRestore("Unsupported EXOC v2 header flags")
+    }
+
+    // 1. Verify trailing SHA-256 tamper digest BEFORE touching any section payload
+    bodyLen = buf.len - 32
+    bodyBuf = u8[](cap: bodyLen)
+    for i in 0..bodyLen { bodyBuf.push(buf[i]) }
+    expectedDigest = crypto.sha256.bytes(bodyBuf)
+    for i in 0..32 {
+      if expectedDigest[i] != buf[bodyLen + i] {
+        return failRestore("EXOC v2 SHA-256 tamper digest mismatch")
+      }
+    }
+
+    // 2. Initialize fresh Arena and verify ROM SHA-256 match
+    initMem = maxMemOverride > 4096 ? maxMemOverride : 4194304
+    a = arena.Arena.new(initMem)
+    storedRom = bytesHex32(buf, 12)
+    curRom = snapshot.computeRomHash(a)
+    if storedRom != curRom {
+      return failRestore("ROM SHA-256 mismatch (snapshot from incompatible runtime build)")
+    }
+
+    secCount = buf.as.u32le(44)
+    if secCount != 9 {
+      return failRestore("Invalid EXOC v2 section count")
+    }
+
+    mod = bytecode.BytecodeModule.makeEmpty()
+    turnCount = 0
+    totalFuel = 0
+    exportsHi = val.HI_PRIM
+    exportsLo = val.PRIM_UNDEFINED
+    constKeys = u32[](cap: 0)
+    metadataJson = "null"
+    durableJson = "[]"
+    seenMask = 0
+
+    pos = 48
+    for si in 0..secCount {
+      if pos + 5 > bodyLen {
+        return failRestore("Truncated section header")
+      }
+      tag = buf[pos]
+      sLen = buf.as.u32le(pos + 1)
+      pos += 5
+      if sLen < 0 || pos + sLen > bodyLen {
+        return failRestore("Section length exceeds snapshot bounds")
+      }
+      cur = i32[3]
+      cur[0] = pos
+      cur[1] = pos + sLen
+      cur[2] = 0
+
+      if tag == SEC2_META {
+        seenMask = seenMask | 1
+        turnCount = rU32(buf, cur)
+        totalFuel = rU32(buf, cur)
+        savedMaxMem = rU32(buf, cur)
+        a.maxMemoryBytes = maxMemOverride > 4096 ? maxMemOverride : (savedMaxMem > 4096 ? savedMaxMem : 4194304)
+        a.memBytes = rU32(buf, cur)
+        a.memPeak = rU32(buf, cur)
+        a.globalObj = rU32(buf, cur)
+        exportsHi = rU32(buf, cur)
+        exportsLo = rU32(buf, cur)
+        a.rngState = rU32(buf, cur)
+        vtLo = rU32(buf, cur)
+        vtHi = rU32(buf, cur)
+        a.virtualTimeMs = vtHi * 4294967296 + vtLo
+        constKeys = rU32Arr(buf, cur)
+        metadataJson = rStr(buf, cur)
+        durableJson = rStr(buf, cur)
+      } else if tag == SEC2_STRINGS {
+        seenMask = seenMask | 2
+        a.strCount = rU32(buf, cur)
+        a.strOff = rU32Arr(buf, cur)
+        a.strLen = rU32Arr(buf, cur)
+        a.strHash = rU32Arr(buf, cur)
+        a.strBytes = rU8Arr(buf, cur)
+        if cur[2] != 0 || a.strOff.len != a.strCount || a.strLen.len != a.strCount || a.strHash.len != a.strCount {
+          return failRestore("Malformed STRINGS slab")
+        }
+        for i in 0..a.strCount {
+          if a.strOff[i] + a.strLen[i] > a.strBytes.len {
+            return failRestore("String slice out of bounds")
+          }
+        }
+        a.rebuildInternIndex()
+      } else if tag == SEC2_SHAPES_ICS {
+        seenMask = seenMask | 4
+        scnt = rU32(buf, cur)
+        ps = rU32Arr(buf, cur)
+        pk = rU32Arr(buf, cur)
+        so = rU32Arr(buf, cur)
+        pc = rU32Arr(buf, cur)
+        fc = rU32Arr(buf, cur)
+        ecnt = rU32(buf, cur)
+        tk = rU32Arr(buf, cur)
+        tt = rU32Arr(buf, cur)
+        tn = rU32Arr(buf, cur)
+        icKeys = rU32Arr(buf, cur)
+        if cur[2] != 0 || scnt < 2 || ps.len != scnt || pk.len != scnt || so.len != scnt || pc.len != scnt || fc.len != scnt || tk.len != ecnt || tt.len != ecnt || tn.len != ecnt {
+          return failRestore("Malformed SHAPES/ICS slab")
+        }
+        a.shapes = shape.ShapeTable {
+          parentShape: ps, propKey: pk, slotOffset: so, propCount: pc, firstChild: fc,
+          transKey: tk, transTo: tt, transNext: tn, count: scnt, edgeCount: ecnt,
+        }
+        a.ics = shape.IcTable.new()
+        for i in 0..icKeys.len {
+          a.allocIcSlot(icKeys[i])
+        }
+      } else if tag == SEC2_OBJECTS {
+        seenMask = seenMask | 8
+        a.objCount = rU32(buf, cur)
+        a.objFreeHead = rU32(buf, cur)
+        a.objShape = rU32Arr(buf, cur)
+        a.objProto = rU32Arr(buf, cur)
+        a.objSlotsOff = rU32Arr(buf, cur)
+        a.objSlotsLen = rU32Arr(buf, cur)
+        a.objSlotsCap = rU32Arr(buf, cur)
+        a.objFlags = rU8Arr(buf, cur)
+        a.objNextFree = rU32Arr(buf, cur)
+        a.slotHi = rU32Arr(buf, cur)
+        a.slotLo = rU32Arr(buf, cur)
+        a.accCount = rU32(buf, cur)
+        a.accObj = rU32Arr(buf, cur)
+        a.accKey = rU32Arr(buf, cur)
+        a.accGetHi = rU32Arr(buf, cur)
+        a.accGetLo = rU32Arr(buf, cur)
+        a.accSetHi = rU32Arr(buf, cur)
+        a.accSetLo = rU32Arr(buf, cur)
+        if cur[2] != 0 || a.objShape.len != a.objCount || a.objProto.len != a.objCount || a.objSlotsOff.len != a.objCount || a.objSlotsLen.len != a.objCount || a.objSlotsCap.len != a.objCount || a.objFlags.len != a.objCount || a.objNextFree.len != a.objCount || a.slotHi.len != a.slotLo.len {
+          return failRestore("Malformed OBJECTS slab")
+        }
+        if a.accObj.len != a.accCount || a.accKey.len != a.accCount || a.accGetHi.len != a.accCount || a.accGetLo.len != a.accCount || a.accSetHi.len != a.accCount || a.accSetLo.len != a.accCount {
+          return failRestore("Malformed ACCESSORS slab")
+        }
+        for i in 0..a.objCount {
+          if a.objShape[i] >= a.shapes.count || a.objSlotsOff[i] + a.objSlotsCap[i] > a.slotHi.len || a.objSlotsLen[i] > a.objSlotsCap[i] {
+            return failRestore("Object shape or slot bounds invalid")
+          }
+        }
+      } else if tag == SEC2_ARRAYS {
+        seenMask = seenMask | 16
+        a.arrCount = rU32(buf, cur)
+        a.arrFreeHead = rU32(buf, cur)
+        a.arrOff = rU32Arr(buf, cur)
+        a.arrLen = rU32Arr(buf, cur)
+        a.arrCap = rU32Arr(buf, cur)
+        a.arrFlags = rU8Arr(buf, cur)
+        a.arrNextFree = rU32Arr(buf, cur)
+        a.arrElemHi = rU32Arr(buf, cur)
+        a.arrElemLo = rU32Arr(buf, cur)
+        if cur[2] != 0 || a.arrOff.len != a.arrCount || a.arrLen.len != a.arrCount || a.arrCap.len != a.arrCount || a.arrFlags.len != a.arrCount || a.arrNextFree.len != a.arrCount || a.arrElemHi.len != a.arrElemLo.len {
+          return failRestore("Malformed ARRAYS slab")
+        }
+        for i in 0..a.arrCount {
+          if a.arrOff[i] + a.arrCap[i] > a.arrElemHi.len || a.arrLen[i] > a.arrCap[i] {
+            return failRestore("Array element bounds invalid")
+          }
+        }
+      } else if tag == SEC2_CLOSURES {
+        seenMask = seenMask | 32
+        a.closCount = rU32(buf, cur)
+        a.closFreeHead = rU32(buf, cur)
+        a.closFnId = rU32Arr(buf, cur)
+        a.closUpvalOff = rU32Arr(buf, cur)
+        a.closUpvalCount = rU32Arr(buf, cur)
+        a.closFlags = rU8Arr(buf, cur)
+        a.closNextFree = rU32Arr(buf, cur)
+        a.closProtoObj = rU32Arr(buf, cur)
+        a.closSuperCtor = rU32Arr(buf, cur)
+        a.closPropsObj = rU32Arr(buf, cur)
+        a.closUpvalIds = rU32Arr(buf, cur)
+        a.upvalCount = rU32(buf, cur)
+        a.upvalFreeHead = rU32(buf, cur)
+        a.upvalHi = rU32Arr(buf, cur)
+        a.upvalLo = rU32Arr(buf, cur)
+        a.upvalIsOpen = rU8Arr(buf, cur)
+        a.upvalRegIdx = rU32Arr(buf, cur)
+        a.upvalFlags = rU8Arr(buf, cur)
+        a.upvalNextFree = rU32Arr(buf, cur)
+        if cur[2] != 0 || a.closFnId.len != a.closCount || a.closUpvalOff.len != a.closCount || a.closUpvalCount.len != a.closCount || a.closFlags.len != a.closCount || a.closNextFree.len != a.closCount || a.closProtoObj.len != a.closCount || a.closSuperCtor.len != a.closCount || a.closPropsObj.len != a.closCount {
+          return failRestore("Malformed CLOSURES slab")
+        }
+        if a.upvalHi.len != a.upvalCount || a.upvalLo.len != a.upvalCount || a.upvalIsOpen.len != a.upvalCount || a.upvalRegIdx.len != a.upvalCount || a.upvalFlags.len != a.upvalCount || a.upvalNextFree.len != a.upvalCount {
+          return failRestore("Malformed UPVALUES slab")
+        }
+        for i in 0..a.closCount {
+          if a.closUpvalOff[i] + a.closUpvalCount[i] > a.closUpvalIds.len {
+            return failRestore("Closure upvalue bounds invalid")
+          }
+        }
+      } else if tag == SEC2_EXTRAS {
+        seenMask = seenMask | 64
+        a.proxyCount = rU32(buf, cur)
+        a.proxyTargetHi = rU32Arr(buf, cur)
+        a.proxyTargetLo = rU32Arr(buf, cur)
+        a.proxyHandlerHi = rU32Arr(buf, cur)
+        a.proxyHandlerLo = rU32Arr(buf, cur)
+        a.proxyRevoked = rU8Arr(buf, cur)
+
+        mc = rU32(buf, cur)
+        mh = rU32Arr(buf, cur); mt = rU32Arr(buf, cur); ms = rU32Arr(buf, cur)
+        sc = rU32(buf, cur)
+        sh = rU32Arr(buf, cur); st = rU32Arr(buf, cur); ss = rU32Arr(buf, cur)
+        ec = rU32(buf, cur)
+        eo = rU32Arr(buf, cur); ekh = rU32Arr(buf, cur); ekl = rU32Arr(buf, cur)
+        evh = rU32Arr(buf, cur); evl = rU32Arr(buf, cur); enx = rU32Arr(buf, cur); est = rU8Arr(buf, cur)
+        if cur[2] != 0 || mh.len != mc || mt.len != mc || ms.len != mc || sh.len != sc || st.len != sc || ss.len != sc || eo.len != ec || ekh.len != ec || ekl.len != ec || evh.len != ec || evl.len != ec || enx.len != ec || est.len != ec {
+          return failRestore("Malformed COLLECTIONS slab")
+        }
+        colsTmp = collections.CollectionSlab {
+          mapHead: mh, mapTail: mt, mapSize: ms, mapCount: mc,
+          entOwner: eo, entKeyHi: ekh, entKeyLo: ekl, entValHi: evh, entValLo: evl, entNext: enx, entState: est, entCount: ec,
+          hashBuckets: u32[](cap: 0), hashCap: 0, hashUsed: 0,
+          setHead: sh, setTail: st, setSize: ss, setCount: sc,
+        }
+        colsTmp.rebuildHashIndex()
+        a.cols = colsTmp
+
+        rb = rU8Arr(buf, cur)
+        bc = rU32(buf, cur); bo = rU32Arr(buf, cur); bl = rU32Arr(buf, cur)
+        vc = rU32(buf, cur); vk = rU8Arr(buf, cur); vbi = rU32Arr(buf, cur); vbo = rU32Arr(buf, cur); vbl = rU32Arr(buf, cur); vel = rU32Arr(buf, cur)
+        if cur[2] != 0 || bo.len != bc || bl.len != bc || vk.len != vc || vbi.len != vc || vbo.len != vc || vbl.len != vc || vel.len != vc {
+          return failRestore("Malformed BUFFERS slab")
+        }
+        for i in 0..bc {
+          if bo[i] + bl[i] > rb.len { return failRestore("ArrayBuffer bounds invalid") }
+        }
+        a.bufs = typed_array.BufferSlab {
+          rawBytes: rb, bufOff: bo, bufLen: bl, bufCount: bc,
+          viewKind: vk, viewBufId: vbi, viewByteOff: vbo, viewByteLen: vbl, viewElemLen: vel, viewCount: vc,
+        }
+
+        a.reCount = rU32(buf, cur)
+        a.rePatHandle = rU32Arr(buf, cur); a.reFlagsHandle = rU32Arr(buf, cur); a.reFlagsBits = rU32Arr(buf, cur); a.reLastIndex = rI32Arr(buf, cur)
+        a.symCount = rU32(buf, cur); a.symDesc = rU32Arr(buf, cur)
+        a.symForCount = rU32(buf, cur); a.symForKey = rU32Arr(buf, cur); a.symForId = rU32Arr(buf, cur)
+        a.dateCount = rU32(buf, cur); a.dateMsHi = rU32Arr(buf, cur); a.dateMsLo = rU32Arr(buf, cur)
+        a.urlCount = rU32(buf, cur)
+        a.urlHref = rU32Arr(buf, cur); a.urlProto = rU32Arr(buf, cur); a.urlHost = rU32Arr(buf, cur); a.urlHostname = rU32Arr(buf, cur)
+        a.urlPort = rU32Arr(buf, cur); a.urlPathname = rU32Arr(buf, cur); a.urlSearch = rU32Arr(buf, cur); a.urlHash = rU32Arr(buf, cur)
+        a.urlOrigin = rU32Arr(buf, cur); a.urlParamsId = rU32Arr(buf, cur)
+        a.spCount = rU32(buf, cur); a.spEntryCount = rU32(buf, cur)
+        a.spEntryOwner = rU32Arr(buf, cur); a.spEntryKey = rU32Arr(buf, cur); a.spEntryVal = rU32Arr(buf, cur); a.spEntryDel = rU8Arr(buf, cur)
+        a.boundCount = rU32(buf, cur)
+        a.boundFnHi = rU32Arr(buf, cur); a.boundFnLo = rU32Arr(buf, cur); a.boundThisHi = rU32Arr(buf, cur); a.boundThisLo = rU32Arr(buf, cur); a.boundArgsArr = rU32Arr(buf, cur)
+        if cur[2] != 0 || a.proxyTargetHi.len != a.proxyCount || a.rePatHandle.len != a.reCount || a.symDesc.len != a.symCount || a.dateMsHi.len != a.dateCount || a.urlHref.len != a.urlCount || a.spEntryOwner.len != a.spEntryCount || a.boundFnHi.len != a.boundCount {
+          return failRestore("Malformed EXTRAS slab")
+        }
+      } else if tag == SEC2_ASYNC {
+        seenMask = seenMask | 128
+        a.promCount = rU32(buf, cur)
+        a.promState = rU8Arr(buf, cur); a.promValHi = rU32Arr(buf, cur); a.promValLo = rU32Arr(buf, cur)
+        a.reactCount = rU32(buf, cur)
+        a.reactPromId = rU32Arr(buf, cur); a.reactOnFulHi = rU32Arr(buf, cur); a.reactOnFulLo = rU32Arr(buf, cur)
+        a.reactOnRejHi = rU32Arr(buf, cur); a.reactOnRejLo = rU32Arr(buf, cur); a.reactChildProm = rU32Arr(buf, cur)
+        a.reactFrameId = rI32Arr(buf, cur); a.reactFired = rU8Arr(buf, cur)
+        a.frameCount = rU32(buf, cur)
+        a.frameFnId = rU32Arr(buf, cur); a.frameClosId = rU32Arr(buf, cur); a.framePc = rU32Arr(buf, cur)
+        a.frameRegOff = rU32Arr(buf, cur); a.frameRegCount = rU32Arr(buf, cur); a.frameDstReg = rU32Arr(buf, cur)
+        a.framePromId = rI32Arr(buf, cur); a.frameDone = rU8Arr(buf, cur); a.frameIsGen = rU8Arr(buf, cur)
+        a.frameThisHi = rU32Arr(buf, cur); a.frameThisLo = rU32Arr(buf, cur)
+        a.frameRegsHi = rU32Arr(buf, cur); a.frameRegsLo = rU32Arr(buf, cur)
+        a.toolCount = rU32(buf, cur)
+        a.toolNameHandle = rU32Arr(buf, cur); a.toolArgsJsonHandle = rU32Arr(buf, cur); a.toolPromId = rU32Arr(buf, cur); a.toolResolved = rU8Arr(buf, cur)
+        a.combCount = rU32(buf, cur)
+        a.combKind = rU8Arr(buf, cur); a.combPromId = rU32Arr(buf, cur); a.combSrcArr = rU32Arr(buf, cur); a.combDone = rU8Arr(buf, cur)
+        if cur[2] != 0 || a.promState.len != a.promCount || a.reactPromId.len != a.reactCount || a.frameFnId.len != a.frameCount || a.toolNameHandle.len != a.toolCount || a.combKind.len != a.combCount {
+          return failRestore("Malformed ASYNC slab")
+        }
+      } else if tag == SEC2_BYTECODE {
+        seenMask = seenMask | 256
+        code = rU32Arr(buf, cur); codeLine = rU32Arr(buf, cur)
+        constHi = rU32Arr(buf, cur); constLo = rU32Arr(buf, cur)
+        fc = rU32(buf, cur)
+        fnCodeOff = rU32Arr(buf, cur); fnCodeLen = rU32Arr(buf, cur)
+        fnNumRegs = rU32Arr(buf, cur); fnNumParams = rU32Arr(buf, cur)
+        fnIsArrow = rU8Arr(buf, cur); fnIsAsync = rU8Arr(buf, cur); fnIsGen = rU8Arr(buf, cur)
+        fnHasCaptured = rU8Arr(buf, cur); fnHasRest = rU8Arr(buf, cur); fnRestSlot = rU32Arr(buf, cur)
+        fnUpvalOff = rU32Arr(buf, cur); fnUpvalCount = rU32Arr(buf, cur)
+        fnExOff = rU32Arr(buf, cur); fnExLen = rU32Arr(buf, cur)
+        uvIsLocal = rU8Arr(buf, cur); uvIndex = rU32Arr(buf, cur)
+        exTryStart = rU32Arr(buf, cur); exTryEnd = rU32Arr(buf, cur); exCatchPc = rU32Arr(buf, cur); exCatchReg = rU32Arr(buf, cur)
+        icCnt = rU32(buf, cur)
+        staticTools = rU32Arr(buf, cur)
+        if cur[2] != 0 || code.len != codeLine.len || constHi.len != constLo.len || fnCodeOff.len != fc || fnCodeLen.len != fc || fnNumRegs.len != fc || fnNumParams.len != fc || fnIsArrow.len != fc || fnIsAsync.len != fc || fnIsGen.len != fc || fnHasCaptured.len != fc || fnHasRest.len != fc || fnRestSlot.len != fc || fnUpvalOff.len != fc || fnUpvalCount.len != fc || fnExOff.len != fc || fnExLen.len != fc || uvIsLocal.len != uvIndex.len || exTryStart.len != exTryEnd.len || exTryStart.len != exCatchPc.len || exTryStart.len != exCatchReg.len {
+          return failRestore("Malformed BYTECODE slab")
+        }
+        mod = bytecode.BytecodeModule.makeFull(
+          code, codeLine, constHi, constLo,
+          fnCodeOff, fnCodeLen, fnNumRegs, fnNumParams,
+          fnIsArrow, fnIsAsync, fnIsGen, fnHasCaptured, fnHasRest, fnRestSlot,
+          fnUpvalOff, fnUpvalCount, fnExOff, fnExLen,
+          uvIsLocal, uvIndex,
+          exTryStart, exTryEnd, exCatchPc, exCatchReg,
+          icCnt, staticTools, 0, "", 0, 0
+        )
+      } else {
+        return failRestore("Unknown EXOC v2 section tag")
+      }
+
+      if cur[2] != 0 || cur[0] != cur[1] {
+        return failRestore("Corrupt section payload bounds")
+      }
+      pos += sLen
+    }
+
+    if pos != bodyLen || seenMask != 511 {
+      return failRestore("Incomplete EXOC v2 sections or trailing bytes")
+    }
+
+    // Cross-slab structural verification (guarantees zero OOB on restored execution!)
+    if a.globalObj != arena.NULL_HANDLE && a.globalObj >= a.objCount {
+      return failRestore("Invalid globalObj handle")
+    }
+    for i in 0..a.closCount {
+      if a.closFlags[i] & arena.FLAG_FREE == 0 && a.closFnId[i] >= mod.fnCount {
+        return failRestore("Closure fnId out of module bounds")
+      }
+    }
+    if mod.fnCount > 0 {
+      vr = bytecode.verify(mod, 50)
+      if !vr.ok {
+        return failRestore("Restored bytecode failed verifier: " + vr.message)
+      }
+    }
+
+    return SessionState {
+      ok: true,
+      errMsg: "",
+      a: a,
+      mod: mod,
+      turnCount: turnCount,
+      totalFuel: totalFuel,
+      exportsHi: exportsHi,
+      exportsLo: exportsLo,
+      constKeys: constKeys,
+      metadataJson: metadataJson,
+      durableJson: durableJson,
+    }
+  }
+
+  pure fn hasConstKey(constKeys: u32[], kh: int): bool {
+    for i in 0..constKeys.len {
+      if constKeys[i] == kh { return true }
+    }
+    return false
+  }
+
+  fn setConstKey(constKeys: u32[], kh: int, isConst: bool) {
+    for i in 0..constKeys.len {
+      if constKeys[i] == kh {
+        if !isConst {
+          // Replace with sentinel NULL_HANDLE to unmark const on explicit redeclaration
+          constKeys[i] = arena.NULL_HANDLE
+        }
+        return
+      }
+    }
+    if isConst {
+      constKeys.push(kh)
+    }
+  }
+
+  fn sessionCreate {
+    memCap = maxMem > 4096 ? maxMem : 4194304
+    a = arena.Arena.new(memCap)
+    a.ensureGlobalObj()
+    mod = bytecode.BytecodeModule.makeEmpty()
+    meta = metadataJson.len > 0 ? metadataJson : "null"
+    return serializeV2(a, mod, 0, 0, val.HI_PRIM, val.PRIM_UNDEFINED, u32[](cap: 0), meta, "[]")
+  }
+
+  fn sessionEval {
+    st = deserializeV2(stateBytes, maxMem)
+    if !st.ok {
+      return frameReply(builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), u8[](cap: 0))
+    }
+    a = st.a
+    mod = st.mod
+    gObj = a.ensureGlobalObj()
+
+    ast = parser.parse(src)
+    if ast.errKind != parser.ERR_NONE {
+      ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return frameReply(builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol), u8[](cap: 0))
+    }
+
+    // Build persisted global name table from `globalObj` shape + `constKeys`
+    sh = a.objShape[gObj]
+    gCnt = a.shapes.getPropCount(sh)
+    envBytes = u8[](cap: gCnt * 12)
+    envOff = u32[](cap: gCnt)
+    envLen = u32[](cap: gCnt)
+    envConst = u8[](cap: gCnt)
+    if gCnt > 0 {
+      gKeys = u32[gCnt]
+      a.shapes.collectKeys(sh, gKeys)
+      for i in 0..gCnt {
+        kh = gKeys[i]
+        s = a.strToVerin(kh)
+        sb = bytes(s)
+        envOff.push(envBytes.len)
+        envLen.push(sb.len)
+        for bi in 0..sb.len { envBytes.push(sb[bi]) }
+        envConst.push(hasConstKey(st.constKeys, kh) ? 1 : 0)
+      }
+    }
+
+    sc = scope.resolveSession(ast, envBytes, envOff, envLen, envConst)
+    if sc.errKind != parser.ERR_NONE {
+      ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return frameReply(builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol), u8[](cap: 0))
+    }
+
+    entryFnId = ir.compileSessionTurn(ast, sc, a, mod)
+    if entryFnId < 0 || mod.errKind != parser.ERR_NONE {
+      ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return frameReply(builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol), u8[](cap: 0))
+    }
+
+    out = vm.executeEntry(mod, a, entryFnId, fuel, toolResultsJson)
+    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED {
+      // Update const bindings registry for newly declared top-level names
+      for i in 0..sc.sessDeclNames.len {
+        nid = sc.sessDeclNames[i]
+        kh = a.internSlice(ast.nameBytes, ast.nameOff[nid], ast.nameLen[nid])
+        setConstKey(st.constKeys, kh, sc.sessDeclConst[i] == 1)
+      }
+      expHi = st.exportsHi
+      expLo = st.exportsLo
+      if out.status == vm.STATUS_COMPLETED && out.retHi == val.HI_OBJ && !val.isRomHandle(out.retLo) && out.retLo < builtins.NS_BASE {
+        expHi = out.retHi
+        expLo = out.retLo
+      }
+      nextBytes = serializeV2(a, mod, st.turnCount + 1, st.totalFuel + out.fuelUsed, expHi, expLo, st.constKeys, st.metadataJson, st.durableJson)
+      return frameReply(out.json, nextBytes)
+    }
+
+    // Faulted or rejected -> atomic rollback (empty new state bytes!)
+    return frameReply(out.json, u8[](cap: 0))
+  }
+
+  fn sessionCall {
+    st = deserializeV2(stateBytes, maxMem)
+    if !st.ok {
+      return frameReply(builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), u8[](cap: 0))
+    }
+    a = st.a
+    mod = st.mod
+    kh = a.internStr(fnName)
+
+    fnHi = val.HI_PRIM
+    fnLo = val.PRIM_UNDEFINED
+    thisHi = val.HI_PRIM
+    thisLo = val.PRIM_UNDEFINED
+
+    // 1. Check last returned exports object first (Psychoscript Session::call semantics)
+    if st.exportsHi == val.HI_OBJ && !val.isRomHandle(st.exportsLo) && st.exportsLo < a.objCount {
+      if a.hasOwnProp(st.exportsLo, kh) {
+        fv = a.getObjPropByKey(st.exportsLo, kh)
+        fnHi = fv.hi; fnLo = fv.lo
+        thisHi = st.exportsHi; thisLo = st.exportsLo
+      }
+    }
+    // 2. Fallback to persisted top-level REPL global function (`globalThis[fnName]`)
+    if fnHi != val.HI_CLOSURE && a.globalObj != arena.NULL_HANDLE && a.globalObj < a.objCount {
+      if a.hasOwnProp(a.globalObj, kh) {
+        fv = a.getObjPropByKey(a.globalObj, kh)
+        fnHi = fv.hi; fnLo = fv.lo
+        thisHi = val.HI_OBJ; thisLo = a.globalObj
+      }
+    }
+
+    if fnHi != val.HI_CLOSURE {
+      return frameReply(builtins.mkFaultedJson("TypeError", "The session has no function " + fnName + ".", 1, 0), u8[](cap: 0))
+    }
+
+    out = vm.callSessionFn(mod, a, fnHi, fnLo, thisHi, thisLo, argsJson, fuel, toolResultsJson)
+    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED {
+      nextBytes = serializeV2(a, mod, st.turnCount + 1, st.totalFuel + out.fuelUsed, st.exportsHi, st.exportsLo, st.constKeys, st.metadataJson, st.durableJson)
+      return frameReply(out.json, nextBytes)
+    }
+    return frameReply(out.json, u8[](cap: 0))
+  }
+
+  fn sessionVerify {
+    st = deserializeV2(stateBytes, 0)
+    if !st.ok {
+      return builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0)
+    }
+    a = st.a
+    mod = st.mod
+    sb = str.builder(cap: 256)
+    sb.push("{\"status\":\"completed\",\"ok\":true,\"version\":2,\"byteLen\":")
+    sb.push(builtins.formatNum(stateBytes.len + 0.0))
+    sb.push(",\"turnCount\":")
+    sb.push(builtins.formatNum(st.turnCount + 0.0))
+    sb.push(",\"totalFuel\":")
+    sb.push(builtins.formatNum(st.totalFuel + 0.0))
+    sb.push(",\"objCount\":")
+    sb.push(builtins.formatNum(a.objCount + 0.0))
+    sb.push(",\"strCount\":")
+    sb.push(builtins.formatNum(a.strCount + 0.0))
+    sb.push(",\"fnCount\":")
+    sb.push(builtins.formatNum(mod.fnCount + 0.0))
+    sb.push(",\"romHash\":")
+    sb.push(builtins.jsonQuote(snapshot.computeRomHash(a)))
+    sb.push(",\"vars\":[")
+    if a.globalObj != arena.NULL_HANDLE && a.globalObj < a.objCount {
+      sh = a.objShape[a.globalObj]
+      vc = a.shapes.getPropCount(sh)
+      if vc > 0 {
+        ks = u32[vc]
+        a.shapes.collectKeys(sh, ks)
+        for i in 0..vc {
+          if i > 0 { sb.push(",") }
+          sb.push(builtins.jsonQuote(a.strToVerin(ks[i])))
+        }
+      }
+    }
+    sb.push("],\"metadata\":")
+    sb.push(st.metadataJson.len > 0 ? st.metadataJson : "null")
+    sb.push("}")
+    return sb.str()
+  }
+}

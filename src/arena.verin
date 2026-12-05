@@ -143,6 +143,9 @@ interface {
     closUpvalCount: u32[]
     closFlags: u8[]
     closNextFree: u32[]
+    closProtoObj: u32[]
+    closSuperCtor: u32[]
+    closPropsObj: u32[]
     closFreeHead: int
     closCount: int
     closUpvalIds: u32[]
@@ -271,6 +274,9 @@ interface {
     gcWorkHi: u32[]
     gcWorkLo: u32[]
 
+    // Persistent globalThis / REPL session environment object (NULL_HANDLE until allocated)
+    globalObj: int
+
     invariant self.memBytes >= 0
     invariant self.maxMemoryBytes > 0
     invariant self.objCount >= 0
@@ -279,6 +285,12 @@ interface {
 
     /// Initialize a bounded Isolate Arena with frozen ROM intrinsics.
     pure fn new(maxMemoryBytes: int): Arena
+
+    /// Ensure the mutable `globalThis` / session environment object exists and return its handle.
+    fn ensureGlobalObj(var self): int
+
+    /// Rebuild open-addressed string intern buckets from ROM + restored isolate strings.
+    fn rebuildInternIndex(var self)
 
     /// Debit `bytes` against `maxMemoryBytes`; returns false and sets `self.oom = true` on overflow.
     fn chargeMem(var self, bytes: int): bool
@@ -526,6 +538,9 @@ impl {
       closUpvalCount: u32[](cap: 32),
       closFlags: u8[](cap: 32),
       closNextFree: u32[](cap: 32),
+      closProtoObj: u32[](cap: 32),
+      closSuperCtor: u32[](cap: 32),
+      closPropsObj: u32[](cap: 32),
       closFreeHead: NULL_HANDLE,
       closCount: 0,
       closUpvalIds: u32[](cap: 64),
@@ -630,6 +645,7 @@ impl {
       combCount: 0,
       gcWorkHi: u32[](cap: 0),
       gcWorkLo: u32[](cap: 0),
+      globalObj: NULL_HANDLE,
     }
 
     // Populate frozen ROM string table (indices must match ROM_STR_* constants!)
@@ -1300,6 +1316,9 @@ impl {
       self.closUpvalCount[id] = upvalCount
       self.closFlags[id] = 0
       self.closNextFree[id] = NULL_HANDLE
+      self.closProtoObj[id] = 0
+      self.closSuperCtor[id] = 0
+      self.closPropsObj[id] = 0
       return id
     }
     id = self.closCount
@@ -1308,6 +1327,9 @@ impl {
     self.closUpvalCount.push(upvalCount)
     self.closFlags.push(0)
     self.closNextFree.push(NULL_HANDLE)
+    self.closProtoObj.push(0)
+    self.closSuperCtor.push(0)
+    self.closPropsObj.push(0)
     self.closCount += 1
     return id
   }
@@ -1668,6 +1690,35 @@ impl {
     }
     self.gcWorkHi = u32[](cap: 128)
     self.gcWorkLo = u32[](cap: 128)
+    if self.globalObj != NULL_HANDLE {
+      self.gcWorkHi.push(val.HI_OBJ)
+      self.gcWorkLo.push(self.globalObj)
+    }
+  }
+
+  fn Arena.ensureGlobalObj {
+    if self.globalObj == NULL_HANDLE {
+      id = self.allocObj(val.mkRomHandle(ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+      self.globalObj = id
+    }
+    return self.globalObj
+  }
+
+  fn Arena.rebuildInternIndex {
+    need = self.romStrCount + self.strCount
+    cap = 512
+    while cap * 3 <= (need + 8) * 5 {
+      cap = cap * 2
+    }
+    self.internBuckets = u32[cap]
+    self.internCap = cap
+    self.internUsed = 0
+    for i in 0..self.romStrCount {
+      insertInternBucket(self, val.mkRomHandle(i), self.romStrHash[i])
+    }
+    for i in 0..self.strCount {
+      insertInternBucket(self, i, self.strHash[i])
+    }
   }
 
   fn Arena.gcMarkRoot {
@@ -1731,6 +1782,21 @@ impl {
       } else if vHi == val.HI_CLOSURE {
         if vLo < self.closCount && self.closFlags[vLo] & FLAG_GC_MARK == 0 && self.closFlags[vLo] & FLAG_FREE == 0 {
           self.closFlags[vLo] = self.closFlags[vLo] | FLAG_GC_MARK
+          prEnc = self.closProtoObj[vLo]
+          if prEnc != 0 && !val.isRomHandle(prEnc - 1) {
+            self.gcWorkHi.push(val.HI_OBJ)
+            self.gcWorkLo.push(prEnc - 1)
+          }
+          scEnc = self.closSuperCtor[vLo]
+          if scEnc != 0 {
+            self.gcWorkHi.push(val.HI_CLOSURE)
+            self.gcWorkLo.push(scEnc - 1)
+          }
+          cpEnc = self.closPropsObj[vLo]
+          if cpEnc != 0 && !val.isRomHandle(cpEnc - 1) {
+            self.gcWorkHi.push(val.HI_OBJ)
+            self.gcWorkLo.push(cpEnc - 1)
+          }
           uOff = self.closUpvalOff[vLo]
           uN = self.closUpvalCount[vLo]
           for i in 0..uN {

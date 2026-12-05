@@ -156,6 +156,10 @@ interface {
     ): BytecodeModule
     /// Construct an error-only BytecodeModule.
     pure fn makeErr(errKind: int, errMsg: str, errLine: int, errCol: int): BytecodeModule
+    /// Construct an empty BytecodeModule for a fresh stateful session.
+    pure fn makeEmpty(): BytecodeModule
+    /// Append `other` into `self`, relocating code/const/fn/upval/ex/ic indices; returns entry fnId.
+    fn appendRelocated(var self, other: BytecodeModule, icMap: u32[]): int
   }
 
   /// Result of mandatory static pre-execution Bytecode Verification.
@@ -279,6 +283,88 @@ impl {
       exTryStart: u32[](cap: 1), exTryEnd: u32[](cap: 1), exCatchPc: u32[](cap: 1), exCatchReg: u32[](cap: 1), exCount: 0,
       icCount: 0, staticTools: u32[](cap: 1), staticToolCount: 0, errKind: errKind, errMsg: errMsg, errLine: errLine, errCol: errCol,
     }
+  }
+
+  fn BytecodeModule.makeEmpty {
+    return BytecodeModule.makeErr(0, "", 0, 0)
+  }
+
+  fn BytecodeModule.appendRelocated {
+    codeBase = self.codeCount
+    constBase = self.constCount
+    fnBase = self.fnCount
+    uvBase = self.uvCount
+    exBase = self.exCount
+
+    for i in 0..other.codeCount {
+      w = other.code[i]
+      op = w & 255
+      if op == OP_LOAD_CONST {
+        ra = (w >>> 8) & 255
+        bx = ((w >>> 16) & 65535) + constBase
+        w = encABx(op, ra, bx)
+      } else if op == OP_NEW_CLOSURE {
+        ra = (w >>> 8) & 255
+        bx = ((w >>> 16) & 65535) + fnBase
+        w = encABx(op, ra, bx)
+      } else if op == OP_GET_PROP_IC || op == OP_SET_PROP_IC || op == OP_SUPER_GET {
+        ra = (w >>> 8) & 255
+        rb = (w >>> 16) & 255
+        rc = (w >>> 24) & 255
+        mapped = rc < icMap.len ? icMap[rc] : rc
+        w = encABC(op, ra, rb, mapped)
+      }
+      self.code.push(w)
+      self.codeLine.push(other.codeLine[i])
+    }
+    self.codeCount = self.code.len
+
+    for i in 0..other.constCount {
+      self.constHi.push(other.constHi[i])
+      self.constLo.push(other.constLo[i])
+    }
+    self.constCount = self.constHi.len
+
+    for i in 0..other.fnCount {
+      self.fnCodeOff.push(other.fnCodeOff[i] + codeBase)
+      self.fnCodeLen.push(other.fnCodeLen[i])
+      self.fnNumRegs.push(other.fnNumRegs[i])
+      self.fnNumParams.push(other.fnNumParams[i])
+      self.fnIsArrow.push(other.fnIsArrow[i])
+      self.fnIsAsync.push(other.fnIsAsync[i])
+      self.fnIsGen.push(other.fnIsGen[i])
+      self.fnHasCaptured.push(other.fnHasCaptured[i])
+      self.fnHasRest.push(other.fnHasRest[i])
+      self.fnRestSlot.push(other.fnRestSlot[i])
+      self.fnUpvalOff.push(other.fnUpvalOff[i] + uvBase)
+      self.fnUpvalCount.push(other.fnUpvalCount[i])
+      self.fnExOff.push(other.fnExOff[i] + exBase)
+      self.fnExLen.push(other.fnExLen[i])
+    }
+    self.fnCount = self.fnCodeOff.len
+
+    for i in 0..other.uvCount {
+      self.uvIsLocal.push(other.uvIsLocal[i])
+      self.uvIndex.push(other.uvIndex[i])
+    }
+    self.uvCount = self.uvIsLocal.len
+
+    for i in 0..other.exCount {
+      self.exTryStart.push(other.exTryStart[i])
+      self.exTryEnd.push(other.exTryEnd[i])
+      self.exCatchPc.push(other.exCatchPc[i])
+      self.exCatchReg.push(other.exCatchReg[i])
+    }
+    self.exCount = self.exTryStart.len
+
+    if other.icCount > self.icCount {
+      self.icCount = other.icCount
+    }
+    for i in 0..other.staticToolCount {
+      self.staticTools.push(other.staticTools[i])
+    }
+    self.staticToolCount = self.staticTools.len
+    return fnBase
   }
 
   fn encABC {
