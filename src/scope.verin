@@ -283,6 +283,12 @@ impl {
     curFn = ctx.st[ST_CUR_FN]
     symCount = ctx.st[ST_SYMS]
     canRecycle = true
+    for j in 0..savedSyms {
+      if ctx.symFnId[j] == curFn && ctx.symKind[j] == 4 {
+        canRecycle = false
+        break
+      }
+    }
     i = savedSyms
     while i < symCount {
       if ctx.symFnId[i] == curFn {

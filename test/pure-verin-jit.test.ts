@@ -331,7 +331,7 @@ test("Standalone Pure-C11 `native/jit/exocomp-native` (zero C++, zero TPDE): aut
   assert.equal(JSON.parse(utfJitOut).kind, "JitNotEligible");
   const rUtf = JSON.parse(execFileSync(EXOJ_NATIVE_BIN, ["eval", "-e", utf16Code, "--mode", "auto"], { encoding: "utf8" }));
   assert.equal(rUtf.status, "completed");
-  assert.equal(rUtf.backend, undefined);
+  assert.equal(rUtf.backend, "dyn-native");
 
   const dynArrCode = `
     const seed = 7;

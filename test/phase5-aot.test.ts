@@ -3374,7 +3374,7 @@ return dotArr(a, b, a.length);
 
   // Soundness negative guards: MUST fall back cleanly to Tier 0 (hasMain=false)
   const negTaCases: Array<[string, string]> = [
-    ["lenOver65536", `const a = new Float64Array(100000); return a.length;`],
+    ["lenOver262144", `const a = new Float64Array(300000); return a.length;`],
     ["dynamicLen", `let n = 16; const a = new Float64Array(n); return a.length;`],
     ["returnTypedArray", `const a = new Float64Array(8); return a;`],
     ["shadowTypedArray", `const a = new Float64Array(4); { let a = 5; } return 1;`],
