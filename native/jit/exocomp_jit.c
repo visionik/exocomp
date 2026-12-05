@@ -120,8 +120,16 @@ static double exo_h_sign(double x) {
   return x;
 }
 
+static inline uint32_t exo_to_uint32(double x) {
+  if (!isfinite(x) || x == 0.0) return 0u;
+  double t = trunc(x);
+  double m = fmod(t, 4294967296.0);
+  if (m < 0.0) m += 4294967296.0;
+  return (uint32_t)m;
+}
+
 static double exo_h_clz32(double x) {
-  uint32_t v = (uint32_t)(int32_t)(int64_t)x;
+  uint32_t v = exo_to_uint32(x);
   if (v == 0) return 32.0;
   return (double)__builtin_clz(v);
 }
@@ -147,10 +155,11 @@ static double exo_h_is_safe_int(double x) {
 }
 
 static double exo_h_dyn_load(ExoCtx *ctx, double ekF, double offF, double idxF) {
+  if (!isfinite(ekF) || !isfinite(offF) || !isfinite(idxF)) return NAN;
+  if (offF < 0.0 || idxF < 0.0 || offF > 4294967296.0 || idxF > 4294967296.0) return NAN;
   int ek = (int)ekF;
   int64_t offI = (int64_t)offF;
   int64_t idxI = (int64_t)idxF;
-  if (offI < 0 || idxI < 0) return NAN;
   uint64_t eb = (ek == 1) ? 8 : ((ek == 3 || ek == 8) ? 1 : ((ek == 6 || ek == 7) ? 2 : 4));
   uint64_t pos = (uint64_t)offI + (uint64_t)idxI * eb;
   if (pos < (uint64_t)offI || pos + eb > (uint64_t)ctx->scratchCap) return NAN;
@@ -166,18 +175,19 @@ static double exo_h_dyn_load(ExoCtx *ctx, double ekF, double offF, double idxF) 
 }
 
 static double exo_h_dyn_store(ExoCtx *ctx, double ekF, double offF, double idxF, double valF) {
+  if (!isfinite(ekF) || !isfinite(offF) || !isfinite(idxF)) return 0.0;
+  if (offF < 0.0 || idxF < 0.0 || offF > 4294967296.0 || idxF > 4294967296.0) return 0.0;
   int ek = (int)ekF;
   int64_t offI = (int64_t)offF;
   int64_t idxI = (int64_t)idxF;
-  if (offI < 0 || idxI < 0) return 0.0;
   uint64_t eb = (ek == 1) ? 8 : ((ek == 3 || ek == 8) ? 1 : ((ek == 6 || ek == 7) ? 2 : 4));
   uint64_t pos = (uint64_t)offI + (uint64_t)idxI * eb;
   if (pos < (uint64_t)offI || pos + eb > (uint64_t)ctx->scratchCap) return 0.0;
   uint8_t *p = ctx->scratchBase + pos;
   if (ek == 1) { memcpy(p, &valF, 8); }
-  else if (ek == 2 || ek == 5) { int32_t v = (int32_t)(int64_t)valF; memcpy(p, &v, 4); }
-  else if (ek == 3 || ek == 8) { *p = (uint8_t)(int64_t)valF; }
-  else if (ek == 6 || ek == 7) { int16_t v = (int16_t)(int64_t)valF; memcpy(p, &v, 2); }
+  else if (ek == 2 || ek == 5) { uint32_t v = exo_to_uint32(valF); memcpy(p, &v, 4); }
+  else if (ek == 3 || ek == 8) { *p = (uint8_t)exo_to_uint32(valF); }
+  else if (ek == 6 || ek == 7) { uint16_t v = (uint16_t)exo_to_uint32(valF); memcpy(p, &v, 2); }
   else { float f = (float)valF; memcpy(p, &f, 4); }
   return 0.0;
 }

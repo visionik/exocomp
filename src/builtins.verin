@@ -318,6 +318,12 @@ interface {
   pure fn strToFloat(s: str): float
   /// ECMA-262 ToNumber for any JSVal.
   pure fn valToFloat(a: arena.Arena, vHi: int, vLo: int): float
+  /// Safe float-to-int conversion clamped to [-2147483648, 2147483647] (NaN -> 0; never traps!).
+  pure fn safeFloatToInt(f: float): int
+  /// Safe ToIntegerOrInfinity clamped to signed 32-bit range (NaN -> 0; never traps!).
+  pure fn valToInt(a: arena.Arena, vHi: int, vLo: int): int
+  /// Return exact non-negative array index in [0, 2147483647], or -1 for NaN/Inf/neg/frac.
+  pure fn tryArrIndex(kh: int, kl: int): int
   /// ECMA-262 ToBoolean for any JSVal.
   pure fn valToBool(a: arena.Arena, vHi: int, vLo: int): bool
   /// Float exponentiation x ** y (handles integer and fractional exponents).
@@ -658,11 +664,41 @@ impl {
     return g
   }
 
+  fn safeFloatToInt {
+    if f != f { return 0 }
+    if f >= 2147483647.0 { return 2147483647 }
+    if f <= -2147483648.0 { return -2147483648 }
+    return int(f)
+  }
+
+  fn valToInt {
+    if val.isSmi(vHi) { return val.decodeSmiLo(vLo) }
+    return safeFloatToInt(valToFloat(a, vHi, vLo))
+  }
+
+  fn tryArrIndex {
+    if val.isSmi(kh) {
+      idx = val.decodeSmiLo(kl)
+      return idx >= 0 ? idx : -1
+    }
+    if !val.isNum(kh) { return -1 }
+    f: float = val.toFloat(kh, kl)
+    if f != f || f < 0.0 || f > 2147483647.0 { return -1 }
+    iv = int(f)
+    return iv + 0.0 == f ? iv : -1
+  }
+
   fn jsMod {
     if a != a || b != b || b == 0.0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
     if !val.isFiniteNum(f64.bitsHi(a), f64.bitsLo(a)) { return f64.fromHalves(0, val.CANON_NAN_HI) }
     if !val.isFiniteNum(f64.bitsHi(b), f64.bitsLo(b)) { return a }
-    q: float = int(a / b) + 0.0
+    qF: float = a / b
+    q: float = 0.0
+    if qF < 0.0 {
+      q = math.ceil(qF)
+    } else {
+      q = math.floor(qF)
+    }
     return a - q * b
   }
 
@@ -776,8 +812,9 @@ impl {
     if nfId == NF_MATH_CEIL { return val.mkNum(math.ceil(f)) }
     if nfId == NF_MATH_ROUND { return val.mkNum(math.floor(f + 0.5)) }
     if nfId == NF_MATH_TRUNC {
-      if f != f || !val.isFiniteNum(f64.bitsHi(f), f64.bitsLo(f)) { return val.mkFloat(f) }
-      return val.mkNum(int(f) + 0.0)
+      if f != f || !val.isFiniteNum(f64.bitsHi(f), f64.bitsLo(f)) || f == 0.0 { return val.mkFloat(f) }
+      if f < 0.0 { return val.mkNum(math.ceil(f)) }
+      return val.mkNum(math.floor(f))
     }
     if nfId == NF_MATH_SQRT { return val.mkNum(jsSqrt(f)) }
     if nfId == NF_MATH_LOG { return val.mkNum(jsLog(f)) }
@@ -824,7 +861,7 @@ impl {
     if !val.isNum(h) || !val.isFiniteNum(h, l) { return false }
     if val.isSmi(h) { return true }
     f: float = val.toFloat(h, l)
-    return int(f) + 0.0 == f
+    return math.floor(f) == f
   }
 
   fn jsPow {

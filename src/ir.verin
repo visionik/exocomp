@@ -102,6 +102,7 @@ impl {
     finKindReg: u32[]
     finValReg: u32[]
     finRetHead: u32[]
+    finLoopDepth: u32[]
     // Static tool call manifest (SPEC Section 5.2) as synthetic string indices
     toolSynIds: u32[]
   }
@@ -1396,6 +1397,33 @@ impl {
     emitABC(ctx, bytecode.OP_RETURN, valReg, 0, 0, ln)
   }
 
+  fn emitBreak(ctx: CompCtx, ln: int) {
+    ld = ctx.st[ST_LOOP_DEPTH]
+    fd = ctx.st[ST_FIN_DEPTH]
+    if fd > 0 && ctx.finLoopDepth[fd - 1] == ld {
+      idx = fd - 1
+      emitAsBx(ctx, bytecode.OP_LOAD_SMI, ctx.finKindReg[idx], 3, ln) // 3 = abrupt break
+      bj = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+      ctx.finRetHead[idx] = pushPatch(ctx, ctx.finRetHead[idx], bj)
+      return
+    }
+    bj = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+    ctx.loopBreakHead[ld - 1] = pushPatch(ctx, ctx.loopBreakHead[ld - 1], bj)
+  }
+
+  fn emitContinue(ctx: CompCtx, target: int, ln: int) {
+    fd = ctx.st[ST_FIN_DEPTH]
+    if fd > 0 && ctx.finLoopDepth[fd - 1] > target {
+      idx = fd - 1
+      emitAsBx(ctx, bytecode.OP_LOAD_SMI, ctx.finKindReg[idx], 4, ln) // 4 = abrupt continue
+      cj = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+      ctx.finRetHead[idx] = pushPatch(ctx, ctx.finRetHead[idx], cj)
+      return
+    }
+    cj = emitJump(ctx, bytecode.OP_JMP, 0, ln)
+    ctx.loopContHead[target] = pushPatch(ctx, ctx.loopContHead[target], cj)
+  }
+
   fn emitStmt(ctx: CompCtx, nodeId: int) {
     if (nodeId == parser.NO_NODE || ctx.st[ST_ERR_KIND] != parser.ERR_NONE) { return }
     k = ctx.ast.kind[nodeId]
@@ -1617,8 +1645,7 @@ impl {
         if ld == 0 {
           failComp(ctx, parser.ERR_SYNTAX, "Illegal break statement", nodeId)
         } else {
-          bj = emitJump(ctx, bytecode.OP_JMP, 0, ln)
-          ctx.loopBreakHead[ld - 1] = pushPatch(ctx, ctx.loopBreakHead[ld - 1], bj)
+          emitBreak(ctx, ln)
         }
       }
       14 => { // NK_CONTINUE
@@ -1630,8 +1657,7 @@ impl {
         if target < 0 {
           failComp(ctx, parser.ERR_SYNTAX, "Illegal continue statement", nodeId)
         } else {
-          cj = emitJump(ctx, bytecode.OP_JMP, 0, ln)
-          ctx.loopContHead[target] = pushPatch(ctx, ctx.loopContHead[target], cj)
+          emitContinue(ctx, target, ln)
         }
       }
       15 => { // NK_THROW
@@ -1808,14 +1834,17 @@ impl {
     emitABC(ctx, bytecode.OP_LOAD_PRIM, vReg, val.PRIM_UNDEFINED, 0, ln)
 
     fd = ctx.st[ST_FIN_DEPTH]
+    curLd = ctx.st[ST_LOOP_DEPTH]
     if fd < ctx.finKindReg.len {
       ctx.finKindReg[fd] = kReg
       ctx.finValReg[fd] = vReg
       ctx.finRetHead[fd] = NO_PATCH
+      ctx.finLoopDepth[fd] = curLd
     } else {
       ctx.finKindReg.push(kReg)
       ctx.finValReg.push(vReg)
       ctx.finRetHead.push(NO_PATCH)
+      ctx.finLoopDepth.push(curLd)
     }
     ctx.st[ST_FIN_DEPTH] = fd + 1
 
@@ -1873,6 +1902,24 @@ impl {
     notThrowJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, eq1, ln)
     emitABC(ctx, bytecode.OP_THROW, vReg, 0, 0, ln)
     patchJump(ctx, notThrowJ, curPc(ctx))
+
+    if curLd > 0 {
+      emitAsBx(ctx, bytecode.OP_LOAD_SMI, c1, 3, ln)
+      emitABC(ctx, bytecode.OP_EQ_STRICT, eq1, kReg, c1, ln)
+      notBrkJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, eq1, ln)
+      emitBreak(ctx, ln)
+      patchJump(ctx, notBrkJ, curPc(ctx))
+
+      contT = curLd - 1
+      while contT >= 0 && ctx.loopIsSwitch[contT] == 1 { contT -= 1 }
+      if contT >= 0 {
+        emitAsBx(ctx, bytecode.OP_LOAD_SMI, c1, 4, ln)
+        emitABC(ctx, bytecode.OP_EQ_STRICT, eq1, kReg, c1, ln)
+        notContJ = emitJump(ctx, bytecode.OP_JMP_IF_FALSE, eq1, ln)
+        emitContinue(ctx, contT, ln)
+        patchJump(ctx, notContJ, curPc(ctx))
+      }
+    }
   }
 
   fn compileFunction(ctx: CompCtx, fid: int) {
@@ -2074,6 +2121,7 @@ impl {
       finKindReg: u32[](cap: 4),
       finValReg: u32[](cap: 4),
       finRetHead: u32[](cap: 4),
+      finLoopDepth: u32[](cap: 4),
       toolSynIds: u32[](cap: 8),
     }
 

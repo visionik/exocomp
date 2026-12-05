@@ -105,18 +105,24 @@ impl {
   }
 
   /// Convert UTC (year, month 0..11, day 1..31, hour, min, sec, ms) to epoch milliseconds.
-  pure fn utcToEpochMs(y: int, m: int, d: int, hh: int, mm: int, ss: int, ms: int): float {
-    days = 0
-    if y >= 1970 {
-      for yr in 1970..y { days += isLeapYear(yr) ? 366 : 365 }
-    } else {
-      yr = y
-      while yr < 1970 { days -= isLeapYear(yr) ? 366 : 365; yr += 1 }
-    }
-    for mo in 0..m { days += daysInMonth(y, mo) }
-    days += (d - 1)
+  pure fn utcToEpochMs(yIn: int, mIn: int, d: int, hh: int, mm: int, ss: int, ms: int): float {
+    // O(1) month normalization + Howard Hinnant civil-to-days (ZERO loops, DoS-proof!)
+    q = int(math.floor((mIn + 0.0) / 12.0))
+    y = yIn + q
+    m = mIn - q * 12 // 0..11
+    if y < -275760 || y > 275760 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    m1 = m + 1 // 1..12
+    yr = m1 <= 2 ? (y - 1) : y
+    era = yr >= 0 ? int(yr / 400) : int((yr - 399) / 400)
+    yoe = yr - era * 400
+    mp = m1 > 2 ? (m1 - 3) : (m1 + 9)
+    doy = int((153 * mp + 2) / 5) + 1 - 1
+    doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+    days = era * 146097 + doe - 719468 + (d - 1)
     totalSec: float = (days + 0.0) * 86400.0 + ((hh * 3600 + mm * 60 + ss) + 0.0)
-    return totalSec * 1000.0 + (ms + 0.0)
+    outMs: float = totalSec * 1000.0 + (ms + 0.0)
+    if outMs < -8640000000000000.0 || outMs > 8640000000000000.0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
+    return outMs
   }
 
   /// Parse ISO-8601 date string ("YYYY-MM-DD" or "YYYY-MM-DDTHH:mm:ss(.sss)?Z") -> epoch ms (or NaN).
@@ -142,9 +148,10 @@ impl {
     return utcToEpochMs(yr, mo - 1, dy, hh, mm, ss, ms)
   }
 
-  /// Decompose epoch ms into UTC fields [year, month(0..11), day(1..31), hh, mm, ss, ms].
+  /// Decompose epoch ms into UTC fields [year, month(0..11), day(1..31), hh, mm, ss, ms] in O(1) (ZERO loops!).
   pure fn epochMsToUtc(msF: float): i32[] {
     out = i32[7]
+    if msF != msF || msF < -8640000000000000.0 || msF > 8640000000000000.0 { return out }
     totalDays = int(math.floor(msF / 86400000.0))
     remMsF: float = msF - (totalDays + 0.0) * 86400000.0
     remMs = int(remMsF)
@@ -156,31 +163,19 @@ impl {
     mm = remMin % 60
     hh = int(remMin / 60)
 
-    yr = 1970
-    if totalDays >= 0 {
-      while true {
-        diy = isLeapYear(yr) ? 366 : 365
-        if totalDays < diy { break }
-        totalDays -= diy
-        yr += 1
-      }
-    } else {
-      while totalDays < 0 {
-        yr -= 1
-        diy = isLeapYear(yr) ? 366 : 365
-        totalDays += diy
-      }
-    }
-    mo = 0
-    while mo < 11 {
-      dim = daysInMonth(yr, mo)
-      if totalDays < dim { break }
-      totalDays -= dim
-      mo += 1
-    }
+    z2 = totalDays + 719468
+    era = z2 >= 0 ? int(z2 / 146097) : int((z2 - 146096) / 146097)
+    doe = z2 - era * 146097
+    yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+    yr = yoe + era * 400
+    doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+    mp = int((5 * doy + 2) / 153)
+    dy = doy - int((153 * mp + 2) / 5) + 1
+    mo1 = mp < 10 ? (mp + 3) : (mp - 9)
+    if mo1 <= 2 { yr += 1 }
     out[0] = yr
-    out[1] = mo
-    out[2] = totalDays + 1
+    out[1] = mo1 - 1
+    out[2] = dy
     out[3] = hh
     out[4] = mm
     out[5] = ss
@@ -197,7 +192,7 @@ impl {
   }
 
   pure fn formatIsoDate(msF: float): str {
-    if msF != msF || !val.isFiniteNum(f64.bitsHi(msF), f64.bitsLo(msF)) { return "Invalid Date" }
+    if msF != msF || !val.isFiniteNum(f64.bitsHi(msF), f64.bitsLo(msF)) || msF < -8640000000000000.0 || msF > 8640000000000000.0 { return "Invalid Date" }
     u = epochMsToUtc(msF)
     return padInt(u[0], 4) + "-" + padInt(u[1] + 1, 2) + "-" + padInt(u[2], 2) + "T" + padInt(u[3], 2) + ":" + padInt(u[4], 2) + ":" + padInt(u[5], 2) + "." + padInt(u[6], 3) + "Z"
   }
@@ -294,7 +289,9 @@ impl {
     if radix == 10 { return builtins.formatNum(f) }
     if radix < 2 || radix > 36 { return builtins.formatNum(f) }
     neg = f < 0.0
-    n = int(neg ? -f : f)
+    af: float = neg ? -f : f
+    if af > 9007199254740992.0 { return builtins.formatNum(f) }
+    n = int(af)
     if n == 0 { return "0" }
     digits = "0123456789abcdefghijklmnopqrstuvwxyz"
     buf = u8[](cap: 32)
@@ -320,6 +317,7 @@ impl {
     x: float = neg ? -f : f
     scale: float = 1.0
     for i in 0..d { scale = scale * 10.0 }
+    if x * scale > 4503599627370496.0 { return builtins.formatNum(f) }
     rounded = int(math.floor(x * scale + 0.5))
     intPart = int(rounded / int(scale))
     fracPart = rounded - intPart * int(scale)
@@ -637,9 +635,9 @@ impl {
     }
     a0H = argHi[argOff]; a0L = argLo[argOff]
     if a0H == val.HI_BUF {
-      bOff = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : 0
+      bOff = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToInt(a, argHi[argOff + 1], argLo[argOff + 1]) : 0
       totB = a.bufs.bufLen[a0L]
-      bLen = nArgs >= 3 ? int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2])) * eb : (totB - bOff)
+      bLen = nArgs >= 3 && !val.isUndefined(argHi[argOff + 2], argLo[argOff + 2]) ? builtins.valToInt(a, argHi[argOff + 2], argLo[argOff + 2]) * eb : (totB - bOff)
       if bOff < 0 || bLen < 0 || bOff + bLen > totB { return errRes(ERR_RANGE, "TypedArray range out of bounds", 1) }
       bs = a.bufs
       vid = bs.allocView(kind, a0L, bOff, bLen)
@@ -660,7 +658,24 @@ impl {
       a.bufs = bs
       return okRes(val.mkTagged(val.HI_VIEW, vid), n + 1)
     }
-    cnt = int(builtins.valToFloat(a, a0H, a0L))
+    if a0H == val.HI_OBJ {
+      lKh = a.internStr("length")
+      lv = a.getObjPropByKey(a0L, lKh)
+      n = builtins.valToInt(a, lv.hi, lv.lo)
+      if n < 0 { n = 0 }
+      if n > 1048576 || !a.chargeMem(n * eb + 16) { return errRes(ERR_RANGE, "Out of memory allocating TypedArray", 1) }
+      bs = a.bufs
+      bid = bs.allocBuf(n * eb)
+      vid = bs.allocView(kind, bid, 0, n * eb)
+      for i in 0..n {
+        ikh = a.internStr(builtins.formatNum(i + 0.0))
+        el = a.getObjPropByKey(a0L, ikh)
+        bs.taSet(vid, i, builtins.valToFloat(a, el.hi, el.lo))
+      }
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_VIEW, vid), n + 1)
+    }
+    cnt = builtins.valToInt(a, a0H, a0L)
     if cnt < 0 || cnt > 1048576 { return errRes(ERR_RANGE, "Invalid typed array length", 1) }
     if !a.chargeMem(cnt * eb + 16) { return errRes(ERR_RANGE, "Out of memory allocating TypedArray", 1) }
     bs = a.bufs
@@ -853,7 +868,7 @@ impl {
       if a0H == val.HI_OBJ {
         lKh = a.internStr("length")
         lv = a.getObjPropByKey(a0L, lKh)
-        ln = int(builtins.valToFloat(a, lv.hi, lv.lo))
+        ln = builtins.valToInt(a, lv.hi, lv.lo)
         if ln < 0 { ln = 0 }
         out = a.allocArr(ln)
         if out == arena.NULL_HANDLE { return errRes(ERR_RANGE, "Out of memory", 1) }
@@ -879,7 +894,7 @@ impl {
       return okRes(val.mkArr(out), 1)
     }
     if nfId == builtins.NF_ARR_FLAT {
-      depth = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 1
+      depth = nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 1
       out = a.allocArr(8)
       if thisHi == val.HI_ARR {
         // Iterative depth-limited flatten
@@ -917,7 +932,7 @@ impl {
     if nfId == builtins.NF_ARR_AT {
       if thisHi != val.HI_ARR { return okRes(val.mkUndefined(), 1) }
       n = a.arrLength(thisLo)
-      idx = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      idx = nArgs > 0 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       if idx < 0 { idx = n + idx }
       if idx < 0 || idx >= n { return okRes(val.mkUndefined(), 1) }
       return okRes(a.getArrElem(thisLo, idx), 1)
@@ -927,8 +942,8 @@ impl {
       n = a.arrLength(thisLo)
       vHi = nArgs > 0 ? argHi[argOff] : val.HI_PRIM
       vLo = nArgs > 0 ? argLo[argOff] : val.PRIM_UNDEFINED
-      st = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : 0
-      en = nArgs >= 3 ? int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2])) : n
+      st = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToInt(a, argHi[argOff + 1], argLo[argOff + 1]) : 0
+      en = nArgs >= 3 && !val.isUndefined(argHi[argOff + 2], argLo[argOff + 2]) ? builtins.valToInt(a, argHi[argOff + 2], argLo[argOff + 2]) : n
       if st < 0 { st = n + st; if st < 0 { st = 0 } }
       if en < 0 { en = n + en; if en < 0 { en = 0 } }
       if en > n { en = n }
@@ -938,10 +953,10 @@ impl {
     if nfId == builtins.NF_ARR_SPLICE {
       if thisHi != val.HI_ARR { return okRes(val.mkArr(a.allocArr(0)), 1) }
       n = a.arrLength(thisLo)
-      st = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      st = nArgs > 0 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       if st < 0 { st = n + st; if st < 0 { st = 0 } }
       if st > n { st = n }
-      delCnt = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : (n - st)
+      delCnt = nArgs >= 2 ? builtins.valToInt(a, argHi[argOff + 1], argLo[argOff + 1]) : (n - st)
       if delCnt < 0 { delCnt = 0 }
       if delCnt > n - st { delCnt = n - st }
       removed = a.allocArr(delCnt)
@@ -993,7 +1008,7 @@ impl {
     if nfId == builtins.NF_STR_FROM_CHAR_CODE {
       sb = str.builder(cap: nArgs + 4)
       for i in 0..nArgs {
-        cp = int(builtins.valToFloat(a, argHi[argOff + i], argLo[argOff + i])) & 65535
+        cp = val.toUint32(builtins.valToFloat(a, argHi[argOff + i], argLo[argOff + i])) & 65535
         if cp < 128 { sb.push.byte(cp) }
         else if cp < 2048 {
           sb.push.byte(192 | (cp >>> 6))
@@ -1009,7 +1024,7 @@ impl {
     }
     if nfId == builtins.NF_STR_PAD_START || nfId == builtins.NF_STR_PAD_END {
       s = builtins.valToStr(a, thisHi, thisLo)
-      tLen = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      tLen = nArgs > 0 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       if tLen <= s.len { sh = a.internStr(s); return okRes(val.mkStr(sh), 1) }
       pad = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1]) : " "
       if pad.len == 0 { sh = a.internStr(s); return okRes(val.mkStr(sh), 1) }
@@ -1024,7 +1039,7 @@ impl {
     }
     if nfId == builtins.NF_STR_AT {
       s = builtins.valToStr(a, thisHi, thisLo)
-      idx = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      idx = nArgs > 0 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       if idx < 0 { idx = s.len + idx }
       if idx < 0 || idx >= s.len { return okRes(val.mkUndefined(), 1) }
       sh = a.internStr(s.slice(idx, idx + 1))
@@ -1033,7 +1048,11 @@ impl {
     if nfId == builtins.NF_STR_LAST_INDEX_OF {
       s = builtins.valToStr(a, thisHi, thisLo)
       sub = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
-      maxStart = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : s.len
+      maxStart = s.len
+      if nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) {
+        msF: float = builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])
+        maxStart = msF != msF ? s.len : builtins.safeFloatToInt(msF)
+      }
       if maxStart > s.len - sub.len { maxStart = s.len - sub.len }
       found = -1
       i = maxStart
@@ -1382,7 +1401,7 @@ impl {
     // ArrayBuffer / TypedArrays / DataView / TextEncoder / TextDecoder
     // -------------------------------------------------------------------------
     if nfId == builtins.NF_AB_CTOR {
-      n = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      n = nArgs > 0 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       if n < 0 || n > 4194304 { return errRes(ERR_RANGE, "Invalid ArrayBuffer length", 1) }
       if !a.chargeMem(n + 16) { return errRes(ERR_RANGE, "Out of memory allocating ArrayBuffer", 1) }
       bs = a.bufs
@@ -1393,8 +1412,8 @@ impl {
     if nfId == builtins.NF_AB_SLICE {
       if thisHi != val.HI_BUF { return errRes(ERR_TYPE, "ArrayBuffer.slice called on non-ArrayBuffer", 1) }
       tot = a.bufs.bufLen[thisLo]
-      st = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
-      en = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : tot
+      st = nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
+      en = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToInt(a, argHi[argOff + 1], argLo[argOff + 1]) : tot
       if st < 0 { st = tot + st; if st < 0 { st = 0 } }
       if en < 0 { en = tot + en; if en < 0 { en = 0 } }
       if st > tot { st = tot }
@@ -1421,8 +1440,8 @@ impl {
       vk = a.bufs.viewKind[thisLo]
       eb = typed_array.elemBytes(vk)
       n = a.bufs.viewElemLen[thisLo]
-      st = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
-      en = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : n
+      st = nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
+      en = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToInt(a, argHi[argOff + 1], argLo[argOff + 1]) : n
       if st < 0 { st = n + st; if st < 0 { st = 0 } }
       if en < 0 { en = n + en; if en < 0 { en = 0 } }
       if st > n { st = n }
@@ -1444,8 +1463,24 @@ impl {
     }
     if nfId == builtins.NF_TA_SET {
       if thisHi != val.HI_VIEW || nArgs < 1 { return okRes(val.mkUndefined(), 1) }
-      off = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : 0
-      srcArr = iterableToArray(a, argHi[argOff], argLo[argOff])
+      off = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToInt(a, argHi[argOff + 1], argLo[argOff + 1]) : 0
+      srcH = argHi[argOff]; srcL = argLo[argOff]
+      if srcH == val.HI_OBJ {
+        lKh = a.internStr("length")
+        lv = a.getObjPropByKey(srcL, lKh)
+        n = builtins.valToInt(a, lv.hi, lv.lo)
+        if n < 0 { n = 0 }
+        if off < 0 || off + n > a.bufs.viewElemLen[thisLo] { return errRes(ERR_RANGE, "TypedArray.set offset out of bounds", 1) }
+        bs = a.bufs
+        for i in 0..n {
+          ikh = a.internStr(builtins.formatNum(i + 0.0))
+          el = a.getObjPropByKey(srcL, ikh)
+          bs.taSet(thisLo, off + i, builtins.valToFloat(a, el.hi, el.lo))
+        }
+        a.bufs = bs
+        return okRes(val.mkUndefined(), n + 1)
+      }
+      srcArr = iterableToArray(a, srcH, srcL)
       n = a.arrLength(srcArr)
       if off < 0 || off + n > a.bufs.viewElemLen[thisLo] { return errRes(ERR_RANGE, "TypedArray.set offset out of bounds", 1) }
       bs = a.bufs
@@ -1462,11 +1497,11 @@ impl {
       fv = nArgs >= 1 ? builtins.valToFloat(a, argHi[argOff], argLo[argOff]) : 0.0
       st = 0
       if nArgs >= 2 && !(argHi[argOff + 1] == val.HI_PRIM && argLo[argOff + 1] == val.LO_UNDEFINED) {
-        st = int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1]))
+        st = builtins.valToInt(a, argHi[argOff + 1], argLo[argOff + 1])
       }
       en = len
       if nArgs >= 3 && !(argHi[argOff + 2] == val.HI_PRIM && argLo[argOff + 2] == val.LO_UNDEFINED) {
-        en = int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2]))
+        en = builtins.valToInt(a, argHi[argOff + 2], argLo[argOff + 2])
       }
       if st < 0 { st = len + st }
       if st < 0 { st = 0 }
@@ -1486,8 +1521,8 @@ impl {
       if nArgs < 1 || argHi[argOff] != val.HI_BUF { return errRes(ERR_TYPE, "First argument to DataView must be an ArrayBuffer", 1) }
       bid = argLo[argOff]
       tot = a.bufs.bufLen[bid]
-      bOff = nArgs >= 2 ? int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])) : 0
-      bLen = nArgs >= 3 ? int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2])) : (tot - bOff)
+      bOff = nArgs >= 2 && !val.isUndefined(argHi[argOff + 1], argLo[argOff + 1]) ? builtins.valToInt(a, argHi[argOff + 1], argLo[argOff + 1]) : 0
+      bLen = nArgs >= 3 && !val.isUndefined(argHi[argOff + 2], argLo[argOff + 2]) ? builtins.valToInt(a, argHi[argOff + 2], argLo[argOff + 2]) : (tot - bOff)
       if bOff < 0 || bLen < 0 || bOff + bLen > tot { return errRes(ERR_RANGE, "DataView range out of bounds", 1) }
       bs = a.bufs
       vid = bs.allocView(typed_array.KIND_DATAVIEW, bid, bOff, bLen)
@@ -1496,7 +1531,7 @@ impl {
     }
     if nfId >= builtins.NF_DV_GET_U8 && nfId <= builtins.NF_DV_GET_F64 {
       if thisHi != val.HI_VIEW { return errRes(ERR_TYPE, "DataView getter called on non-DataView", 1) }
-      off = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      off = nArgs > 0 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       le = nArgs >= 2 && builtins.valToBool(a, argHi[argOff + 1], argLo[argOff + 1])
       if nfId == builtins.NF_DV_GET_U8 { return okRes(a.bufs.dvGetUint8(thisLo, off), 1) }
       if nfId == builtins.NF_DV_GET_I8 { return okRes(a.bufs.dvGetInt8(thisLo, off), 1) }
@@ -1509,13 +1544,13 @@ impl {
     }
     if nfId >= builtins.NF_DV_SET_U8 && nfId <= builtins.NF_DV_SET_F64 {
       if thisHi != val.HI_VIEW { return errRes(ERR_TYPE, "DataView setter called on non-DataView", 1) }
-      off = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      off = nArgs > 0 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       fv: float = nArgs >= 2 ? builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1]) : 0.0
       le = nArgs >= 3 && builtins.valToBool(a, argHi[argOff + 2], argLo[argOff + 2])
       bs = a.bufs
-      if nfId == builtins.NF_DV_SET_U8 { bs.dvSetUint8(thisLo, off, int(fv)) }
-      else if nfId == builtins.NF_DV_SET_I8 { bs.dvSetUint8(thisLo, off, int(fv)) }
-      else if nfId == builtins.NF_DV_SET_U16 || nfId == builtins.NF_DV_SET_I16 { bs.dvSetUint16(thisLo, off, int(fv), le) }
+      if nfId == builtins.NF_DV_SET_U8 { bs.dvSetUint8(thisLo, off, val.toInt32(fv)) }
+      else if nfId == builtins.NF_DV_SET_I8 { bs.dvSetUint8(thisLo, off, val.toInt32(fv)) }
+      else if nfId == builtins.NF_DV_SET_U16 || nfId == builtins.NF_DV_SET_I16 { bs.dvSetUint16(thisLo, off, val.toInt32(fv), le) }
       else if nfId == builtins.NF_DV_SET_U32 || nfId == builtins.NF_DV_SET_I32 { bs.dvSetUint32(thisLo, off, val.toUint32(fv), le) }
       else if nfId == builtins.NF_DV_SET_F32 { bs.dvSetFloat32(thisLo, off, fv, le) }
       else { bs.dvSetFloat64(thisLo, off, fv, le) }
@@ -1728,14 +1763,23 @@ impl {
           msF = builtins.valToFloat(a, argHi[argOff], argLo[argOff])
         }
       } else if nArgs >= 2 {
-        y = int(builtins.valToFloat(a, argHi[argOff], argLo[argOff]))
-        m = int(builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1]))
-        d = nArgs >= 3 ? int(builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2])) : 1
-        hh = nArgs >= 4 ? int(builtins.valToFloat(a, argHi[argOff + 3], argLo[argOff + 3])) : 0
-        mm = nArgs >= 5 ? int(builtins.valToFloat(a, argHi[argOff + 4], argLo[argOff + 4])) : 0
-        ss = nArgs >= 6 ? int(builtins.valToFloat(a, argHi[argOff + 5], argLo[argOff + 5])) : 0
-        ms = nArgs >= 7 ? int(builtins.valToFloat(a, argHi[argOff + 6], argLo[argOff + 6])) : 0
-        msF = utcToEpochMs(y, m, d, hh, mm, ss, ms)
+        yF: float = builtins.valToFloat(a, argHi[argOff], argLo[argOff])
+        mF: float = builtins.valToFloat(a, argHi[argOff + 1], argLo[argOff + 1])
+        dF: float = nArgs >= 3 ? builtins.valToFloat(a, argHi[argOff + 2], argLo[argOff + 2]) : 1.0
+        hhF: float = nArgs >= 4 ? builtins.valToFloat(a, argHi[argOff + 3], argLo[argOff + 3]) : 0.0
+        mmF: float = nArgs >= 5 ? builtins.valToFloat(a, argHi[argOff + 4], argLo[argOff + 4]) : 0.0
+        ssF: float = nArgs >= 6 ? builtins.valToFloat(a, argHi[argOff + 5], argLo[argOff + 5]) : 0.0
+        msInF: float = nArgs >= 7 ? builtins.valToFloat(a, argHi[argOff + 6], argLo[argOff + 6]) : 0.0
+        if !val.isFiniteNum(f64.bitsHi(yF), f64.bitsLo(yF)) || !val.isFiniteNum(f64.bitsHi(mF), f64.bitsLo(mF)) || !val.isFiniteNum(f64.bitsHi(dF), f64.bitsLo(dF)) || !val.isFiniteNum(f64.bitsHi(hhF), f64.bitsLo(hhF)) || !val.isFiniteNum(f64.bitsHi(mmF), f64.bitsLo(mmF)) || !val.isFiniteNum(f64.bitsHi(ssF), f64.bitsLo(ssF)) || !val.isFiniteNum(f64.bitsHi(msInF), f64.bitsLo(msInF)) || yF < -1000000.0 || yF > 1000000.0 || mF < -1000000000.0 || mF > 1000000000.0 || dF < -1000000000.0 || dF > 1000000000.0 || hhF < -1000000000.0 || hhF > 1000000000.0 || mmF < -1000000000.0 || mmF > 1000000000.0 || ssF < -1000000000.0 || ssF > 1000000000.0 || msInF < -10000000000000000.0 || msInF > 10000000000000000.0 {
+          msF = f64.fromHalves(0, val.CANON_NAN_HI)
+        } else {
+          y = builtins.safeFloatToInt(yF)
+          if y >= 0 && y <= 99 { y += 1900 }
+          msF = utcToEpochMs(y, builtins.safeFloatToInt(mF), builtins.safeFloatToInt(dF), builtins.safeFloatToInt(hhF), builtins.safeFloatToInt(mmF), builtins.safeFloatToInt(ssF), builtins.safeFloatToInt(msInF))
+        }
+      }
+      if msF != msF || msF < -8640000000000000.0 || msF > 8640000000000000.0 {
+        msF = f64.fromHalves(0, val.CANON_NAN_HI)
       }
       did = a.allocDate(f64.bitsHi(msF), f64.bitsLo(msF))
       return okRes(val.mkTagged(val.HI_DATE, did), 1)
@@ -1765,13 +1809,13 @@ impl {
     // -------------------------------------------------------------------------
     if (nfId == builtins.NF_NUM_TO_FIXED) {
       f: float = builtins.valToFloat(a, thisHi, thisLo)
-      d = nArgs > 0 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      d = nArgs > 0 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       sh = a.internStr(formatNumFixed(f, d))
       return okRes(val.mkStr(sh), 1)
     }
     if (nfId == builtins.NF_NUM_TO_STRING) {
       f: float = builtins.valToFloat(a, thisHi, thisLo)
-      rad = nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 10
+      rad = nArgs > 0 && !val.isUndefined(argHi[argOff], argLo[argOff]) ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 10
       sh = a.internStr(formatNumRadix(f, rad))
       return okRes(val.mkStr(sh), 1)
     }
@@ -2110,7 +2154,7 @@ impl {
       if thisHi != val.HI_GEN || thisLo >= a.frameCount {
         return errRes(ERR_TYPE, "Iterator.prototype.take called on non-iterator", 1)
       }
-      nTake = nArgs >= 1 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      nTake = nArgs >= 1 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       if nTake < 0 { return errRes(ERR_RANGE, "Iterator.prototype.take limit must be non-negative", 1) }
       curT = a.frameTakeLeft[thisLo]
       if curT < 0 || nTake < curT { a.frameTakeLeft[thisLo] = nTake }
@@ -2120,7 +2164,7 @@ impl {
       if thisHi != val.HI_GEN || thisLo >= a.frameCount {
         return errRes(ERR_TYPE, "Iterator.prototype.drop called on non-iterator", 1)
       }
-      nDrop = nArgs >= 1 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      nDrop = nArgs >= 1 ? builtins.valToInt(a, argHi[argOff], argLo[argOff]) : 0
       if nDrop < 0 { return errRes(ERR_RANGE, "Iterator.prototype.drop limit must be non-negative", 1) }
       a.frameDropLeft[thisLo] = a.frameDropLeft[thisLo] + nDrop
       return okRes(val.mkTagged(val.HI_GEN, thisLo), 1)

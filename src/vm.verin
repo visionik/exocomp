@@ -430,6 +430,65 @@ impl {
     }
   }
 
+  /// Parse canonical ECMA-262 array index ("0".."4294967294", no leading zeros); returns -1 if not an array index.
+  pure fn parseArrIdxKey(a: arena.Arena, kh: int): int {
+    r = val.isRomHandle(kh)
+    ln = r ? a.romStrLen[val.handleIndex(kh)] : a.strLen[kh]
+    if ln == 0 || ln > 10 { return -1 }
+    off = r ? a.romStrOff[val.handleIndex(kh)] : a.strOff[kh]
+    b0 = r ? a.romStrBytes[off] : a.strBytes[off]
+    if b0 == 48 { return ln == 1 ? 0 : -1 }
+    if b0 < 49 || b0 > 57 { return -1 }
+    acc = b0 - 48
+    for i in 1..ln {
+      bi = r ? a.romStrBytes[off + i] : a.strBytes[off + i]
+      if bi < 48 || bi > 57 { return -1 }
+      acc = acc * 10 + (bi - 48)
+    }
+    return acc <= 4294967294 ? acc : -1
+  }
+
+  /// Fill `order[0..cnt]` with slot indices in ECMA-262 OrdinaryOwnPropertyKeys order:
+  /// array indices (0..2^32-2) ascending first, then string keys in insertion order.
+  pure fn sortOwnKeyIndices(a: arena.Arena, ks: u32[], cnt: int, order: u32[]) {
+    idxCount = 0
+    for i in 0..cnt {
+      if parseArrIdxKey(a, ks[i]) >= 0 { idxCount += 1 }
+    }
+    if idxCount == 0 {
+      for i in 0..cnt { order[i] = i }
+      return
+    }
+    idxSlots = u32[idxCount]
+    idxVals = i64[idxCount]
+    ni = 0
+    for i in 0..cnt {
+      iv = parseArrIdxKey(a, ks[i])
+      if iv >= 0 {
+        idxSlots[ni] = i
+        idxVals[ni] = iv
+        ni += 1
+      }
+    }
+    // Insertion sort ascending on array-index values (typically small)
+    for i in 1..idxCount {
+      kv = idxVals[i]; ks0 = idxSlots[i]
+      j = i - 1
+      while j >= 0 && idxVals[j] > kv {
+        idxVals[j + 1] = idxVals[j]
+        idxSlots[j + 1] = idxSlots[j]
+        j -= 1
+      }
+      idxVals[j + 1] = kv
+      idxSlots[j + 1] = ks0
+    }
+    pos = 0
+    for i in 0..idxCount { order[pos] = idxSlots[i]; pos += 1 }
+    for i in 0..cnt {
+      if parseArrIdxKey(a, ks[i]) < 0 { order[pos] = i; pos += 1 }
+    }
+  }
+
   /// Outlined Phase 1 synchronous native built-ins (keeps `vm.execute` hot loop compact for L1i cache & fast LLVM compile).
   fn execPhase1Builtin(
     var a: arena.Arena,
@@ -489,14 +548,17 @@ impl {
           if cnt > 0 {
             ks = u32[cnt]
             a.shapes.collectKeys(sh, ks)
+            order = u32[cnt]
+            sortOwnKeyIndices(a, ks, cnt, order)
             sOff = a.objSlotsOff[oh2]
             for i in 0..cnt {
-              if nfId == 20 { a.arrPush(outA, val.HI_STR, ks[i]) }
-              else if nfId == 21 { a.arrPush(outA, a.slotHi[sOff + i], a.slotLo[sOff + i]) }
+              oi = order[i]
+              if nfId == 20 { a.arrPush(outA, val.HI_STR, ks[oi]) }
+              else if nfId == 21 { a.arrPush(outA, a.slotHi[sOff + oi], a.slotLo[sOff + oi]) }
               else {
                 pair = a.allocArr(2)
-                a.arrPush(pair, val.HI_STR, ks[i])
-                a.arrPush(pair, a.slotHi[sOff + i], a.slotLo[sOff + i])
+                a.arrPush(pair, val.HI_STR, ks[oi])
+                a.arrPush(pair, a.slotHi[sOff + oi], a.slotLo[sOff + oi])
                 a.arrPush(outA, val.HI_ARR, pair)
               }
             }
@@ -639,8 +701,8 @@ impl {
       35 => {
         if thisHi == val.HI_ARR {
           n = a.arrLength(thisLo)
-          st = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
-          en = argc >= 2 && !val.isUndefined(regsHi[argStart + 1], regsLo[argStart + 1]) ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : n
+          st = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? builtins.valToInt(a, regsHi[argStart], regsLo[argStart]) : 0
+          en = argc >= 2 && !val.isUndefined(regsHi[argStart + 1], regsLo[argStart + 1]) ? builtins.valToInt(a, regsHi[argStart + 1], regsLo[argStart + 1]) : n
           if st < 0 { st = n + st; if st < 0 { st = 0 } }
           if st > n { st = n }
           if en < 0 { en = n + en; if en < 0 { en = 0 } }
@@ -677,21 +739,44 @@ impl {
           }
           n = a.arrLength(thisLo)
           off = a.arrOff[thisLo]
+          if n > 1 && sep.len > 0 && (n - 1) * sep.len > a.maxMemoryBytes {
+            return stdlib_dispatch.StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: 0, errKind: stdlib_dispatch.ERR_RANGE, errMsg: "Invalid string length" }
+          }
           sb = str.builder(cap: n * 8 + 32)
+          outLen = 0
           for i in 0..n {
-            if i > 0 { sb.push(sep) }
+            if i > 0 {
+              outLen += sep.len
+              if outLen > a.maxMemoryBytes {
+                return stdlib_dispatch.StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: 0, errKind: stdlib_dispatch.ERR_RANGE, errMsg: "Invalid string length" }
+              }
+              sb.push(sep)
+            }
             eh = a.arrElemHi[off + i]; el = a.arrElemLo[off + i]
             if eh == val.HI_STR && !a.isRopeStr(el) {
               if val.isRomHandle(el) {
                 ri = val.handleIndex(el)
                 ro = a.romStrOff[ri]; rl = a.romStrLen[ri]
+                outLen += rl
+                if outLen > a.maxMemoryBytes {
+                  return stdlib_dispatch.StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: 0, errKind: stdlib_dispatch.ERR_RANGE, errMsg: "Invalid string length" }
+                }
                 for j in 0..rl { sb.push.byte(a.romStrBytes[ro + j]) }
               } else {
                 so = a.strOff[el]; sl = a.strLen[el]
+                outLen += sl
+                if outLen > a.maxMemoryBytes {
+                  return stdlib_dispatch.StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: 0, errKind: stdlib_dispatch.ERR_RANGE, errMsg: "Invalid string length" }
+                }
                 for j in 0..sl { sb.push.byte(a.strBytes[so + j]) }
               }
             } else if !val.isNullish(eh, el) {
-              sb.push(builtins.valToStr(a, eh, el))
+              sv = builtins.valToStr(a, eh, el)
+              outLen += sv.len
+              if outLen > a.maxMemoryBytes {
+                return stdlib_dispatch.StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: 0, errKind: stdlib_dispatch.ERR_RANGE, errMsg: "Invalid string length" }
+              }
+              sb.push(sv)
             }
           }
           resV = val.mkStr(a.allocLongStr(sb.str()))
@@ -703,7 +788,7 @@ impl {
           n = isTaView ? a.bufs.viewElemLen[thisLo] : a.arrLength(thisLo)
           sh = argc >= 1 ? regsHi[argStart] : val.HI_PRIM
           sl = argc >= 1 ? regsLo[argStart] : val.PRIM_UNDEFINED
-          fromI = argc >= 2 ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : 0
+          fromI = argc >= 2 ? builtins.valToInt(a, regsHi[argStart + 1], regsLo[argStart + 1]) : 0
           if fromI < 0 { fromI = n + fromI; if fromI < 0 { fromI = 0 } }
           foundIdx = -1
           for i in fromI..n {
@@ -731,19 +816,19 @@ impl {
       }
       50 => {
         s = builtins.valToStr(a, thisHi, thisLo)
-        idx = argc >= 1 ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+        idx = argc >= 1 ? builtins.valToInt(a, regsHi[argStart], regsLo[argStart]) : 0
         resV = val.mkStr(a.internStr(idx >= 0 && idx < s.len ? s.slice(idx, idx + 1) : ""))
       }
       51 => {
         s = builtins.valToStr(a, thisHi, thisLo)
-        idx = argc >= 1 ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
+        idx = argc >= 1 ? builtins.valToInt(a, regsHi[argStart], regsLo[argStart]) : 0
         resV = idx >= 0 && idx < s.len ? val.mkSmi(s.byte(idx)) : val.mkNan()
       }
       52 => {
         s = builtins.valToStr(a, thisHi, thisLo)
         n = s.len
-        st = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
-        en = argc >= 2 && !val.isUndefined(regsHi[argStart + 1], regsLo[argStart + 1]) ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : n
+        st = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? builtins.valToInt(a, regsHi[argStart], regsLo[argStart]) : 0
+        en = argc >= 2 && !val.isUndefined(regsHi[argStart + 1], regsLo[argStart + 1]) ? builtins.valToInt(a, regsHi[argStart + 1], regsLo[argStart + 1]) : n
         if st < 0 { st = n + st; if st < 0 { st = 0 } }
         if st > n { st = n }
         if en < 0 { en = n + en; if en < 0 { en = 0 } }
@@ -753,8 +838,8 @@ impl {
       53 => {
         s = builtins.valToStr(a, thisHi, thisLo)
         n = s.len
-        st = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
-        en = argc >= 2 && !val.isUndefined(regsHi[argStart + 1], regsLo[argStart + 1]) ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : n
+        st = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? builtins.valToInt(a, regsHi[argStart], regsLo[argStart]) : 0
+        en = argc >= 2 && !val.isUndefined(regsHi[argStart + 1], regsLo[argStart + 1]) ? builtins.valToInt(a, regsHi[argStart + 1], regsLo[argStart + 1]) : n
         if st < 0 { st = 0 }; if st > n { st = n }
         if en < 0 { en = 0 }; if en > n { en = n }
         if st > en { tmp = st; st = en; en = tmp }
@@ -763,7 +848,7 @@ impl {
       54, 55 => {
         s = builtins.valToStr(a, thisHi, thisLo)
         sub = argc >= 1 ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : "undefined"
-        fromI = argc >= 2 ? int(builtins.valToFloat(a, regsHi[argStart + 1], regsLo[argStart + 1])) : 0
+        fromI = argc >= 2 ? builtins.valToInt(a, regsHi[argStart + 1], regsLo[argStart + 1]) : 0
         if fromI < 0 { fromI = 0 }
         idx = -1
         if fromI <= s.len {
@@ -837,13 +922,17 @@ impl {
       61 => { resV = val.mkStr(a.internStr(builtins.valToStr(a, thisHi, thisLo).lower())) }
       62 => {
         s = builtins.valToStr(a, thisHi, thisLo)
-        cnt = argc >= 1 ? int(builtins.valToFloat(a, regsHi[argStart], regsLo[argStart])) : 0
-        if cnt < 0 {
+        cntF: float = argc >= 1 ? builtins.valToFloat(a, regsHi[argStart], regsLo[argStart]) : 0.0
+        if cntF < 0.0 || !val.isFiniteNum(f64.bitsHi(cntF), f64.bitsLo(cntF)) {
           return stdlib_dispatch.StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: 0, errKind: stdlib_dispatch.ERR_RANGE, errMsg: "Invalid count value" }
+        }
+        cnt = cntF != cntF ? 0 : int(cntF)
+        if s.len > 0 && cnt * s.len > a.maxMemoryBytes {
+          return stdlib_dispatch.StdResult { hi: val.HI_PRIM, lo: val.PRIM_UNDEFINED, stepsUsed: 0, errKind: stdlib_dispatch.ERR_RANGE, errMsg: "Invalid string length" }
         }
         sb = str.builder(cap: s.len * cnt)
         for i in 0..cnt { sb.push(s) }
-        resV = val.mkStr(a.internStr(sb.str()))
+        resV = val.mkStr(a.allocLongStr(sb.str()))
       }
       70 => {
         if argc == 0 || val.isUndefined(regsHi[argStart], regsLo[argStart]) || val.isFn(regsHi[argStart]) {
@@ -986,7 +1075,9 @@ impl {
         if cnt > 0 {
           ks = u32[cnt]
           a.shapes.collectKeys(oSh, ks)
-          for i in 0..cnt { a.arrPush(items, val.HI_STR, ks[i]) }
+          order = u32[cnt]
+          sortOwnKeyIndices(a, ks, cnt, order)
+          for i in 0..cnt { a.arrPush(items, val.HI_STR, ks[order[i]]) }
         }
         cur = a.objProto[cur]
       }
@@ -1029,18 +1120,37 @@ impl {
         }
       }
     } else if bx == ir.HELPER_SPREAD_OBJ {
-      if regsHi[base + ra] == val.HI_OBJ && regsHi[base + ra + 1] == val.HI_OBJ {
-        srcO = regsLo[base + ra + 1]
-        if !val.isRomHandle(srcO) && srcO < builtins.NS_BASE {
-          sh = a.objShape[srcO]
-          cnt = a.shapes.getPropCount(sh)
-          if cnt > 0 {
-            ks = u32[cnt]
-            a.shapes.collectKeys(sh, ks)
-            sOff = a.objSlotsOff[srcO]
-            for i in 0..cnt {
-              a.setObjProp(regsLo[base + ra], ks[i], a.slotHi[sOff + i], a.slotLo[sOff + i])
+      if regsHi[base + ra] == val.HI_OBJ {
+        srcH = regsHi[base + ra + 1]; srcL = regsLo[base + ra + 1]
+        if srcH == val.HI_OBJ {
+          if !val.isRomHandle(srcL) && srcL < builtins.NS_BASE {
+            sh = a.objShape[srcL]
+            cnt = a.shapes.getPropCount(sh)
+            if cnt > 0 {
+              ks = u32[cnt]
+              a.shapes.collectKeys(sh, ks)
+              order = u32[cnt]
+              sortOwnKeyIndices(a, ks, cnt, order)
+              sOff = a.objSlotsOff[srcL]
+              for i in 0..cnt {
+                oi = order[i]
+                a.setObjProp(regsLo[base + ra], ks[oi], a.slotHi[sOff + oi], a.slotLo[sOff + oi])
+              }
             }
+          }
+        } else if srcH == val.HI_STR {
+          s = a.strToVerin(srcL)
+          for i in 0..s.len {
+            kh = a.internStr(builtins.formatNum(i + 0.0))
+            vh = a.internStr(s.slice(i, i + 1))
+            a.setObjProp(regsLo[base + ra], kh, val.HI_STR, vh)
+          }
+        } else if srcH == val.HI_ARR {
+          al = a.arrLength(srcL)
+          for i in 0..al {
+            kh = a.internStr(builtins.formatNum(i + 0.0))
+            el = a.getArrElem(srcL, i)
+            a.setObjProp(regsLo[base + ra], kh, el.hi, el.lo)
           }
         }
       }
@@ -1234,7 +1344,7 @@ impl {
   fn execHasPropObj(var a: arena.Arena, oh: int, ol: int, kh: int, kl: int): bool {
     if oh == val.HI_ARR {
       if val.isNum(kh) {
-        idx = int(val.toFloat(kh, kl))
+        idx = builtins.tryArrIndex(kh, kl)
         return idx >= 0 && idx < a.arrLength(ol)
       }
       if kh == val.HI_STR && a.strToVerin(kl) == "length" { return true }
@@ -1674,7 +1784,7 @@ impl {
         lKh0 = a.internStr("length")
         if a.shapes.getPropCount(a.objShape[a0L]) == 1 && a.hasOwnProp(a0L, lKh0) {
           lv0 = a.getObjPropByKey(a0L, lKh0)
-          ln0 = int(builtins.valToFloat(a, lv0.hi, lv0.lo))
+          ln0 = builtins.valToInt(a, lv0.hi, lv0.lo)
           if ln0 < 0 { ln0 = 0 }
           if ln0 == 0 {
             regsHi[retReg] = val.HI_ARR; regsLo[retReg] = a.allocArr(0)
@@ -1782,7 +1892,7 @@ impl {
       } else if a0H == val.HI_OBJ {
         lKh = a.internStr("length")
         lv = a.getObjPropByKey(a0L, lKh)
-        ln = int(builtins.valToFloat(a, lv.hi, lv.lo))
+        ln = builtins.valToInt(a, lv.hi, lv.lo)
         if ln < 0 { ln = 0 }
         srcArrH = a.allocArr(ln)
         if srcArrH == arena.NULL_HANDLE { return -1 }
@@ -2231,7 +2341,12 @@ impl {
       if tH == val.HI_OBJ || tH == val.HI_ERROR {
         pv = a.getObjPropByKey(tL, ks); regsHi[retReg] = pv.hi; regsLo[retReg] = pv.lo
       } else if tH == val.HI_ARR && val.isNum(regsHi[argStart + 1]) {
-        ev = a.getArrElem(tL, int(val.toFloat(regsHi[argStart + 1], regsLo[argStart + 1]))); regsHi[retReg] = ev.hi; regsLo[retReg] = ev.lo
+        idxR = builtins.tryArrIndex(regsHi[argStart + 1], regsLo[argStart + 1])
+        if idxR >= 0 {
+          ev = a.getArrElem(tL, idxR); regsHi[retReg] = ev.hi; regsLo[retReg] = ev.lo
+        } else {
+          regsHi[retReg] = val.HI_PRIM; regsLo[retReg] = val.PRIM_UNDEFINED
+        }
       } else {
         regsHi[retReg] = val.HI_PRIM; regsLo[retReg] = val.PRIM_UNDEFINED
       }
@@ -2261,7 +2376,8 @@ impl {
       if tH == val.HI_OBJ && a.strToVerin(ks) != "__proto__" {
         okSet = a.setObjProp(tL, ks, vH, vL) == arena.OK
       } else if tH == val.HI_ARR && val.isNum(regsHi[argStart + 1]) {
-        okSet = a.setArrElem(tL, int(val.toFloat(regsHi[argStart + 1], regsLo[argStart + 1])), vH, vL) == arena.OK
+        idxS = builtins.tryArrIndex(regsHi[argStart + 1], regsLo[argStart + 1])
+        okSet = idxS >= 0 && a.setArrElem(tL, idxS, vH, vL) == arena.OK
       }
       regsHi[retReg] = val.HI_PRIM; regsLo[retReg] = okSet ? val.PRIM_TRUE : val.PRIM_FALSE
       return -1
@@ -2412,7 +2528,7 @@ impl {
       if el.hi == val.HI_OBJ {
         idV = a.getObjPropByKey(el.lo, idKh)
         if val.isNum(idV.hi) {
-          cid = int(val.toFloat(idV.hi, idV.lo))
+          cid = builtins.tryArrIndex(idV.hi, idV.lo)
           if cid >= 0 && cid < a.toolCount && a.toolResolved[cid] == 0 {
             a.toolResolved[cid] = 1
             pid = a.toolPromId[cid]
@@ -2654,7 +2770,7 @@ impl {
             if el.hi == val.HI_OBJ {
               idV = a.getObjPropByKey(el.lo, preIdKh)
               if val.isNum(idV.hi) {
-                cid = int(val.toFloat(idV.hi, idV.lo))
+                cid = builtins.tryArrIndex(idV.hi, idV.lo)
                 if cid >= 0 && cid < 65536 && cid > maxCid { maxCid = cid }
               }
             }
@@ -2667,7 +2783,7 @@ impl {
               if el.hi == val.HI_OBJ {
                 idV = a.getObjPropByKey(el.lo, preIdKh)
                 if val.isNum(idV.hi) {
-                  cid = int(val.toFloat(idV.hi, idV.lo))
+                  cid = builtins.tryArrIndex(idV.hi, idV.lo)
                   if cid >= 0 && cid <= maxCid { preToolMap[cid] = pi }
                 }
               }
@@ -4008,7 +4124,7 @@ impl {
           if proxyHandled {
             // Done
           } else if oh == val.HI_REGEX && a.strToVerin(kh) == "lastIndex" {
-            a.reLastIndex[ol] = int(builtins.valToFloat(a, vh, vl))
+            a.reLastIndex[ol] = builtins.valToInt(a, vh, vl)
           } else if oh == val.HI_CLOSURE && ol < a.closCount {
             cpEnc = a.closPropsObj[ol]
             cpObj = arena.NULL_HANDLE
@@ -4028,7 +4144,7 @@ impl {
             }
           } else if oh == val.HI_ARR {
             if val.isRomHandle(kh) && val.handleIndex(kh) == arena.ROM_STR_LENGTH {
-              newLen = int(builtins.valToFloat(a, vh, vl))
+              newLen = builtins.valToInt(a, vh, vl)
               if newLen >= 0 && newLen < a.arrLen[ol] { a.arrLen[ol] = newLen }
             } else {
               apEnc = ol < a.arrPropsObj.len ? a.arrPropsObj[ol] : 0
@@ -4120,9 +4236,8 @@ impl {
                 regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
               }
             } else if val.isNum(kh) {
-              f = val.toFloat(kh, kl)
-              iv = int(f)
-              if iv + 0.0 == f && iv >= 0 {
+              iv = builtins.tryArrIndex(kh, kl)
+              if iv >= 0 {
                 ev = a.getArrElem(ol, iv)
                 regsHi[base + ra] = ev.hi; regsLo[base + ra] = ev.lo
               } else {
@@ -4139,12 +4254,16 @@ impl {
               }
             }
           } else if oh == val.HI_VIEW && a.bufs.viewKind[ol] != typed_array.KIND_DATAVIEW && val.isNum(kh) {
-            idx = int(val.toFloat(kh, kl))
-            ev = a.bufs.taGet(ol, idx)
-            regsHi[base + ra] = ev.hi; regsLo[base + ra] = ev.lo
+            idx = builtins.tryArrIndex(kh, kl)
+            if idx >= 0 {
+              ev = a.bufs.taGet(ol, idx)
+              regsHi[base + ra] = ev.hi; regsLo[base + ra] = ev.lo
+            } else {
+              regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+            }
           } else if oh == val.HI_STR {
             if val.isNum(kh) {
-              idx = int(val.toFloat(kh, kl))
+              idx = builtins.tryArrIndex(kh, kl)
               if idx >= 0 && idx < a.strLength(ol) {
                 oneB = u8[1]
                 oneB[0] = a.strByteAt(ol, idx)
@@ -4227,17 +4346,21 @@ impl {
           if proxyHandled {
             // Done
           } else if oh == val.HI_ARR && val.isNum(kh) {
-            idx = int(val.toFloat(kh, kl))
-            rcSet = a.setArrElem(ol, idx, vh, vl)
-            if rcSet == arena.ERR_ROM_IMMUTABLE || rcSet == arena.ERR_FROZEN {
-              err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot assign to frozen array")
-              throwHi = err.hi; throwLo = err.lo; throwing = true
+            idx = builtins.tryArrIndex(kh, kl)
+            if idx >= 0 {
+              rcSet = a.setArrElem(ol, idx, vh, vl)
+              if rcSet == arena.ERR_ROM_IMMUTABLE || rcSet == arena.ERR_FROZEN {
+                err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot assign to frozen array")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+              }
             }
           } else if oh == val.HI_VIEW && a.bufs.viewKind[ol] != typed_array.KIND_DATAVIEW && val.isNum(kh) {
-            idx = int(val.toFloat(kh, kl))
-            bs = a.bufs
-            bs.taSet(ol, idx, builtins.valToFloat(a, vh, vl))
-            a.bufs = bs
+            idx = builtins.tryArrIndex(kh, kl)
+            if idx >= 0 {
+              bs = a.bufs
+              bs.taSet(ol, idx, builtins.valToFloat(a, vh, vl))
+              a.bufs = bs
+            }
           } else if oh == val.HI_OBJ || oh == val.HI_ERROR {
             ks = kh == val.HI_STR ? a.ensureInterned(kl) : a.internStr(builtins.valToStr(a, kh, kl))
             // Runtime defense-in-depth: reject computed `obj["__proto__"] = ...`!
@@ -4377,15 +4500,33 @@ impl {
             else if fnLo == builtins.NS_ARRAY {
               // Array(len) or Array(a, b, ...)
               if argc == 1 && val.isNum(regsHi[argStart]) {
-                nA = int(val.toFloat(regsHi[argStart], regsLo[argStart]))
-                if nA < 0 { nA = 0 }
+                if !builtins.jsIsIntegerVal(regsHi[argStart], regsLo[argStart]) {
+                  err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Invalid array length")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                  continue
+                }
+                fA: float = val.toFloat(regsHi[argStart], regsLo[argStart])
+                if fA < 0.0 || fA > 4294967295.0 {
+                  err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Invalid array length")
+                  throwHi = err.hi; throwLo = err.lo; throwing = true
+                  continue
+                }
+                nA = int(fA)
+                if nA * 8 > a.maxMemoryBytes {
+                  a.oom = true
+                  continue
+                }
                 outA = a.allocArr(nA)
-                for ii in 0..nA { a.arrPush(outA, val.HI_PRIM, val.PRIM_UNDEFINED) }
-                regsHi[base + ra] = val.HI_ARR; regsLo[base + ra] = outA
+                if outA != arena.NULL_HANDLE {
+                  for ii in 0..nA { a.arrPush(outA, val.HI_PRIM, val.PRIM_UNDEFINED) }
+                  regsHi[base + ra] = val.HI_ARR; regsLo[base + ra] = outA
+                }
               } else {
                 outA = a.allocArr(argc)
-                for ii in 0..argc { a.arrPush(outA, regsHi[argStart + ii], regsLo[argStart + ii]) }
-                regsHi[base + ra] = val.HI_ARR; regsLo[base + ra] = outA
+                if outA != arena.NULL_HANDLE {
+                  for ii in 0..argc { a.arrPush(outA, regsHi[argStart + ii], regsLo[argStart + ii]) }
+                  regsHi[base + ra] = val.HI_ARR; regsLo[base + ra] = outA
+                }
               }
               continue
             } else if fnLo == builtins.NS_OBJECT {
