@@ -136,10 +136,23 @@ impl {
           h3 = jsonHexVal(b[p + 3]); h4 = jsonHexVal(b[p + 4])
           if h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0 { st[1] = 1; return "" }
           cp = h1 * 4096 + h2 * 256 + h3 * 16 + h4
+          p += 5
+          // Combine valid UTF-16 surrogate pair (\uD800..\uDBFF followed by \uDC00..\uDFFF) into 4-byte UTF-8!
+          if cp >= 55296 && cp <= 56319 && p + 5 < n && b[p] == 92 && b[p + 1] == 117 {
+            l1 = jsonHexVal(b[p + 2]); l2 = jsonHexVal(b[p + 3])
+            l3 = jsonHexVal(b[p + 4]); l4 = jsonHexVal(b[p + 5])
+            if l1 >= 0 && l2 >= 0 && l3 >= 0 && l4 >= 0 {
+              cp2 = l1 * 4096 + l2 * 256 + l3 * 16 + l4
+              if cp2 >= 56320 && cp2 <= 57343 {
+                cp = 65536 + ((cp - 55296) * 1024) + (cp2 - 56320)
+                p += 6
+              }
+            }
+          }
           if cp < 128 { sb.push.byte(cp) }
           else if cp < 2048 { sb.push.byte(192 | (cp >>> 6)); sb.push.byte(128 | (cp & 63)) }
-          else { sb.push.byte(224 | (cp >>> 12)); sb.push.byte(128 | ((cp >>> 6) & 63)); sb.push.byte(128 | (cp & 63)) }
-          p += 5
+          else if cp < 65536 { sb.push.byte(224 | (cp >>> 12)); sb.push.byte(128 | ((cp >>> 6) & 63)); sb.push.byte(128 | (cp & 63)) }
+          else { sb.push.byte(240 | (cp >>> 18)); sb.push.byte(128 | ((cp >>> 12) & 63)); sb.push.byte(128 | ((cp >>> 6) & 63)); sb.push.byte(128 | (cp & 63)) }
         } else { st[1] = 1; return "" }
       } else {
         sb.push.byte(c)
@@ -3185,7 +3198,7 @@ impl {
                   } else {
                     mutStrHandle = arena.NULL_HANDLE
                     nxtM = a.memBytes + 16
-                    if nxtM > a.maxMemoryBytes {
+                    if nxtM > a.maxMemoryBytes || tot > a.maxMemoryBytes {
                       a.oom = true
                       regsHi[base + ra] = val.HI_STR; regsLo[base + ra] = val.mkRomHandle(arena.ROM_STR_EMPTY)
                     } else {

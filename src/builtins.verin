@@ -439,7 +439,7 @@ impl {
     if x < 0.0 { sb.push.byte(45) }
     intP = int(ax)
     frac = ax - (intP + 0.0)
-    if ax < 2147483647.0 && frac > 0.0 {
+    if ax >= 0.000001 && ax < 2147483647.0 && frac > 0.0 {
       appendIntDigits(sb, intP)
       sb.push.byte(46)
       // Extract up to 10 fractional digits with rounding

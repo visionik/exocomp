@@ -1401,7 +1401,7 @@ impl {
     isR2 = !r2 && h2 < self.strRopeL.len && self.strRopeL[h2] < STR_UNINTERNED
     if total > 32 || isR1 || isR2 {
       nxt = self.memBytes + 16
-      if nxt > self.maxMemoryBytes { self.oom = true; return val.mkRomHandle(ROM_STR_EMPTY) }
+      if nxt > self.maxMemoryBytes || total > self.maxMemoryBytes { self.oom = true; return val.mkRomHandle(ROM_STR_EMPTY) }
       self.memBytes = nxt
       if nxt > self.memPeak { self.memPeak = nxt }
       id = self.strCount
