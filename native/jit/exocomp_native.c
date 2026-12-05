@@ -22,6 +22,140 @@ static const char *verin_str_ptr(VerinVal v, size_t *outLen) {
   return s->ptr;
 }
 
+static VerinVal verin_bytes_view_c(VerinRtHeader *hdr, const uint8_t *data, size_t len) {
+  VerinVal s = verin_str_lit(hdr, (const char *)(data ? data : (const uint8_t *)""), (uint32_t)len);
+  return verin_tbuf_view_str(hdr, s);
+}
+
+// ---- 32-entry in-process EXOB compiled-bytecode LRU cache ----
+#define EXO_BC_CACHE_SIZE 32
+typedef struct ExoBcCacheEntry {
+  uint64_t hash;
+  uint64_t lastUse;
+  char *src;
+  size_t srcLen;
+  uint8_t *bc;
+  size_t bcLen;
+} ExoBcCacheEntry;
+
+static ExoBcCacheEntry g_bc_cache[EXO_BC_CACHE_SIZE];
+static uint64_t g_bc_clock = 0;
+
+static uint64_t fnv1a_64_src(const char *s, size_t n) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= (uint8_t)s[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static void bc_cache_free_all(void) {
+  for (int i = 0; i < EXO_BC_CACHE_SIZE; ++i) {
+    free(g_bc_cache[i].src);
+    free(g_bc_cache[i].bc);
+    g_bc_cache[i].src = NULL;
+    g_bc_cache[i].bc = NULL;
+    g_bc_cache[i].srcLen = 0;
+    g_bc_cache[i].bcLen = 0;
+    g_bc_cache[i].lastUse = 0;
+  }
+}
+
+static const ExoBcCacheEntry *bc_cache_lookup(const char *src, size_t srcLen, uint64_t h) {
+  for (int i = 0; i < EXO_BC_CACHE_SIZE; ++i) {
+    if (g_bc_cache[i].bc && g_bc_cache[i].hash == h && g_bc_cache[i].srcLen == srcLen &&
+        (srcLen == 0 || memcmp(g_bc_cache[i].src, src, srcLen) == 0)) {
+      g_bc_cache[i].lastUse = ++g_bc_clock;
+      return &g_bc_cache[i];
+    }
+  }
+  return NULL;
+}
+
+static const ExoBcCacheEntry *bc_cache_insert(const char *src, size_t srcLen, uint64_t h,
+                                              const uint8_t *bc, size_t bcLen) {
+  int slot = 0;
+  uint64_t oldest = UINT64_MAX;
+  for (int i = 0; i < EXO_BC_CACHE_SIZE; ++i) {
+    if (!g_bc_cache[i].bc) { slot = i; break; }
+    if (g_bc_cache[i].lastUse < oldest) { oldest = g_bc_cache[i].lastUse; slot = i; }
+  }
+  free(g_bc_cache[slot].src);
+  free(g_bc_cache[slot].bc);
+  g_bc_cache[slot].src = (char *)malloc(srcLen + 1);
+  g_bc_cache[slot].bc = (uint8_t *)malloc(bcLen > 0 ? bcLen : 1);
+  if (!g_bc_cache[slot].src || !g_bc_cache[slot].bc) {
+    free(g_bc_cache[slot].src); free(g_bc_cache[slot].bc);
+    g_bc_cache[slot].src = NULL; g_bc_cache[slot].bc = NULL;
+    return NULL;
+  }
+  if (srcLen > 0) memcpy(g_bc_cache[slot].src, src, srcLen);
+  g_bc_cache[slot].src[srcLen] = '\0';
+  if (bcLen > 0) memcpy(g_bc_cache[slot].bc, bc, bcLen);
+  g_bc_cache[slot].hash = h;
+  g_bc_cache[slot].srcLen = srcLen;
+  g_bc_cache[slot].bcLen = bcLen;
+  g_bc_cache[slot].lastUse = ++g_bc_clock;
+  return &g_bc_cache[slot];
+}
+
+// ---- 64-slot live resident native session table (zero EXOC v2 encode/decode between turns) ----
+#define EXO_MAX_SESSIONS 64
+typedef struct ExoLiveSession {
+  bool active;
+  VerinMachine *m;
+  VerinVal stateVal;
+  uint32_t maxMem;
+  uint32_t turnsSinceCompact;
+} ExoLiveSession;
+
+static ExoLiveSession g_sessions[EXO_MAX_SESSIONS];
+
+static int sess_alloc_slot(void) {
+  for (int i = 0; i < EXO_MAX_SESSIONS; ++i) {
+    if (!g_sessions[i].active) return i;
+  }
+  return -1;
+}
+
+static void sess_close_slot(int sid) {
+  if (sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) return;
+  if (g_sessions[sid].m) exocomp_machine_free(g_sessions[sid].m);
+  g_sessions[sid].m = NULL;
+  g_sessions[sid].stateVal = VERIN_NULL;
+  g_sessions[sid].active = false;
+  g_sessions[sid].turnsSinceCompact = 0;
+}
+
+static void live_sessions_free_all(void) {
+  for (int i = 0; i < EXO_MAX_SESSIONS; ++i) sess_close_slot(i);
+}
+
+static bool sess_compact_slot(int sid) {
+  if (sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) return false;
+  ExoLiveSession *s = &g_sessions[sid];
+  VerinRtHeader *hdr = (VerinRtHeader *)s->m;
+  hdr->fuel_limit = 2147483647;
+  hdr->fuel_remaining = 2147483647;
+  VerinBytesView bv = exocomp_view_sessionSaveLiveJs_bytes(s->m, s->stateVal);
+  if (bv.len < 80 || !bv.ptr) return false;
+  uint8_t *copy = (uint8_t *)malloc(bv.len);
+  if (!copy) return false;
+  memcpy(copy, bv.ptr, bv.len);
+  size_t copyLen = bv.len;
+  verin_rt_reset_step(hdr);
+  hdr->fuel_limit = 2147483647;
+  hdr->fuel_remaining = 2147483647;
+  VerinVal vBytes = verin_bytes_view_c(hdr, copy, copyLen);
+  VerinVal restored = exocomp_view_sessionRestoreLiveJs(s->m, vBytes, (double)s->maxMem);
+  free(copy);
+  if (exocomp_view_sessionStateOkJs(s->m, restored) == 0.0) return false;
+  s->stateVal = restored;
+  s->turnsSinceCompact = 0;
+  return true;
+}
+
 static int pick_exoj_arch(const char *mode) {
 #if defined(EXO_ARCH_A64)
   (void)mode;
@@ -266,13 +400,43 @@ static char *dispatch_eval_json(VerinMachine *m, const char *src, size_t srcLen,
     }
   }
 
-  // Fallback / explicit --mode dyn: run pure-Verin bytecode VM
+  // Fallback / explicit --mode dyn: run pure-Verin bytecode VM (with in-process EXOB bytecode LRU cache)
   verin_rt_reset_step(hdr);
   hdr->fuel_limit = 2147483647;
   hdr->fuel_remaining = 2147483647;
   double t0 = now_sec();
-  VerinVal vSrc = verin_str_lit(hdr, src, (uint32_t)srcLen);
-  VerinVal vRes = exocomp_view_evalJs(m, vSrc, (double)fuel, (double)maxMem);
+  uint64_t srcHash = fnv1a_64_src(src, srcLen);
+  const ExoBcCacheEntry *ce = bc_cache_lookup(src, srcLen, srcHash);
+  if (!ce) {
+    VerinVal vSrc = verin_str_lit(hdr, src, (uint32_t)srcLen);
+    VerinBytesView bv = exocomp_view_compileBytecodeJs_bytes(m, vSrc);
+    if (bv.len > 0 && bv.ptr && bv.ptr[0] == '{') {
+      double runUs = (now_sec() - t0) * 1e6;
+      if (bv.len >= 2 && bv.ptr[bv.len - 1] == '}') {
+        sb_append(&out, (const char *)bv.ptr, bv.len - 1);
+        char tbuf[96];
+        snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
+        sb_puts(&out, tbuf);
+      } else {
+        sb_append(&out, (const char *)bv.ptr, bv.len);
+      }
+      verin_rt_reset_step(hdr);
+      if (outRc) *outRc = 0;
+      return out.data;
+    }
+    if (bv.len >= 16 && bv.ptr && memcmp(bv.ptr, "EXOB", 4) == 0) {
+      ce = bc_cache_insert(src, srcLen, srcHash, bv.ptr, bv.len);
+    }
+  }
+  VerinVal vRes;
+  if (ce) {
+    VerinVal vBc = verin_bytes_view_c(hdr, ce->bc, ce->bcLen);
+    VerinVal vEmpty = verin_str_lit(hdr, "", 0);
+    vRes = exocomp_view_evalCompiledJs(m, vBc, vEmpty, (double)fuel, (double)maxMem);
+  } else {
+    VerinVal vSrc = verin_str_lit(hdr, src, (uint32_t)srcLen);
+    vRes = exocomp_view_evalJs(m, vSrc, (double)fuel, (double)maxMem);
+  }
   double runUs = (now_sec() - t0) * 1e6;
   size_t rLen = 0;
   const char *rPtr = verin_str_ptr(vRes, &rLen);
@@ -366,12 +530,117 @@ static void run_stdio_daemon(VerinMachine *m, bool defaultStrict) {
       hdr->fuel_limit = 2147483647;
       hdr->fuel_remaining = 2147483647;
       double t0 = now_sec();
-      VerinVal vSrc = verin_str_lit(hdr, cBuf ? cBuf : "", (uint32_t)cGot);
-      VerinVal vTools = verin_str_lit(hdr, tBuf ? tBuf : "[]", (uint32_t)tGot);
-      VerinVal vRes = exocomp_view_evalWithTools(m, vSrc, vTools, (double)rFuel, (double)rMem);
+      const char *cStr = cBuf ? cBuf : "";
+      uint64_t srcHash = fnv1a_64_src(cStr, cGot);
+      const ExoBcCacheEntry *ce = bc_cache_lookup(cStr, cGot, srcHash);
+      StrBuf out; sb_init(&out, 256);
+      bool handledErr = false;
+      if (!ce) {
+        VerinVal vSrc = verin_str_lit(hdr, cStr, (uint32_t)cGot);
+        VerinBytesView bv = exocomp_view_compileBytecodeJs_bytes(m, vSrc);
+        if (bv.len > 0 && bv.ptr && bv.ptr[0] == '{') {
+          double runUs = (now_sec() - t0) * 1e6;
+          if (bv.len >= 2 && bv.ptr[bv.len - 1] == '}') {
+            sb_append(&out, (const char *)bv.ptr, bv.len - 1);
+            char tbuf[96];
+            snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
+            sb_puts(&out, tbuf);
+          } else {
+            sb_append(&out, (const char *)bv.ptr, bv.len);
+          }
+          handledErr = true;
+        } else if (bv.len >= 16 && bv.ptr && memcmp(bv.ptr, "EXOB", 4) == 0) {
+          ce = bc_cache_insert(cStr, cGot, srcHash, bv.ptr, bv.len);
+        }
+      }
+      if (!handledErr) {
+        VerinVal vTools = verin_str_lit(hdr, tBuf ? tBuf : "[]", (uint32_t)tGot);
+        VerinVal vRes;
+        if (ce) {
+          VerinVal vBc = verin_bytes_view_c(hdr, ce->bc, ce->bcLen);
+          vRes = exocomp_view_evalCompiledJs(m, vBc, vTools, (double)rFuel, (double)rMem);
+        } else {
+          VerinVal vSrc = verin_str_lit(hdr, cStr, (uint32_t)cGot);
+          vRes = exocomp_view_evalWithTools(m, vSrc, vTools, (double)rFuel, (double)rMem);
+        }
+        double runUs = (now_sec() - t0) * 1e6;
+        size_t rLen = 0;
+        const char *rPtr = verin_str_ptr(vRes, &rLen);
+        if (rLen >= 2 && rPtr[rLen - 1] == '}') {
+          sb_append(&out, rPtr, rLen - 1);
+          char tbuf[96];
+          snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
+          sb_puts(&out, tbuf);
+        } else {
+          sb_append(&out, rPtr, rLen);
+        }
+      }
+      verin_rt_reset_step(hdr);
+      fputs(out.data, stdout); fputc('\n', stdout); fflush(stdout);
+      sb_free(&out); free(cBuf); free(tBuf);
+    } else if (strncmp(line, "SESS_CREATE ", 12) == 0) {
+      unsigned long long rMem = 8ULL * 1024 * 1024;
+      size_t mLen = 0;
+      if (sscanf(line, "SESS_CREATE %llu %zu", &rMem, &mLen) != 2) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad SESS_CREATE header\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      char *mBuf = (char *)malloc(mLen + 1);
+      size_t mGot = (mBuf && mLen > 0) ? fread(mBuf, 1, mLen, stdin) : 0;
+      if (mBuf) mBuf[mGot] = '\0';
+      int sid = sess_alloc_slot();
+      if (sid < 0) {
+        fputs("{\"status\":\"faulted\",\"kind\":\"SessionLimit\",\"message\":\"Max concurrent sessions exceeded\"}\n", stdout);
+        fflush(stdout); free(mBuf); free(line); continue;
+      }
+      VerinMachine *sm = exocomp_machine_new(2147483647, 1);
+      exocomp_machine_start(sm);
+      VerinRtHeader *shdr = (VerinRtHeader *)sm;
+      shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
+      VerinVal vMeta = verin_str_lit(shdr, (mBuf && mGot > 0) ? mBuf : "null", (uint32_t)(mGot > 0 ? mGot : 4));
+      g_sessions[sid].active = true;
+      g_sessions[sid].m = sm;
+      g_sessions[sid].maxMem = (uint32_t)(rMem < 4096 ? 4096 : rMem);
+      g_sessions[sid].turnsSinceCompact = 0;
+      g_sessions[sid].stateVal = exocomp_view_sessionCreateLiveJs(sm, (double)g_sessions[sid].maxMem, vMeta);
+      printf("{\"status\":\"completed\",\"sid\":%d}\n", sid);
+      fflush(stdout);
+      free(mBuf);
+    } else if (strncmp(line, "SESS_EVAL ", 10) == 0) {
+      int sid = -1;
+      long long rFuel = 10000000LL;
+      unsigned long long rMem = 8ULL * 1024 * 1024;
+      size_t cLen = 0, tLen = 0;
+      if (sscanf(line, "SESS_EVAL %d %lld %llu %zu %zu", &sid, &rFuel, &rMem, &cLen, &tLen) != 5) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad SESS_EVAL header\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      char *cBuf = (char *)malloc(cLen + 1);
+      char *tBuf = (char *)malloc(tLen + 1);
+      size_t cGot = (cBuf && cLen > 0) ? fread(cBuf, 1, cLen, stdin) : 0;
+      size_t tGot = (tBuf && tLen > 0) ? fread(tBuf, 1, tLen, stdin) : 0;
+      if (cBuf) cBuf[cGot] = '\0';
+      if (tBuf) tBuf[tGot] = '\0';
+      if (sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) {
+        fputs("{\"status\":\"faulted\",\"kind\":\"SessionError\",\"message\":\"Invalid session id\"}\n", stdout);
+        fflush(stdout); free(cBuf); free(tBuf); free(line); continue;
+      }
+      ExoLiveSession *s = &g_sessions[sid];
+      VerinRtHeader *shdr = (VerinRtHeader *)s->m;
+      shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
+      double t0 = now_sec();
+      VerinVal vSrc = verin_str_lit(shdr, cBuf ? cBuf : "", (uint32_t)cGot);
+      VerinVal vTools = verin_str_lit(shdr, tBuf ? tBuf : "[]", (uint32_t)tGot);
+      VerinVal turn = exocomp_view_sessionEvalLiveJs(s->m, s->stateVal, vSrc, vTools, (double)rFuel, (double)rMem);
       double runUs = (now_sec() - t0) * 1e6;
+      double ok = exocomp_view_sessionTurnOkJs(s->m, turn);
+      VerinVal jv = exocomp_view_sessionTurnJsonJs(s->m, turn);
+      if (ok != 0.0) {
+        s->stateVal = exocomp_view_sessionTurnStateJs(s->m, turn);
+        s->turnsSinceCompact++;
+      }
       size_t rLen = 0;
-      const char *rPtr = verin_str_ptr(vRes, &rLen);
+      const char *rPtr = verin_str_ptr(jv, &rLen);
       StrBuf out; sb_init(&out, rLen + 96);
       if (rLen >= 2 && rPtr[rLen - 1] == '}') {
         sb_append(&out, rPtr, rLen - 1);
@@ -381,9 +650,157 @@ static void run_stdio_daemon(VerinMachine *m, bool defaultStrict) {
       } else {
         sb_append(&out, rPtr, rLen);
       }
-      verin_rt_reset_step(hdr);
+      const char *rtEnv = getenv("EXOCOMP_ROUNDTRIP");
+      if (ok != 0.0 && ((rtEnv && rtEnv[0] == '1') || s->turnsSinceCompact >= 256)) {
+        sess_compact_slot(sid);
+      }
       fputs(out.data, stdout); fputc('\n', stdout); fflush(stdout);
       sb_free(&out); free(cBuf); free(tBuf);
+    } else if (strncmp(line, "SESS_CALL ", 10) == 0) {
+      int sid = -1;
+      long long rFuel = 10000000LL;
+      unsigned long long rMem = 8ULL * 1024 * 1024;
+      size_t fLen = 0, aLen = 0, tLen = 0;
+      if (sscanf(line, "SESS_CALL %d %lld %llu %zu %zu %zu", &sid, &rFuel, &rMem, &fLen, &aLen, &tLen) != 6) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad SESS_CALL header\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      char *fBuf = (char *)malloc(fLen + 1);
+      char *aBuf = (char *)malloc(aLen + 1);
+      char *tBuf = (char *)malloc(tLen + 1);
+      size_t fGot = (fBuf && fLen > 0) ? fread(fBuf, 1, fLen, stdin) : 0;
+      size_t aGot = (aBuf && aLen > 0) ? fread(aBuf, 1, aLen, stdin) : 0;
+      size_t tGot = (tBuf && tLen > 0) ? fread(tBuf, 1, tLen, stdin) : 0;
+      if (fBuf) fBuf[fGot] = '\0';
+      if (aBuf) aBuf[aGot] = '\0';
+      if (tBuf) tBuf[tGot] = '\0';
+      if (sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) {
+        fputs("{\"status\":\"faulted\",\"kind\":\"SessionError\",\"message\":\"Invalid session id\"}\n", stdout);
+        fflush(stdout); free(fBuf); free(aBuf); free(tBuf); free(line); continue;
+      }
+      ExoLiveSession *s = &g_sessions[sid];
+      VerinRtHeader *shdr = (VerinRtHeader *)s->m;
+      shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
+      double t0 = now_sec();
+      VerinVal vFn = verin_str_lit(shdr, fBuf ? fBuf : "", (uint32_t)fGot);
+      VerinVal vArgs = verin_str_lit(shdr, (aBuf && aGot > 0) ? aBuf : "[]", (uint32_t)(aGot > 0 ? aGot : 2));
+      VerinVal vTools = verin_str_lit(shdr, (tBuf && tGot > 0) ? tBuf : "[]", (uint32_t)(tGot > 0 ? tGot : 2));
+      VerinVal turn = exocomp_view_sessionCallLiveJs(s->m, s->stateVal, vFn, vArgs, vTools, (double)rFuel, (double)rMem);
+      double runUs = (now_sec() - t0) * 1e6;
+      double ok = exocomp_view_sessionTurnOkJs(s->m, turn);
+      VerinVal jv = exocomp_view_sessionTurnJsonJs(s->m, turn);
+      if (ok != 0.0) {
+        s->stateVal = exocomp_view_sessionTurnStateJs(s->m, turn);
+        s->turnsSinceCompact++;
+      }
+      size_t rLen = 0;
+      const char *rPtr = verin_str_ptr(jv, &rLen);
+      StrBuf out; sb_init(&out, rLen + 96);
+      if (rLen >= 2 && rPtr[rLen - 1] == '}') {
+        sb_append(&out, rPtr, rLen - 1);
+        char tbuf[96];
+        snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
+        sb_puts(&out, tbuf);
+      } else {
+        sb_append(&out, rPtr, rLen);
+      }
+      const char *rtEnv = getenv("EXOCOMP_ROUNDTRIP");
+      if (ok != 0.0 && ((rtEnv && rtEnv[0] == '1') || s->turnsSinceCompact >= 256)) {
+        sess_compact_slot(sid);
+      }
+      fputs(out.data, stdout); fputc('\n', stdout); fflush(stdout);
+      sb_free(&out); free(fBuf); free(aBuf); free(tBuf);
+    } else if (strncmp(line, "SESS_SAVE ", 10) == 0) {
+      int sid = -1;
+      if (sscanf(line, "SESS_SAVE %d", &sid) != 1 || sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) {
+        fputs("ERR Invalid session id\n", stdout); fflush(stdout); free(line); continue;
+      }
+      ExoLiveSession *s = &g_sessions[sid];
+      VerinRtHeader *shdr = (VerinRtHeader *)s->m;
+      shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
+      VerinBytesView bv = exocomp_view_sessionSaveLiveJs_bytes(s->m, s->stateVal);
+      printf("BYTES %u\n", (unsigned)bv.len);
+      if (bv.len > 0 && bv.ptr) fwrite(bv.ptr, 1, bv.len, stdout);
+      fflush(stdout);
+    } else if (strncmp(line, "SESS_RESTORE ", 13) == 0) {
+      unsigned long long rMem = 8ULL * 1024 * 1024;
+      size_t bLen = 0;
+      if (sscanf(line, "SESS_RESTORE %llu %zu", &rMem, &bLen) != 2) {
+        fputs("{\"status\":\"faulted\",\"stage\":\"protocol\",\"message\":\"Bad SESS_RESTORE header\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      uint8_t *bBuf = (uint8_t *)malloc(bLen > 0 ? bLen : 1);
+      size_t bGot = (bBuf && bLen > 0) ? fread(bBuf, 1, bLen, stdin) : 0;
+      int sid = sess_alloc_slot();
+      if (sid < 0) {
+        fputs("{\"status\":\"faulted\",\"kind\":\"SessionLimit\",\"message\":\"Max concurrent sessions exceeded\"}\n", stdout);
+        fflush(stdout); free(bBuf); free(line); continue;
+      }
+      VerinMachine *sm = exocomp_machine_new(2147483647, 1);
+      exocomp_machine_start(sm);
+      VerinRtHeader *shdr = (VerinRtHeader *)sm;
+      shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
+      VerinVal vBytes = verin_bytes_view_c(shdr, bBuf, bGot);
+      VerinVal st = exocomp_view_sessionRestoreLiveJs(sm, vBytes, (double)rMem);
+      if (exocomp_view_sessionStateOkJs(sm, st) == 0.0) {
+        VerinVal ev = exocomp_view_sessionStateErrJs(sm, st);
+        size_t eLen = 0;
+        const char *ePtr = verin_str_ptr(ev, &eLen);
+        StrBuf out; sb_init(&out, eLen + 96);
+        sb_puts(&out, "{\"status\":\"rejected\",\"kind\":\"SnapshotError\",\"message\":");
+        sb_put_escaped(&out, ePtr, eLen);
+        sb_puts(&out, "}\n");
+        fputs(out.data, stdout); fflush(stdout);
+        sb_free(&out);
+        exocomp_machine_free(sm);
+        free(bBuf); free(line); continue;
+      }
+      g_sessions[sid].active = true;
+      g_sessions[sid].m = sm;
+      g_sessions[sid].maxMem = (uint32_t)(rMem < 4096 ? 4096 : rMem);
+      g_sessions[sid].turnsSinceCompact = 0;
+      g_sessions[sid].stateVal = st;
+      printf("{\"status\":\"completed\",\"sid\":%d}\n", sid);
+      fflush(stdout);
+      free(bBuf);
+    } else if (strncmp(line, "SESS_FORK ", 10) == 0) {
+      int sid = -1;
+      if (sscanf(line, "SESS_FORK %d", &sid) != 1 || sid < 0 || sid >= EXO_MAX_SESSIONS || !g_sessions[sid].active) {
+        fputs("{\"status\":\"faulted\",\"kind\":\"SessionError\",\"message\":\"Invalid session id\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      int nsid = sess_alloc_slot();
+      if (nsid < 0) {
+        fputs("{\"status\":\"faulted\",\"kind\":\"SessionLimit\",\"message\":\"Max concurrent sessions exceeded\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      ExoLiveSession *srcS = &g_sessions[sid];
+      VerinRtHeader *srcHdr = (VerinRtHeader *)srcS->m;
+      srcHdr->fuel_limit = 2147483647; srcHdr->fuel_remaining = 2147483647;
+      VerinBytesView bv = exocomp_view_sessionSaveLiveJs_bytes(srcS->m, srcS->stateVal);
+      VerinMachine *sm = exocomp_machine_new(2147483647, 1);
+      exocomp_machine_start(sm);
+      VerinRtHeader *shdr = (VerinRtHeader *)sm;
+      shdr->fuel_limit = 2147483647; shdr->fuel_remaining = 2147483647;
+      VerinVal vBytes = verin_bytes_view_c(shdr, bv.ptr, bv.len);
+      VerinVal st = exocomp_view_sessionRestoreLiveJs(sm, vBytes, (double)srcS->maxMem);
+      if (exocomp_view_sessionStateOkJs(sm, st) == 0.0) {
+        exocomp_machine_free(sm);
+        fputs("{\"status\":\"faulted\",\"kind\":\"SnapshotError\",\"message\":\"Fork failed\"}\n", stdout);
+        fflush(stdout); free(line); continue;
+      }
+      g_sessions[nsid].active = true;
+      g_sessions[nsid].m = sm;
+      g_sessions[nsid].maxMem = srcS->maxMem;
+      g_sessions[nsid].turnsSinceCompact = 0;
+      g_sessions[nsid].stateVal = st;
+      printf("{\"status\":\"completed\",\"sid\":%d}\n", nsid);
+      fflush(stdout);
+    } else if (strncmp(line, "SESS_CLOSE ", 11) == 0) {
+      int sid = -1;
+      if (sscanf(line, "SESS_CLOSE %d", &sid) == 1) sess_close_slot(sid);
+      fputs("{\"status\":\"completed\",\"closed\":true}\n", stdout);
+      fflush(stdout);
     } else if (strncmp(line, "EVAL ", 5) == 0) {
       char rMode[32] = "auto";
       int rIters = 1, rWarm = 0;
@@ -533,11 +950,15 @@ int main(int argc, char **argv) {
 
   if (mcpMode) {
     run_mcp_daemon(m, strictMath);
+    live_sessions_free_all();
+    bc_cache_free_all();
     exocomp_machine_free(m);
     return 0;
   }
   if (stdioMode) {
     run_stdio_daemon(m, strictMath);
+    live_sessions_free_all();
+    bc_cache_free_all();
     exocomp_machine_free(m);
     return 0;
   }

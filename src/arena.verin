@@ -984,19 +984,18 @@ impl {
           pos += 1
           v = -v
         }
-        digs = u8[12]
-        dc = 0
+        digStart = pos
         while v > 0 {
           q = int(v / 10)
-          digs[dc] = 48 + (v - q * 10)
-          dc += 1
+          buf[pos] = 48 + (v - q * 10)
+          pos += 1
           v = q
         }
-        di = dc - 1
-        while di >= 0 {
-          buf[pos] = digs[di]
-          pos += 1
-          di -= 1
+        lo = digStart
+        hi = pos - 1
+        while lo < hi {
+          t = buf[lo]; buf[lo] = buf[hi]; buf[hi] = t
+          lo += 1; hi -= 1
         }
       }
       return self.internSlice(buf, 0, pos)

@@ -33,6 +33,28 @@ interface {
   const SEC2_ASYNC: int = 17
   const SEC2_BYTECODE: int = 18
 
+  /// Live in-memory session state (zero serialization between turns).
+  struct SessionState {
+    ok: bool
+    errMsg: str
+    a: arena.Arena
+    mod: bytecode.BytecodeModule
+    turnCount: int
+    totalFuel: int
+    exportsHi: int
+    exportsLo: int
+    constKeys: u32[]
+    metadataJson: str
+    durableJson: str
+  }
+
+  /// Live session turn result (updated state + compact JSON result envelope).
+  struct LiveTurn {
+    ok: bool
+    json: str
+    state: SessionState
+  }
+
   /// Create a fresh stateful REPL session and return its signed `EXOC v2` binary state.
   fn sessionCreate(maxMem: int, metadataJson: str): bytes
 
@@ -47,24 +69,35 @@ interface {
 
   /// Strictly verify an `EXOC v2` binary snapshot and return JSON diagnostics without executing guest code.
   fn sessionVerify(stateBytes: bytes): str
+
+  /// Compile TS/JS source to verified compact `EXOB` bytecode bytes (or UTF-8 JSON error starting with `{`).
+  fn compileBytecodeBytes(src: str): bytes
+
+  /// Execute pre-compiled verified `EXOB` bytecode bytes directly (skips lex/parse/scope/IR).
+  fn evalCompiled(bcBytes: bytes, toolResultsJson: str, fuel: int, maxMem: int): str
+
+  /// Create a live resident in-memory session (zero EXOC v2 encode/decode between turns).
+  fn sessionCreateLive(maxMem: int, metadataJson: str): SessionState
+
+  /// Execute a TS/JS turn directly on a live resident session.
+  fn sessionEvalLive(st: SessionState, src: str, toolResultsJson: str, fuel: int, maxMem: int): LiveTurn
+
+  /// Directly invoke a persisted function on a live resident session (zero parsing, zero serialization).
+  fn sessionCallLive(st: SessionState, fnName: str, argsJson: str, toolResultsJson: str, fuel: int, maxMem: int): LiveTurn
+
+  /// Encode a live resident session into a signed `EXOC v2` binary snapshot.
+  fn sessionSaveLive(st: SessionState): bytes
+
+  /// Verify and decode an `EXOC v2` binary snapshot into a live resident session.
+  fn sessionRestoreLive(stateBytes: bytes, maxMem: int): SessionState
 }
 
 impl {
   const MAX_SLAB_ELEMS: int = 4194304 // 4M cap to prevent DoS allocations on forged snapshots
-
-  struct SessionState {
-    ok: bool
-    errMsg: str
-    a: arena.Arena
-    mod: bytecode.BytecodeModule
-    turnCount: int
-    totalFuel: int
-    exportsHi: int
-    exportsLo: int
-    constKeys: u32[]
-    metadataJson: str
-    durableJson: str
-  }
+  const EXOB_0: int = 69 // 'E'
+  const EXOB_1: int = 88 // 'X'
+  const EXOB_2: int = 79 // 'O'
+  const EXOB_3: int = 66 // 'B'
 
   // ---- Safe binary writer helpers ----
   pure fn wU8(buf: u8[], v: int) {
@@ -1063,5 +1096,288 @@ impl {
     sb.push(st.metadataJson.len > 0 ? st.metadataJson : "null")
     sb.push("}")
     return sb.str()
+  }
+
+  fn compileBytecodeBytes {
+    ast = parser.parse(src)
+    if ast.errKind != parser.ERR_NONE {
+      ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return bytes(builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol))
+    }
+    sc = scope.resolve(ast)
+    if sc.errKind != parser.ERR_NONE {
+      ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return bytes(builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol))
+    }
+    a = arena.Arena.new(262144)
+    mod = ir.compile(ast, sc, a)
+    if mod.errKind != parser.ERR_NONE {
+      ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return bytes(builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol))
+    }
+    vr = bytecode.verify(mod, 64)
+    if !vr.ok {
+      return bytes(builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0))
+    }
+    out = u8[](cap: 128 + a.strBytes.len + mod.codeCount * 8 + mod.constCount * 8)
+    wU8(out, EXOB_0); wU8(out, EXOB_1); wU8(out, EXOB_2); wU8(out, EXOB_3)
+    wU32(out, a.strCount)
+    wU8Arr(out, a.strBytes, a.strBytes.len)
+    wU32Arr(out, a.strOff, a.strCount)
+    wU32Arr(out, a.strLen, a.strCount)
+    wU32Arr(out, a.strHash, a.strCount)
+    wU32Arr(out, mod.code, mod.codeCount)
+    wU32Arr(out, mod.codeLine, mod.codeCount)
+    wU32Arr(out, mod.constHi, mod.constCount)
+    wU32Arr(out, mod.constLo, mod.constCount)
+    wU32(out, mod.fnCount)
+    wU32Arr(out, mod.fnCodeOff, mod.fnCount)
+    wU32Arr(out, mod.fnCodeLen, mod.fnCount)
+    wU32Arr(out, mod.fnNumRegs, mod.fnCount)
+    wU32Arr(out, mod.fnNumParams, mod.fnCount)
+    wU8Arr(out, mod.fnIsArrow, mod.fnCount)
+    wU8Arr(out, mod.fnIsAsync, mod.fnCount)
+    wU8Arr(out, mod.fnIsGen, mod.fnCount)
+    wU8Arr(out, mod.fnHasCaptured, mod.fnCount)
+    wU8Arr(out, mod.fnHasRest, mod.fnCount)
+    wU32Arr(out, mod.fnRestSlot, mod.fnCount)
+    wU32Arr(out, mod.fnUpvalOff, mod.fnCount)
+    wU32Arr(out, mod.fnUpvalCount, mod.fnCount)
+    wU32Arr(out, mod.fnExOff, mod.fnCount)
+    wU32Arr(out, mod.fnExLen, mod.fnCount)
+    wU8Arr(out, mod.uvIsLocal, mod.uvCount)
+    wU32Arr(out, mod.uvIndex, mod.uvCount)
+    wU32Arr(out, mod.exTryStart, mod.exCount)
+    wU32Arr(out, mod.exTryEnd, mod.exCount)
+    wU32Arr(out, mod.exCatchPc, mod.exCount)
+    wU32Arr(out, mod.exCatchReg, mod.exCount)
+    wU32(out, mod.icCount)
+    wU32Arr(out, a.ics.keyHandle, a.ics.count)
+    wU32Arr(out, mod.staticTools, mod.staticToolCount)
+    return out
+  }
+
+  fn evalCompiled {
+    if bcBytes.len < 16 || bcBytes[0] != EXOB_0 || bcBytes[1] != EXOB_1 || bcBytes[2] != EXOB_2 || bcBytes[3] != EXOB_3 {
+      return builtins.mkRejectedJson("VerifyError", "Invalid EXOB compiled bytecode header", 0, 0)
+    }
+    memCap = maxMem > 4096 ? maxMem : 4096
+    cur = i32[3]
+    cur[0] = 4; cur[1] = bcBytes.len; cur[2] = 0
+    a = arena.Arena.new(memCap)
+    sc = rU32(bcBytes, cur)
+    a.strCount = sc
+    a.strBytes = rU8Arr(bcBytes, cur)
+    a.strOff = rU32Arr(bcBytes, cur)
+    a.strLen = rU32Arr(bcBytes, cur)
+    a.strHash = rU32Arr(bcBytes, cur)
+    if cur[2] != 0 || a.strOff.len != sc || a.strLen.len != sc || a.strHash.len != sc {
+      return builtins.mkRejectedJson("VerifyError", "Malformed EXOB string slab", 0, 0)
+    }
+    a.strRopeL = u32[sc]
+    a.strRopeR = u32[sc]
+    for i in 0..sc {
+      if a.strOff[i] + a.strLen[i] > a.strBytes.len {
+        return builtins.mkRejectedJson("VerifyError", "EXOB string offset out of bounds", 0, 0)
+      }
+      a.strRopeL[i] = arena.NULL_HANDLE
+      a.strRopeR[i] = arena.NULL_HANDLE
+    }
+    a.rebuildInternIndex()
+
+    code = rU32Arr(bcBytes, cur); codeLine = rU32Arr(bcBytes, cur)
+    constHi = rU32Arr(bcBytes, cur); constLo = rU32Arr(bcBytes, cur)
+    fc = rU32(bcBytes, cur)
+    fnCodeOff = rU32Arr(bcBytes, cur); fnCodeLen = rU32Arr(bcBytes, cur)
+    fnNumRegs = rU32Arr(bcBytes, cur); fnNumParams = rU32Arr(bcBytes, cur)
+    fnIsArrow = rU8Arr(bcBytes, cur); fnIsAsync = rU8Arr(bcBytes, cur); fnIsGen = rU8Arr(bcBytes, cur)
+    fnHasCaptured = rU8Arr(bcBytes, cur); fnHasRest = rU8Arr(bcBytes, cur); fnRestSlot = rU32Arr(bcBytes, cur)
+    fnUpvalOff = rU32Arr(bcBytes, cur); fnUpvalCount = rU32Arr(bcBytes, cur)
+    fnExOff = rU32Arr(bcBytes, cur); fnExLen = rU32Arr(bcBytes, cur)
+    uvIsLocal = rU8Arr(bcBytes, cur); uvIndex = rU32Arr(bcBytes, cur)
+    exTryStart = rU32Arr(bcBytes, cur); exTryEnd = rU32Arr(bcBytes, cur); exCatchPc = rU32Arr(bcBytes, cur); exCatchReg = rU32Arr(bcBytes, cur)
+    icCnt = rU32(bcBytes, cur)
+    icKeys = rU32Arr(bcBytes, cur)
+    staticTools = rU32Arr(bcBytes, cur)
+    if cur[2] != 0 || cur[0] != cur[1] || icKeys.len != icCnt || code.len != codeLine.len || constHi.len != constLo.len || fnCodeOff.len != fc || fnCodeLen.len != fc || fnNumRegs.len != fc || fnNumParams.len != fc || fnIsArrow.len != fc || fnIsAsync.len != fc || fnIsGen.len != fc || fnHasCaptured.len != fc || fnHasRest.len != fc || fnRestSlot.len != fc || fnUpvalOff.len != fc || fnUpvalCount.len != fc || fnExOff.len != fc || fnExLen.len != fc || uvIsLocal.len != uvIndex.len || exTryStart.len != exTryEnd.len || exTryStart.len != exCatchPc.len || exTryStart.len != exCatchReg.len {
+      return builtins.mkRejectedJson("VerifyError", "Malformed EXOB bytecode slab", 0, 0)
+    }
+    for i in 0..icKeys.len {
+      a.allocIcSlot(icKeys[i])
+    }
+    mod = bytecode.BytecodeModule.makeFull(
+      code, codeLine, constHi, constLo,
+      fnCodeOff, fnCodeLen, fnNumRegs, fnNumParams,
+      fnIsArrow, fnIsAsync, fnIsGen, fnHasCaptured, fnHasRest, fnRestSlot,
+      fnUpvalOff, fnUpvalCount, fnExOff, fnExLen,
+      uvIsLocal, uvIndex,
+      exTryStart, exTryEnd, exCatchPc, exCatchReg,
+      icCnt, staticTools, 0, "", 0, 0
+    )
+    if toolResultsJson.len > 0 {
+      return vm.executeWithTools(mod, a, fuel, toolResultsJson)
+    }
+    return vm.execute(mod, a, fuel)
+  }
+
+  fn sessionCreateLive {
+    memCap = maxMem > 4096 ? maxMem : 4194304
+    a = arena.Arena.new(memCap)
+    a.ensureGlobalObj()
+    mod = bytecode.BytecodeModule.makeEmpty()
+    meta = metadataJson.len > 0 ? metadataJson : "null"
+    return SessionState {
+      ok: true,
+      errMsg: "",
+      a: a,
+      mod: mod,
+      turnCount: 0,
+      totalFuel: 0,
+      exportsHi: val.HI_PRIM,
+      exportsLo: val.PRIM_UNDEFINED,
+      constKeys: u32[](cap: 0),
+      metadataJson: meta,
+      durableJson: "[]",
+    }
+  }
+
+  fn sessionEvalLive {
+    if !st.ok {
+      return LiveTurn { ok: false, json: builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), state: st }
+    }
+    a = st.a
+    mod = st.mod
+    if maxMem > 4096 { a.maxMemoryBytes = maxMem }
+    gObj = a.ensureGlobalObj()
+
+    ast = parser.parse(src)
+    if ast.errKind != parser.ERR_NONE {
+      ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return LiveTurn { ok: false, json: builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol), state: st }
+    }
+
+    sh = a.objShape[gObj]
+    gCnt = a.shapes.getPropCount(sh)
+    envBytes = u8[](cap: gCnt * 12)
+    envOff = u32[](cap: gCnt)
+    envLen = u32[](cap: gCnt)
+    envConst = u8[](cap: gCnt)
+    if gCnt > 0 {
+      gKeys = u32[gCnt]
+      a.shapes.collectKeys(sh, gKeys)
+      for i in 0..gCnt {
+        kh = gKeys[i]
+        s = a.strToVerin(kh)
+        sb = bytes(s)
+        envOff.push(envBytes.len)
+        envLen.push(sb.len)
+        for bi in 0..sb.len { envBytes.push(sb[bi]) }
+        envConst.push(hasConstKey(st.constKeys, kh) ? 1 : 0)
+      }
+    }
+
+    sc = scope.resolveSession(ast, envBytes, envOff, envLen, envConst)
+    if sc.errKind != parser.ERR_NONE {
+      ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return LiveTurn { ok: false, json: builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol), state: st }
+    }
+
+    entryFnId = ir.compileSessionTurn(ast, sc, a, mod)
+    if entryFnId < 0 || mod.errKind != parser.ERR_NONE {
+      ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+      return LiveTurn { ok: false, json: builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol), state: st }
+    }
+
+    out = vm.executeEntry(mod, a, entryFnId, fuel, toolResultsJson)
+    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED {
+      for i in 0..sc.sessDeclNames.len {
+        nid = sc.sessDeclNames[i]
+        kh = a.internSlice(ast.nameBytes, ast.nameOff[nid], ast.nameLen[nid])
+        setConstKey(st.constKeys, kh, sc.sessDeclConst[i] == 1)
+      }
+      expHi = st.exportsHi
+      expLo = st.exportsLo
+      if out.status == vm.STATUS_COMPLETED && out.retHi == val.HI_OBJ && !val.isRomHandle(out.retLo) && out.retLo < builtins.NS_BASE {
+        expHi = out.retHi
+        expLo = out.retLo
+      }
+      nextSt = SessionState {
+        ok: true,
+        errMsg: "",
+        a: a,
+        mod: mod,
+        turnCount: st.turnCount + 1,
+        totalFuel: st.totalFuel + out.fuelUsed,
+        exportsHi: expHi,
+        exportsLo: expLo,
+        constKeys: st.constKeys,
+        metadataJson: st.metadataJson,
+        durableJson: st.durableJson,
+      }
+      return LiveTurn { ok: true, json: out.json, state: nextSt }
+    }
+    return LiveTurn { ok: false, json: out.json, state: st }
+  }
+
+  fn sessionCallLive {
+    if !st.ok {
+      return LiveTurn { ok: false, json: builtins.mkRejectedJson("SnapshotError", st.errMsg, 0, 0), state: st }
+    }
+    a = st.a
+    mod = st.mod
+    if maxMem > 4096 { a.maxMemoryBytes = maxMem }
+    kh = a.internStr(fnName)
+    fnHi = val.HI_PRIM
+    fnLo = val.PRIM_UNDEFINED
+    thisHi = val.HI_PRIM
+    thisLo = val.PRIM_UNDEFINED
+
+    if st.exportsHi == val.HI_OBJ && !val.isRomHandle(st.exportsLo) && st.exportsLo < a.objCount {
+      if a.hasOwnProp(st.exportsLo, kh) {
+        fv = a.getObjPropByKey(st.exportsLo, kh)
+        fnHi = fv.hi; fnLo = fv.lo
+        thisHi = st.exportsHi; thisLo = st.exportsLo
+      }
+    }
+    if fnHi != val.HI_CLOSURE && a.globalObj != arena.NULL_HANDLE && a.globalObj < a.objCount {
+      if a.hasOwnProp(a.globalObj, kh) {
+        fv = a.getObjPropByKey(a.globalObj, kh)
+        fnHi = fv.hi; fnLo = fv.lo
+        thisHi = val.HI_OBJ; thisLo = a.globalObj
+      }
+    }
+    if fnHi != val.HI_CLOSURE {
+      return LiveTurn { ok: false, json: builtins.mkFaultedJson("TypeError", "The session has no function " + fnName + ".", 1, 0), state: st }
+    }
+
+    out = vm.callSessionFn(mod, a, fnHi, fnLo, thisHi, thisLo, argsJson, fuel, toolResultsJson)
+    if out.status == vm.STATUS_COMPLETED || out.status == vm.STATUS_SUSPENDED {
+      nextSt = SessionState {
+        ok: true,
+        errMsg: "",
+        a: a,
+        mod: mod,
+        turnCount: st.turnCount + 1,
+        totalFuel: st.totalFuel + out.fuelUsed,
+        exportsHi: st.exportsHi,
+        exportsLo: st.exportsLo,
+        constKeys: st.constKeys,
+        metadataJson: st.metadataJson,
+        durableJson: st.durableJson,
+      }
+      return LiveTurn { ok: true, json: out.json, state: nextSt }
+    }
+    return LiveTurn { ok: false, json: out.json, state: st }
+  }
+
+  fn sessionSaveLive {
+    if !st.ok {
+      return u8[](cap: 0)
+    }
+    return serializeV2(st.a, st.mod, st.turnCount, st.totalFuel, st.exportsHi, st.exportsLo, st.constKeys, st.metadataJson, st.durableJson)
+  }
+
+  fn sessionRestoreLive {
+    return deserializeV2(stateBytes, maxMem)
   }
 }

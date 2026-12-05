@@ -265,5 +265,17 @@ view sessionCreateJs(maxMem: int, metadataJson: str): bytes = session.sessionCre
 view sessionEvalJs(stateBytes: bytes, src: str, toolResultsJson: str, fuel: int, maxMem: int): bytes = session.sessionEval(stateBytes, src, toolResultsJson, fuel, maxMem)
 view sessionCallJs(stateBytes: bytes, fnName: str, argsJson: str, toolResultsJson: str, fuel: int, maxMem: int): bytes = session.sessionCall(stateBytes, fnName, argsJson, toolResultsJson, fuel, maxMem)
 view sessionVerifyJs(stateBytes: bytes): str = session.sessionVerify(stateBytes)
+view compileBytecodeJs(src: str): bytes = session.compileBytecodeBytes(src)
+view evalCompiledJs(bcBytes: bytes, toolResultsJson: str, fuel: int, maxMem: int): str = session.evalCompiled(bcBytes, toolResultsJson, fuel, maxMem)
+view sessionCreateLiveJs(maxMem: int, metadataJson: str): session.SessionState = session.sessionCreateLive(maxMem, metadataJson)
+view sessionEvalLiveJs(st: session.SessionState, src: str, toolResultsJson: str, fuel: int, maxMem: int): session.LiveTurn = session.sessionEvalLive(st, src, toolResultsJson, fuel, maxMem)
+view sessionCallLiveJs(st: session.SessionState, fnName: str, argsJson: str, toolResultsJson: str, fuel: int, maxMem: int): session.LiveTurn = session.sessionCallLive(st, fnName, argsJson, toolResultsJson, fuel, maxMem)
+view sessionSaveLiveJs(st: session.SessionState): bytes = session.sessionSaveLive(st)
+view sessionRestoreLiveJs(stateBytes: bytes, maxMem: int): session.SessionState = session.sessionRestoreLive(stateBytes, maxMem)
+view sessionTurnOkJs(t: session.LiveTurn): int = t.ok ? 1 : 0
+view sessionTurnJsonJs(t: session.LiveTurn): str = t.json
+view sessionTurnStateJs(t: session.LiveTurn): session.SessionState = t.state
+view sessionStateOkJs(st: session.SessionState): int = st.ok ? 1 : 0
+view sessionStateErrJs(st: session.SessionState): str = st.errMsg
 
 final state ready

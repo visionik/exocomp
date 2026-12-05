@@ -1346,7 +1346,14 @@ impl {
     doneCb = false
     finalHi = val.HI_PRIM; finalLo = val.PRIM_UNDEFINED
     if cbKind == CB_MAP {
-      a.arrPush(resArr, retHi, retLo)
+      rLen = a.arrLen[resArr]
+      if rLen < a.arrCap[resArr] {
+        rp = a.arrOff[resArr] + rLen
+        a.arrElemHi[rp] = retHi; a.arrElemLo[rp] = retLo
+        a.arrLen[resArr] = rLen + 1
+      } else {
+        a.arrPush(resArr, retHi, retLo)
+      }
     } else if cbKind == CB_FLAT_MAP {
       if retHi == val.HI_ARR {
         rn = a.arrLength(retLo)
@@ -1355,25 +1362,40 @@ impl {
         a.arrPush(resArr, retHi, retLo)
       }
     } else if cbKind == CB_FILTER {
-      if builtins.valToBool(a, retHi, retLo) {
-        el = a.getArrElem(arrH, curIdx); a.arrPush(resArr, el.hi, el.lo)
+      isTrue = retHi == val.HI_PRIM ? (retLo == val.PRIM_TRUE) : (retHi == val.HI_SMI ? (retLo != 0) : builtins.valToBool(a, retHi, retLo))
+      if isTrue {
+        ep = a.arrOff[arrH] + curIdx
+        eh = a.arrElemHi[ep]; el = a.arrElemLo[ep]
+        rLen = a.arrLen[resArr]
+        if rLen < a.arrCap[resArr] {
+          rp = a.arrOff[resArr] + rLen
+          a.arrElemHi[rp] = eh; a.arrElemLo[rp] = el
+          a.arrLen[resArr] = rLen + 1
+        } else {
+          a.arrPush(resArr, eh, el)
+        }
       }
     } else if cbKind == CB_REDUCE {
       frCbAccHi[fp] = retHi; frCbAccLo[fp] = retLo
     } else if cbKind == CB_FIND {
-      if builtins.valToBool(a, retHi, retLo) {
-        el = a.getArrElem(arrH, curIdx); finalHi = el.hi; finalLo = el.lo; doneCb = true
+      isTrue = retHi == val.HI_PRIM ? (retLo == val.PRIM_TRUE) : (retHi == val.HI_SMI ? (retLo != 0) : builtins.valToBool(a, retHi, retLo))
+      if isTrue {
+        ep = a.arrOff[arrH] + curIdx
+        finalHi = a.arrElemHi[ep]; finalLo = a.arrElemLo[ep]; doneCb = true
       }
     } else if cbKind == CB_FIND_INDEX {
-      if builtins.valToBool(a, retHi, retLo) {
+      isTrue = retHi == val.HI_PRIM ? (retLo == val.PRIM_TRUE) : (retHi == val.HI_SMI ? (retLo != 0) : builtins.valToBool(a, retHi, retLo))
+      if isTrue {
         finalHi = val.HI_SMI; finalLo = val.encodeSmiLo(curIdx); doneCb = true
       }
     } else if cbKind == CB_SOME {
-      if builtins.valToBool(a, retHi, retLo) {
+      isTrue = retHi == val.HI_PRIM ? (retLo == val.PRIM_TRUE) : (retHi == val.HI_SMI ? (retLo != 0) : builtins.valToBool(a, retHi, retLo))
+      if isTrue {
         finalHi = val.HI_PRIM; finalLo = val.PRIM_TRUE; doneCb = true
       }
     } else if cbKind == CB_EVERY {
-      if !builtins.valToBool(a, retHi, retLo) {
+      isTrue = retHi == val.HI_PRIM ? (retLo == val.PRIM_TRUE) : (retHi == val.HI_SMI ? (retLo != 0) : builtins.valToBool(a, retHi, retLo))
+      if !isTrue {
         finalHi = val.HI_PRIM; finalLo = val.PRIM_FALSE; doneCb = true
       }
     }
@@ -1401,19 +1423,47 @@ impl {
     }
 
     frCbIdx[fp] = nextIdx
-    elN = a.getArrElem(arrH, nextIdx)
-    idxV = val.mkSmi(nextIdx)
-    fp += 1
-    vmSt[0] = fp
-    if cbKind == CB_REDUCE {
-      vmSt[1] = pushTrapFrame(mod, a, frCbFnLo[fp - 1], val.HI_PRIM, val.PRIM_UNDEFINED, frCbAccHi[fp - 1], frCbAccLo[fp - 1], elN.hi, elN.lo, idxV.hi, idxV.lo, 0, 0, 3, frRetReg[fp - 1], frBase[fp - 1], fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
-    } else if cbKind == CB_MAP_FOREACH {
-      kN = a.getArrElem(elN.lo, 0); vN = a.getArrElem(elN.lo, 1)
-      vmSt[1] = pushTrapFrame(mod, a, frCbFnLo[fp - 1], val.HI_PRIM, val.PRIM_UNDEFINED, vN.hi, vN.lo, kN.hi, kN.lo, 0, 0, 0, 0, 2, frRetReg[fp - 1], frBase[fp - 1], fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
+    epN = a.arrOff[arrH] + nextIdx
+    elNH = a.arrElemHi[epN]; elNL = a.arrElemLo[epN]
+    idxLo = val.encodeSmiLo(nextIdx)
+    fpNew = fp + 1
+    vmSt[0] = fpNew
+    if cbKind == CB_MAP_FOREACH {
+      kN = a.getArrElem(elNL, 0); vN = a.getArrElem(elNL, 1)
+      vmSt[1] = pushTrapFrame(mod, a, frCbFnLo[fp], val.HI_PRIM, val.PRIM_UNDEFINED, vN.hi, vN.lo, kN.hi, kN.lo, 0, 0, 0, 0, 2, frRetReg[fp], frBase[fp], fpNew, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
     } else if cbKind == CB_SET_FOREACH {
-      vmSt[1] = pushTrapFrame(mod, a, frCbFnLo[fp - 1], val.HI_PRIM, val.PRIM_UNDEFINED, elN.hi, elN.lo, elN.hi, elN.lo, 0, 0, 0, 0, 2, frRetReg[fp - 1], frBase[fp - 1], fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
+      vmSt[1] = pushTrapFrame(mod, a, frCbFnLo[fp], val.HI_PRIM, val.PRIM_UNDEFINED, elNH, elNL, elNH, elNL, 0, 0, 0, 0, 2, frRetReg[fp], frBase[fp], fpNew, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
     } else {
-      vmSt[1] = pushTrapFrame(mod, a, frCbFnLo[fp - 1], val.HI_PRIM, val.PRIM_UNDEFINED, elN.hi, elN.lo, idxV.hi, idxV.lo, val.HI_ARR, arrH, 0, 0, 3, frRetReg[fp - 1], frBase[fp - 1], fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
+      // Fast zero-alloc child frame reuse (avoids 26-arg pushTrapFrame on 150k+ HOF iterations!)
+      closH = frCbFnLo[fp]
+      tFn = a.closFnId[closH]
+      needR = mod.fnNumRegs[tFn]
+      cBase = frBase[fp]
+      pB = mod.fnIsArrow[tFn] == 1 ? 0 : 1
+      np = mod.fnNumParams[tFn]
+      if pB == 1 { regsHi[cBase] = val.HI_PRIM; regsLo[cBase] = val.PRIM_UNDEFINED }
+      if cbKind == CB_REDUCE {
+        if np >= 1 { regsHi[cBase + pB] = frCbAccHi[fp]; regsLo[cBase + pB] = frCbAccLo[fp] }
+        if np >= 2 { regsHi[cBase + pB + 1] = elNH; regsLo[cBase + pB + 1] = elNL }
+        if np >= 3 { regsHi[cBase + pB + 2] = val.HI_SMI; regsLo[cBase + pB + 2] = idxLo }
+      } else {
+        if np >= 1 { regsHi[cBase + pB] = elNH; regsLo[cBase + pB] = elNL }
+        if np >= 2 { regsHi[cBase + pB + 1] = val.HI_SMI; regsLo[cBase + pB + 1] = idxLo }
+        if np >= 3 { regsHi[cBase + pB + 2] = val.HI_ARR; regsLo[cBase + pB + 2] = arrH }
+      }
+      remStart = pB + np
+      for r in remStart..needR {
+        regsHi[cBase + r] = val.HI_PRIM
+        regsLo[cBase + r] = val.PRIM_UNDEFINED
+      }
+      frFn[fpNew] = tFn
+      frClos[fpNew] = closH
+      frBase[fpNew] = cBase
+      frPc[fpNew] = 0
+      frRetReg[fpNew] = frRetReg[fp]
+      frIsCtor[fpNew] = 0
+      frCbKind[fpNew] = CB_NONE
+      vmSt[1] = cBase + needR
     }
   }
 
@@ -3774,6 +3824,65 @@ impl {
                 regsHi[base + ra] = val.HI_PRIM
                 regsLo[base + ra] = ok ? val.PRIM_TRUE : val.PRIM_FALSE
               }
+              continue
+            }
+
+            // Hot-path zero-alloc inline dispatch for Array.push and Map/Set.{set,get,has,add}
+            if nfId == builtins.NF_ARR_PUSH && thisHi == val.HI_ARR && argc == 1 && (a.arrFlags[thisLo] & arena.FLAG_FROZEN) == 0 && a.arrLen[thisLo] < a.arrCap[thisLo] {
+              rLen = a.arrLen[thisLo]
+              rp = a.arrOff[thisLo] + rLen
+              a.arrElemHi[rp] = regsHi[argStart]
+              a.arrElemLo[rp] = regsLo[argStart]
+              nLen = rLen + 1
+              a.arrLen[thisLo] = nLen
+              regsHi[base + ra] = val.HI_SMI
+              regsLo[base + ra] = val.encodeSmiLo(nLen)
+              fuel -= 1
+              continue
+            }
+            if nfId == builtins.NF_MAP_GET && thisHi == val.HI_MAP {
+              kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              gv = a.cols.mapGet(thisLo, kH, kL)
+              regsHi[base + ra] = gv.hi; regsLo[base + ra] = gv.lo
+              fuel -= 1
+              continue
+            }
+            if nfId == builtins.NF_MAP_HAS && thisHi == val.HI_MAP {
+              kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              regsHi[base + ra] = val.HI_PRIM
+              regsLo[base + ra] = a.cols.mapHas(thisLo, kH, kL) ? val.PRIM_TRUE : val.PRIM_FALSE
+              fuel -= 1
+              continue
+            }
+            if nfId == builtins.NF_MAP_SET && thisHi == val.HI_MAP {
+              kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              vH = argc >= 2 ? regsHi[argStart + 1] : val.HI_PRIM; vL = argc >= 2 ? regsLo[argStart + 1] : val.PRIM_UNDEFINED
+              cs = a.cols
+              cs.mapSet(thisLo, kH, kL, vH, vL)
+              a.cols = cs
+              regsHi[base + ra] = val.HI_MAP; regsLo[base + ra] = thisLo
+              fuel -= 1
+              continue
+            }
+            if nfId == builtins.NF_SET_HAS && thisHi == val.HI_SET {
+              kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              regsHi[base + ra] = val.HI_PRIM
+              regsLo[base + ra] = a.cols.setHas(thisLo, kH, kL) ? val.PRIM_TRUE : val.PRIM_FALSE
+              fuel -= 1
+              continue
+            }
+            if nfId == builtins.NF_SET_ADD && thisHi == val.HI_SET {
+              kH = argc > 0 ? regsHi[argStart] : val.HI_PRIM; kL = argc > 0 ? regsLo[argStart] : val.PRIM_UNDEFINED
+              if kH == val.HI_STR && a.isRopeStr(kL) { kL = a.ensureInterned(kL) }
+              cs = a.cols
+              cs.setAdd(thisLo, kH, kL)
+              a.cols = cs
+              regsHi[base + ra] = val.HI_SET; regsLo[base + ra] = thisLo
+              fuel -= 1
               continue
             }
 

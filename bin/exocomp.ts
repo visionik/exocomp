@@ -127,12 +127,56 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
     machine = createLiveMachine(wasm, {}, { fuelLimit: 2_147_483_647 });
   }
 
+  const bcCache = new Map<string, Uint8Array>();
+  const BC_CACHE_MAX = 64;
+  function getCachedBytecode(code: string): Uint8Array | string {
+    const hit = bcCache.get(code);
+    if (hit) {
+      bcCache.delete(code);
+      bcCache.set(code, hit);
+      return hit;
+    }
+    const raw = machine.view("compileBytecodeJs", code);
+    const buf = raw instanceof Uint8Array ? new Uint8Array(raw) : new Uint8Array(raw as ArrayLike<number>);
+    if (buf.length > 0 && buf[0] === 0x7b /* '{' */) {
+      return new TextDecoder("utf-8").decode(buf);
+    }
+    if (buf.length >= 16 && buf[0] === 69 && buf[1] === 88 && buf[2] === 79 && buf[3] === 66) {
+      if (bcCache.size >= BC_CACHE_MAX) {
+        const oldest = bcCache.keys().next().value;
+        if (oldest !== undefined) bcCache.delete(oldest);
+      }
+      bcCache.set(code, buf);
+      return buf;
+    }
+    return "";
+  }
+
   return {
     mode,
     cacheHit,
     wasmBytes: wasm.length,
     evalJs(code: string, fuel = 100_000, maxMem = 4 * 1024 * 1024): ExocompEnvelope {
-      const raw = String(machine.view("evalJs", code, fuel, maxMem));
+      const bc = getCachedBytecode(code);
+      const raw =
+        typeof bc === "string"
+          ? bc.length > 0
+            ? bc
+            : String(machine.view("evalJs", code, fuel, maxMem))
+          : String(machine.view("evalCompiledJs", bc, "", fuel, maxMem));
+      const env = JSON.parse(raw) as ExocompEnvelope;
+      const hint = axHintForEnvelope(env);
+      if (hint) env.hint = hint;
+      return env;
+    },
+    evalWithToolsJs(code: string, toolResultsJson = "[]", fuel = 100_000, maxMem = 4 * 1024 * 1024): ExocompEnvelope {
+      const bc = getCachedBytecode(code);
+      const raw =
+        typeof bc === "string"
+          ? bc.length > 0
+            ? bc
+            : String(machine.view("evalWithTools", code, toolResultsJson, fuel, maxMem))
+          : String(machine.view("evalCompiledJs", bc, toolResultsJson, fuel, maxMem));
       const env = JSON.parse(raw) as ExocompEnvelope;
       const hint = axHintForEnvelope(env);
       if (hint) env.hint = hint;
