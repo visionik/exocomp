@@ -268,11 +268,20 @@ static char *dispatch_eval_json(VerinMachine *m, const char *src, size_t srcLen,
 
   // Fallback / explicit --mode dyn: run pure-Verin bytecode VM
   verin_rt_reset_step(hdr);
+  double t0 = now_sec();
   VerinVal vSrc = verin_str_lit(hdr, src, (uint32_t)srcLen);
   VerinVal vRes = exocomp_view_evalJs(m, vSrc, (double)fuel, (double)maxMem);
+  double runUs = (now_sec() - t0) * 1e6;
   size_t rLen = 0;
   const char *rPtr = verin_str_ptr(vRes, &rLen);
-  sb_append(&out, rPtr, rLen);
+  if (rLen >= 2 && rPtr[rLen - 1] == '}') {
+    sb_append(&out, rPtr, rLen - 1);
+    char tbuf[96];
+    snprintf(tbuf, sizeof(tbuf), ",\"backend\":\"dyn-native\",\"runUs\":%.3f}", runUs);
+    sb_puts(&out, tbuf);
+  } else {
+    sb_append(&out, rPtr, rLen);
+  }
   verin_rt_reset_step(hdr);
   if (outRc) *outRc = 0;
   return out.data;
@@ -474,7 +483,7 @@ int main(int argc, char **argv) {
     else if (argv[i][0] != '-') filePath = argv[i];
   }
 
-  VerinMachine *m = exocomp_machine_new(0, 1);
+  VerinMachine *m = exocomp_machine_new(2147483647, 1);
   if (!m) {
     fputs("{\"status\":\"faulted\",\"stage\":\"init\",\"message\":\"exocomp_machine_new failed\"}\n", stdout);
     return 1;

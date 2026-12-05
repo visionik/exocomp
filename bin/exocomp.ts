@@ -121,10 +121,10 @@ export async function loadExocompEngine(mode: "fast" | "safe" = "fast") {
 
   let machine: any;
   if (mode === "fast") {
-    machine = createWasmRtMachine(wasm, {}, undefined, { fuelLimit: 50_000_000 });
+    machine = createWasmRtMachine(wasm, {}, undefined, { fuelLimit: 2_147_483_647 });
   } else {
     const { createLiveMachine } = await import("/home/visionik/projects/statescript/dist/host.js");
-    machine = createLiveMachine(wasm, {}, { fuelLimit: 50_000_000 });
+    machine = createLiveMachine(wasm, {}, { fuelLimit: 2_147_483_647 });
   }
 
   return {
