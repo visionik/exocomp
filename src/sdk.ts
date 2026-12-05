@@ -10,6 +10,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
@@ -49,15 +50,52 @@ export {
 
 const SDK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-/** Persistent warm `exocomp-native --stdio` daemon using lossless `EVALX` framing (<0.5 ms round-trip). */
+interface ExocompNapiAddon {
+  evalAuto(code: string, toolsJson: string, fuel: number, maxMem: number, mode: string): string;
+  sessCreate(maxMem: number, metaJson: string): number;
+  sessEvalSlice(sid: number, code: string, toolsJson: string, fuel: number, sliceFuel: number, maxMem: number): string;
+  sessCallSlice(sid: number, fnName: string, argsJson: string, toolsJson: string, fuel: number, sliceFuel: number, maxMem: number): string;
+  sessResume(sid: number, toolsJson: string, fuel: number, sliceFuel: number, maxMem: number): string;
+  sessSave(sid: number): Uint8Array;
+  sessRestore(bytes: Uint8Array, maxMem: number): string;
+  sessFork(sid: number): string;
+  sessVerify(bytes: Uint8Array): string;
+  sessClose(sid: number): boolean;
+}
+
+let cachedNapi: ExocompNapiAddon | null | undefined;
+function tryLoadNapiAddon(): ExocompNapiAddon | null {
+  if (cachedNapi !== undefined) return cachedNapi;
+  if (process.env.EXOCOMP_DISABLE_NAPI === "1") {
+    cachedNapi = null;
+    return null;
+  }
+  const addonPath = resolve(SDK_ROOT, "native/napi/exocomp.node");
+  if (!existsSync(addonPath)) {
+    cachedNapi = null;
+    return null;
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    cachedNapi = req(addonPath) as ExocompNapiAddon;
+  } catch {
+    cachedNapi = null;
+  }
+  return cachedNapi;
+}
+
+/** Persistent warm `exocomp-native` daemon — prefers zero-IPC in-process N-API addon (`exocomp.node`), falls back to `--stdio`. */
 class NativeJitDaemon {
   private readonly binPath: string;
+  private readonly napi: ExocompNapiAddon | null;
   private proc: ChildProcess | null = null;
   private queue: Array<{ resolve: (v: ExocompEnvelope) => void; reject: (e: Error) => void }> = [];
   private closed = false;
 
   constructor(binPath: string) {
     this.binPath = binPath;
+    const defaultNative = resolve(SDK_ROOT, "native/jit/exocomp-native");
+    this.napi = resolve(binPath) === defaultNative ? tryLoadNapiAddon() : null;
   }
 
   private ensureStarted(): ChildProcess {
@@ -90,6 +128,14 @@ class NativeJitDaemon {
   }
 
   eval(code: string, opts: { mode: string; strictMath: boolean; iters: number; warmup: number; fuel: number; maxMem: number; maxDepth: number }): Promise<ExocompEnvelope> {
+    if (this.napi && !opts.strictMath && opts.iters === 1 && opts.warmup === 0 && opts.maxDepth === 512) {
+      const t0 = performance.now();
+      const raw = this.napi.evalAuto(code, "", opts.fuel, opts.maxMem, opts.mode);
+      const env = JSON.parse(raw) as any;
+      if (typeof env.runUs !== "number") env.runUs = (performance.now() - t0) * 1000;
+      if (!env.backend) env.backend = "dyn-native";
+      return Promise.resolve(env);
+    }
     const child = this.ensureStarted();
     const payload = Buffer.from(code, "utf8");
     const hdr = `EVALX ${opts.mode} ${opts.strictMath ? 1 : 0} ${opts.iters} ${opts.warmup} ${opts.fuel} ${opts.maxMem} ${opts.maxDepth} ${payload.length}\n`;
@@ -101,6 +147,14 @@ class NativeJitDaemon {
   }
 
   evalWithTools(code: string, toolResultsJson: string, opts: { fuel: number; maxMem: number }): Promise<ExocompEnvelope> {
+    if (this.napi) {
+      const t0 = performance.now();
+      const raw = this.napi.evalAuto(code, toolResultsJson, opts.fuel, opts.maxMem, "dyn");
+      const env = JSON.parse(raw) as any;
+      env.runUs = (performance.now() - t0) * 1000;
+      if (!env.backend) env.backend = "dyn-native";
+      return Promise.resolve(env);
+    }
     const child = this.ensureStarted();
     const cBuf = Buffer.from(code, "utf8");
     const tBuf = Buffer.from(toolResultsJson, "utf8");

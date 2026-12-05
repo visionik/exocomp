@@ -1302,9 +1302,24 @@ impl {
         }
       } else if vLo >= strRopeL.len || strRopeL[vLo] >= arena.STR_UNINTERNED {
         off = strOff[vLo]; ln = strLen[vLo]
-        for i in 0..ln {
+        i = 0
+        while i + 16 <= ln {
+          v: u8x16 = u8x16.load(strBytes, off + i)
+          m: boolx16 = (v < 32) || (v == 34) || (v == 92)
+          if !m.any() {
+            for k in 0..16 { sb.push.byte(strBytes[off + i + k]) }
+          } else {
+            for k in 0..16 {
+              c = strBytes[off + i + k]
+              if c >= 32 && c != 34 && c != 92 { sb.push.byte(c) } else { jsonQuoteByteInto(sb, c) }
+            }
+          }
+          i += 16
+        }
+        while i < ln {
           c = strBytes[off + i]
           if c >= 32 && c != 34 && c != 92 { sb.push.byte(c) } else { jsonQuoteByteInto(sb, c) }
+          i += 1
         }
       } else {
         jsonQuoteRopeFast(romBytes, romOff, romLen, strBytes, strOff, strLen, strRopeL, strRopeR, vLo, sb)

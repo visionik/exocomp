@@ -85,22 +85,23 @@ impl {
 
   /// Canonical SameValueZero hash for (owner, kHi, kLo).
   pure fn hashKey(owner: int, kHi: int, kLo: int): int {
+    if kHi >= val.HI_PRIM {
+      return ((owner.wrap.mul(2654435761) ^ kHi).wrap.mul(16777619) ^ kLo).wrap.mul(16777619)
+    }
     ch = kHi
     cl = kLo
-    if kHi < val.HI_PRIM {
-      f = f64.fromHalves(kLo, kHi)
-      if f != f {
-        ch = val.CANON_NAN_HI
-        cl = 0
-      } else if f == 0.0 {
+    f = f64.fromHalves(kLo, kHi)
+    if f != f {
+      ch = val.CANON_NAN_HI
+      cl = 0
+    } else if f == 0.0 {
+      ch = val.HI_SMI
+      cl = 0
+    } else {
+      iv = val.toInt32(f)
+      if iv + 0.0 == f {
         ch = val.HI_SMI
-        cl = 0
-      } else {
-        iv = val.toInt32(f)
-        if iv + 0.0 == f {
-          ch = val.HI_SMI
-          cl = val.encodeSmiLo(iv)
-        }
+        cl = val.encodeSmiLo(iv)
       }
     }
     h = owner.wrap.mul(2654435761)
@@ -113,12 +114,17 @@ impl {
     if s.hashCap == 0 { return -1 }
     mask = s.hashCap - 1
     slot = hashKey(owner, kHi, kLo) & mask
+    fastTag = kHi >= val.HI_PRIM
     while true {
       ent = s.hashBuckets[slot]
       if ent == 0 { return -1 }
       eid = ent - 1
-      if s.entState[eid] == ENTRY_LIVE && s.entOwner[eid] == owner && sameValueZero(s.entKeyHi[eid], s.entKeyLo[eid], kHi, kLo) {
-        return eid
+      if s.entState[eid] == ENTRY_LIVE && s.entOwner[eid] == owner {
+        if fastTag {
+          if s.entKeyHi[eid] == kHi && s.entKeyLo[eid] == kLo { return eid }
+        } else if sameValueZero(s.entKeyHi[eid], s.entKeyLo[eid], kHi, kLo) {
+          return eid
+        }
       }
       slot = (slot + 1) & mask
     }
@@ -127,8 +133,8 @@ impl {
 
   fn hashInsert(var s: CollectionSlab, eid: int, owner: int, kHi: int, kLo: int) {
     if s.hashCap == 0 {
-      s.hashCap = 64
-      s.hashBuckets = u32[64]
+      s.hashCap = 256
+      s.hashBuckets = u32[256]
       s.hashUsed = 0
     } else if (s.hashUsed + 1) * 5 >= s.hashCap * 3 {
       // Count live entries to avoid unbounded growth from deletes/clears

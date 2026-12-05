@@ -363,6 +363,10 @@ interface {
     pure fn strCompare(self, h1: int, h2: int): int
     fn strConcat(var self, h1: int, h2: int): int
     fn strConcatSmi(var self, h1: int, n: int): int
+    fn startMutStr(var self, h1: int, h2: int): int
+    fn appendHandleToMutStr(var self, strId: int, h2: int): bool
+    fn arrAllocExact(var self, len: int): int
+    fn arrCopyRangeSimd(var self, dstArr: int, dstOff: int, srcArr: int, srcOff: int, count: int)
 
     // Object operations
     fn allocIcSlot(var self, keyHandle: int): int
@@ -473,15 +477,31 @@ impl {
       idx = val.handleIndex(handle)
       if a.romStrLen[idx] != length { return false }
       off = a.romStrOff[idx]
-      for i in 0..length {
+      i = 0
+      while i + 16 <= length {
+        v1: u8x16 = u8x16.load(a.romStrBytes, off + i)
+        v2: u8x16 = u8x16.load(buf, bOff + i)
+        if !(v1 == v2).all() { return false }
+        i += 16
+      }
+      while i < length {
         if a.romStrBytes[off + i] != buf[bOff + i] { return false }
+        i += 1
       }
       return true
     }
     if a.strLen[handle] != length { return false }
     off = a.strOff[handle]
-    for i in 0..length {
+    i = 0
+    while i + 16 <= length {
+      v1: u8x16 = u8x16.load(a.strBytes, off + i)
+      v2: u8x16 = u8x16.load(buf, bOff + i)
+      if !(v1 == v2).all() { return false }
+      i += 16
+    }
+    while i < length {
       if a.strBytes[off + i] != buf[bOff + i] { return false }
+      i += 1
     }
     return true
   }
@@ -1280,6 +1300,93 @@ impl {
     if n1 < n2 { return -1 }
     if n1 > n2 { return 1 }
     return 0
+  }
+
+  fn appendStrHandleBytes(var a: Arena, h: int) {
+    if val.isRomHandle(h) {
+      ri = val.handleIndex(h)
+      off = a.romStrOff[ri]; ln = a.romStrLen[ri]
+      for i in 0..ln { a.strBytes.push(a.romStrBytes[off + i]) }
+      return
+    }
+    if !a.isRopeStr(h) {
+      off = a.strOff[h]; ln = a.strLen[h]
+      for i in 0..ln { a.strBytes.push(a.strBytes[off + i]) }
+      return
+    }
+    s = a.strToVerin(h)
+    n = s.len
+    for i in 0..n { a.strBytes.push(s.byte(i)) }
+  }
+
+  fn Arena.startMutStr {
+    n1 = self.strLength(h1)
+    n2 = self.strLength(h2)
+    tot = n1 + n2
+    if !self.chargeMem(tot + 16) {
+      return val.mkRomHandle(ROM_STR_EMPTY)
+    }
+    off = self.strBytes.len
+    appendStrHandleBytes(self, h1)
+    appendStrHandleBytes(self, h2)
+    id = self.strCount
+    self.strOff.push(off)
+    self.strLen.push(tot)
+    self.strHash.push(0)
+    self.strRopeL.push(STR_UNINTERNED)
+    self.strRopeR.push(NULL_HANDLE)
+    self.strCount += 1
+    return id
+  }
+
+  fn Arena.appendHandleToMutStr {
+    if strId >= self.strCount || self.strRopeL[strId] != STR_UNINTERNED { return false }
+    if self.strOff[strId] + self.strLen[strId] != self.strBytes.len { return false }
+    n2 = self.strLength(h2)
+    if n2 == 0 { return true }
+    if !self.chargeMem(n2) { return false }
+    appendStrHandleBytes(self, h2)
+    self.strLen[strId] = self.strLen[strId] + n2
+    return true
+  }
+
+  fn Arena.arrAllocExact {
+    cap = len > 0 ? len : 0
+    if !self.chargeMem(24 + cap * 8) {
+      return NULL_HANDLE
+    }
+    off = self.arrElemHi.len
+    if cap > 0 {
+      self.arrElemHi.resize(off + cap)
+      self.arrElemLo.resize(off + cap)
+    }
+    id = self.arrCount
+    self.arrOff.push(off)
+    self.arrLen.push(len)
+    self.arrCap.push(cap)
+    self.arrFlags.push(FLAG_EXTENSIBLE)
+    self.arrPropsObj.push(NULL_HANDLE)
+    self.arrNextFree.push(NULL_HANDLE)
+    self.arrCount += 1
+    return id
+  }
+
+  fn Arena.arrCopyRangeSimd {
+    sBase = self.arrOff[srcArr] + srcOff
+    dBase = self.arrOff[dstArr] + dstOff
+    i = 0
+    while i + 4 <= count {
+      vh: u32x4 = u32x4.load(self.arrElemHi, sBase + i)
+      vl: u32x4 = u32x4.load(self.arrElemLo, sBase + i)
+      vh.store(self.arrElemHi, dBase + i)
+      vl.store(self.arrElemLo, dBase + i)
+      i += 4
+    }
+    while i < count {
+      self.arrElemHi[dBase + i] = self.arrElemHi[sBase + i]
+      self.arrElemLo[dBase + i] = self.arrElemLo[sBase + i]
+      i += 1
+    }
   }
 
   fn Arena.strConcat {

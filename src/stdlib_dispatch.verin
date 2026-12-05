@@ -551,28 +551,55 @@ impl {
       return arr
     }
     if vHi == val.HI_MAP {
-      arr = a.allocArr(a.cols.mapSize[vLo])
+      msz = a.cols.mapSize[vLo]
+      arr = a.arrAllocExact(msz)
+      if arr == arena.NULL_HANDLE || msz == 0 { return arr }
+      dOff = a.arrOff[arr]
+      if !a.chargeMem(msz * 40) { return arr }
+      elemBase = a.arrElemHi.len
+      a.arrElemHi.resize(elemBase + msz * 2)
+      a.arrElemLo.resize(elemBase + msz * 2)
+      firstInner = a.arrCount
+      idx = 0
       e = a.cols.mapHead[vLo]
-      while e != collections.NO_ENTRY {
+      while e != collections.NO_ENTRY && idx < msz {
         if a.cols.entState[e] == collections.ENTRY_LIVE {
-          pair = a.allocArr(2)
-          a.arrPush(pair, a.cols.entKeyHi[e], a.cols.entKeyLo[e])
-          a.arrPush(pair, a.cols.entValHi[e], a.cols.entValLo[e])
-          a.arrPush(arr, val.HI_ARR, pair)
+          a.arrElemHi[dOff + idx] = val.HI_ARR
+          a.arrElemLo[dOff + idx] = firstInner + idx
+          a.arrElemHi[elemBase + idx * 2] = a.cols.entKeyHi[e]
+          a.arrElemLo[elemBase + idx * 2] = a.cols.entKeyLo[e]
+          a.arrElemHi[elemBase + idx * 2 + 1] = a.cols.entValHi[e]
+          a.arrElemLo[elemBase + idx * 2 + 1] = a.cols.entValLo[e]
+          a.arrOff.push(elemBase + idx * 2)
+          a.arrLen.push(2)
+          a.arrCap.push(2)
+          a.arrFlags.push(arena.FLAG_EXTENSIBLE)
+          a.arrPropsObj.push(arena.NULL_HANDLE)
+          a.arrNextFree.push(arena.NULL_HANDLE)
+          idx += 1
         }
         e = a.cols.entNext[e]
       }
+      a.arrCount = firstInner + idx
+      a.arrLen[arr] = idx
       return arr
     }
     if vHi == val.HI_SET {
-      arr = a.allocArr(a.cols.setSize[vLo])
+      ssz = a.cols.setSize[vLo]
+      arr = a.arrAllocExact(ssz)
+      if arr == arena.NULL_HANDLE || ssz == 0 { return arr }
+      dOff = a.arrOff[arr]
+      idx = 0
       e = a.cols.setHead[vLo]
-      while e != collections.NO_ENTRY {
+      while e != collections.NO_ENTRY && idx < ssz {
         if a.cols.entState[e] == collections.ENTRY_LIVE {
-          a.arrPush(arr, a.cols.entKeyHi[e], a.cols.entKeyLo[e])
+          a.arrElemHi[dOff + idx] = a.cols.entKeyHi[e]
+          a.arrElemLo[dOff + idx] = a.cols.entKeyLo[e]
+          idx += 1
         }
         e = a.cols.entNext[e]
       }
+      a.arrLen[arr] = idx
       return arr
     }
     if vHi == val.HI_VIEW && a.bufs.viewKind[vLo] != typed_array.KIND_DATAVIEW {
