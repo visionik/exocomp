@@ -15,6 +15,37 @@ import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { explainCode, loadExocompEngine, renderToolsDts, type ExocompEnvelope } from "../bin/exocomp.ts";
+import {
+  Host,
+  HostFailure,
+  SuspendError,
+  checkValueDepth,
+  resolveHostTool,
+  type HostCallContext,
+  type HostDurableFnSpec,
+  type HostFnSpec,
+  type HostToolMap,
+  type ObserveOutcome,
+} from "./host.ts";
+
+export {
+  Host,
+  HostFailure,
+  SuspendError,
+  type HostCallContext,
+  type HostCallable,
+  type HostDurableFnSpec,
+  type HostEntry,
+  type HostFnOptions,
+  type HostFnSpec,
+  type HostMissingResult,
+  type HostNamespaceOptions,
+  type HostNamespaceSpec,
+  type HostObserveHooks,
+  type HostObservedSpec,
+  type HostToolMap,
+  type ObserveOutcome,
+} from "./host.ts";
 
 const SDK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -274,6 +305,10 @@ export interface ExocompSandbox {
   compileExoj(code: string, opts?: ExojCompileOptions): ExojCompileResult;
   /** Evaluate via standalone Pure-Verin native binary (`native/jit/exocomp-native`), falling back to `evalHybrid`. */
   evalNativeJit(code: string, opts?: NativeJitEvalOptions): Promise<ExocompEnvelope>;
+  /** Create a stateful Code Mode REPL session backed by EXOC v2 binary snapshots. */
+  createSession(opts?: ExocompSessionOptions): ExocompSession;
+  /** Restore a stateful Code Mode REPL session from EXOC v2 binary bytes (or durable bundle). */
+  restoreSession(bytes: Uint8Array, opts?: ExocompSessionOptions): ExocompSession;
   close(): void;
 }
 
@@ -914,6 +949,28 @@ export async function createExocompSandbox(options: SandboxOptions = {}): Promis
       return env;
     },
 
+    createSession(sessionOpts?: ExocompSessionOptions): ExocompSession {
+      return buildSessionOverEngine(eng, false, {
+        ...sessionOpts,
+        limits: {
+          fuel: sessionOpts?.limits?.fuel ?? defaultFuel,
+          maxMem: sessionOpts?.limits?.maxMem ?? defaultMaxMem,
+          ...sessionOpts?.limits,
+        },
+      });
+    },
+
+    restoreSession(bytes: Uint8Array, sessionOpts?: ExocompSessionOptions): ExocompSession {
+      return buildSessionOverEngine(eng, false, {
+        ...sessionOpts,
+        limits: {
+          fuel: sessionOpts?.limits?.fuel ?? defaultFuel,
+          maxMem: sessionOpts?.limits?.maxMem ?? defaultMaxMem,
+          ...sessionOpts?.limits,
+        },
+      }, bytes);
+    },
+
     close(): void {
       if (!closed) {
         closed = true;
@@ -1116,4 +1173,474 @@ export async function createExocompPool(opts?: ExocompPoolOptions): Promise<Exoc
   };
 
   return pool;
+}
+
+// ============================================================================
+// Phase 3: Stateful Code Mode REPL Sessions + Durable Host ABI + O(1) Fork
+// ============================================================================
+
+export interface ExocompSessionLimits {
+  fuel?: number;
+  maxMem?: number;
+  maxOutputBytes?: number;
+  maxValueDepth?: number;
+  sliceMs?: number;
+  maxTurnsPerEval?: number;
+}
+
+export interface ExocompSessionOptions {
+  engine?: "fast" | "safe";
+  tools?: HostToolMap;
+  limits?: ExocompSessionLimits;
+  metadata?: unknown;
+  /** Keep checkpoint bytes per turn for instant `rollback()` / time-travel (default: true). */
+  keepHistory?: boolean;
+  /** Force save -> verify -> restore round-trip on every turn (also enabled via EXOCOMP_ROUNDTRIP=1). */
+  roundtripVerify?: boolean;
+}
+
+export interface SessionEvalOptions {
+  fuel?: number;
+  maxMem?: number;
+  signal?: AbortSignal;
+  /** If true and a `Host.durableFn` starts a job, suspend immediately after `start()` and return pending durable token bundle. */
+  suspendOnDurable?: boolean;
+}
+
+export interface SessionVerifyInfo {
+  status: string;
+  ok?: boolean;
+  version?: number;
+  byteLen?: number;
+  turnCount?: number;
+  totalFuel?: number;
+  objCount?: number;
+  strCount?: number;
+  fnCount?: number;
+  romHash?: string;
+  vars?: string[];
+  metadata?: unknown;
+  kind?: string;
+  message?: string;
+}
+
+export interface SessionEvalResult extends ExocompEnvelope {
+  turns: number;
+  toolCalls: number;
+  suggestions?: readonly string[];
+  truncated?: boolean;
+  /** Present when suspended mid-durable-job (can be saved and resumed in another process). */
+  durableTokens?: Record<string, { name: string; token: unknown }>;
+}
+
+export interface ExocompSession {
+  readonly id: string;
+  readonly label: string;
+  eval(code: string, opts?: SessionEvalOptions): Promise<SessionEvalResult>;
+  call(fnName: string, args?: unknown[], opts?: SessionEvalOptions): Promise<SessionEvalResult>;
+  /** Resume a suspended session with pending durable jobs (calls `wait(token)` without re-running `start()`). */
+  resumeDurable(opts?: SessionEvalOptions): Promise<SessionEvalResult>;
+  /** Return signed `EXOC v2` binary snapshot (or durable bundle if a durable job is suspended). */
+  save(): { bytes: Uint8Array; meta: SessionVerifyInfo };
+  /** Instant O(1) branch sharing the current EXOC v2 snapshot bytes. */
+  fork(label?: string): ExocompSession;
+  /** List saved checkpoint turns (0 = initial empty session). */
+  history(): Array<{ turn: number; bytesLen: number }>;
+  /** Time-travel back to a previous turn checkpoint (default: previous turn). */
+  rollback(turnIndex?: number): boolean;
+  /** Return currently persisted top-level variable & function names. */
+  vars(): string[];
+  /** Verify current EXOC v2 snapshot integrity without executing guest code. */
+  verify(): SessionVerifyInfo;
+  close(): void;
+}
+
+// Durable envelope header ("EXOD" = EXOC v2 + pending durable host job metadata)
+const EXOD_MAGIC = new Uint8Array([69, 88, 79, 68]); // "EXOD"
+
+interface PendingDurableState {
+  code: string;
+  callKind: "eval" | "call";
+  fnName?: string;
+  argsJson?: string;
+  resolvedResults: Array<{ id: number; ok: boolean; value?: unknown; error?: string }>;
+  pendingCalls: Array<{ id: number; name: string; key: string; token: unknown }>;
+}
+
+function packDurableBundle(exocV2: Uint8Array, pending: PendingDurableState): Uint8Array {
+  const metaBytes = new TextEncoder().encode(JSON.stringify(pending));
+  const out = new Uint8Array(4 + 4 + metaBytes.length + exocV2.length);
+  out.set(EXOD_MAGIC, 0);
+  new DataView(out.buffer).setUint32(4, metaBytes.length, true);
+  out.set(metaBytes, 8);
+  out.set(exocV2, 8 + metaBytes.length);
+  return out;
+}
+
+function unpackDurableBundle(raw: Uint8Array): { exocV2: Uint8Array; pending: PendingDurableState | null } {
+  if (
+    raw.length >= 8 &&
+    raw[0] === 69 && raw[1] === 88 && raw[2] === 79 && raw[3] === 68
+  ) {
+    const metaLen = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(4, true);
+    if (8 + metaLen <= raw.length) {
+      const metaText = new TextDecoder("utf-8").decode(raw.subarray(8, 8 + metaLen));
+      const pending = JSON.parse(metaText) as PendingDurableState;
+      const exocV2 = new Uint8Array(raw.subarray(8 + metaLen));
+      return { exocV2, pending };
+    }
+  }
+  return { exocV2: new Uint8Array(raw), pending: null };
+}
+
+let sessionSeq = 0;
+
+function buildSessionOverEngine(
+  eng: Awaited<ReturnType<typeof loadExocompEngine>>,
+  ownsEngine: boolean,
+  options: ExocompSessionOptions = {},
+  initialBytes?: Uint8Array,
+  label = "main",
+): ExocompSession {
+  const id = `sess_${++sessionSeq}_${Date.now().toString(36)}`;
+  const tools: HostToolMap = options.tools ?? {};
+  const defaultFuel = options.limits?.fuel ?? 1_000_000;
+  const defaultMaxMem = options.limits?.maxMem ?? 8 * 1024 * 1024;
+  const maxOutputBytes = options.limits?.maxOutputBytes ?? 0;
+  const maxValueDepth = options.limits?.maxValueDepth ?? 64;
+  const maxTurnsPerEval = options.limits?.maxTurnsPerEval ?? 32;
+  const keepHistory = options.keepHistory ?? true;
+  const roundtripVerify = options.roundtripVerify ?? process.env.EXOCOMP_ROUNDTRIP === "1";
+
+  let stateBytes: Uint8Array;
+  let pendingDurable: PendingDurableState | null = null;
+  if (initialBytes) {
+    const unpacked = unpackDurableBundle(initialBytes);
+    const vr = eng.sessionVerifyJs(unpacked.exocV2);
+    if (!vr || vr.status !== "completed" || vr.ok !== true) {
+      throw new Error(`Invalid EXOC v2 session snapshot: ${vr?.message ?? "verification failed"}`);
+    }
+    stateBytes = unpacked.exocV2;
+    pendingDurable = unpacked.pending;
+  } else {
+    stateBytes = eng.sessionCreateJs(defaultMaxMem, JSON.stringify(options.metadata ?? null));
+  }
+
+  const checkpoints: Uint8Array[] = [stateBytes];
+  let closed = false;
+  let callCounter = 0;
+
+  const enforceOutputCap = (env: SessionEvalResult): SessionEvalResult => {
+    if (maxOutputBytes <= 0 || env.value === undefined) return env;
+    const serialized = JSON.stringify(env.value) ?? "";
+    const byteLen = Buffer.byteLength(serialized, "utf8");
+    if (byteLen <= maxOutputBytes) return env;
+    env.value = serialized.slice(0, maxOutputBytes);
+    env.truncated = true;
+    return env;
+  };
+
+  const runHooksBefore = async (hooks: readonly { before?: (c: HostCallContext) => void | Promise<void> }[], ctx: HostCallContext) => {
+    for (const h of hooks) {
+      if (h.before) await h.before(ctx);
+    }
+  };
+  const runHooksAfter = async (
+    hooks: readonly { after?: (c: HostCallContext, o: ObserveOutcome) => void | Promise<void> }[],
+    ctx: HostCallContext,
+    outcome: ObserveOutcome,
+  ) => {
+    for (let i = hooks.length - 1; i >= 0; i--) {
+      const h = hooks[i]!;
+      if (h.after) await h.after(ctx, outcome);
+    }
+  };
+
+  const driveExecution = async (
+    kind: "eval" | "call",
+    payload: { code?: string; fnName?: string; argsJson?: string },
+    opts: SessionEvalOptions = {},
+    resumePending?: PendingDurableState,
+  ): Promise<SessionEvalResult> => {
+    if (closed) throw new Error("ExocompSession is closed");
+    const fuel = opts.fuel ?? defaultFuel;
+    const maxMem = opts.maxMem ?? defaultMaxMem;
+    const ac = new AbortController();
+    const onAbort = () => ac.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) ac.abort(opts.signal.reason);
+      else opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    let sliceTimer: ReturnType<typeof setTimeout> | undefined;
+    if (options.limits?.sliceMs && options.limits.sliceMs > 0) {
+      sliceTimer = setTimeout(() => ac.abort(new Error(`SliceExceeded (${options.limits!.sliceMs}ms)`)), options.limits.sliceMs);
+    }
+
+    const baseState = stateBytes;
+    let resolvedResults: Array<{ id: number; ok: boolean; value?: unknown; error?: string }> =
+      resumePending ? [...resumePending.resolvedResults] : [];
+    let toolCalls = 0;
+    let turns = 0;
+
+    try {
+      // If resuming durable tokens, wait() on them first without ever re-calling start()!
+      if (resumePending && resumePending.pendingCalls.length > 0) {
+        const waited = await Promise.all(
+          resumePending.pendingCalls.map(async (pc) => {
+            const resolved = resolveHostTool(tools, pc.name);
+            if (!resolved.ok || resolved.tool.spec.__exoHostKind !== "durableFn") {
+              return { id: pc.id, ok: false, error: `Durable tool '${pc.name}' not found on resume` };
+            }
+            const spec = resolved.tool.spec as HostDurableFnSpec<any>;
+            const ctx: HostCallContext = {
+              key: pc.key,
+              path: resolved.tool.path,
+              args: [],
+              signal: ac.signal,
+              suspending: () => false,
+            };
+            const t0 = performance.now();
+            try {
+              const val = await spec.wait(pc.token, ctx);
+              checkValueDepth(val, maxValueDepth);
+              await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
+              return { id: pc.id, ok: true, value: val };
+            } catch (err: any) {
+              const dur = performance.now() - t0;
+              if (ac.signal.aborted) {
+                if (spec.cancel) await spec.cancel(pc.token);
+                await runHooksAfter(resolved.tool.hooks, ctx, { status: "interrupted", durationMs: dur });
+                return { id: pc.id, ok: false, error: "Aborted" };
+              }
+              await runHooksAfter(resolved.tool.hooks, ctx, { status: "failure", error: err, durationMs: dur });
+              return { id: pc.id, ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+          }),
+        );
+        resolvedResults.push(...waited);
+        pendingDurable = null;
+      }
+
+      while (true) {
+        if (ac.signal.aborted) {
+          return { status: "aborted", kind: "AbortError", message: String(ac.signal.reason ?? "Aborted"), turns, toolCalls };
+        }
+        turns += 1;
+        const toolJson = resolvedResults.length > 0 ? JSON.stringify(resolvedResults) : "";
+        const step =
+          kind === "eval"
+            ? eng.sessionEvalJs(baseState, payload.code!, toolJson, fuel, maxMem)
+            : eng.sessionCallJs(baseState, payload.fnName!, payload.argsJson ?? "[]", toolJson, fuel, maxMem);
+
+        if (step.envelope.status !== "suspended") {
+          if (step.envelope.status === "completed" && step.stateBytes) {
+            if (roundtripVerify) {
+              const vr = eng.sessionVerifyJs(step.stateBytes);
+              if (!vr.ok) throw new Error(`EXOCOMP_ROUNDTRIP verify failed: ${vr.message}`);
+            }
+            stateBytes = step.stateBytes;
+            pendingDurable = null;
+            if (keepHistory) checkpoints.push(stateBytes);
+          }
+          return enforceOutputCap({ ...step.envelope, turns, toolCalls });
+        }
+
+        if (turns >= maxTurnsPerEval) {
+          return {
+            status: "faulted",
+            kind: "MaxTurnsExceeded",
+            message: `Session exceeded maxTurnsPerEval (${maxTurnsPerEval})`,
+            turns,
+            toolCalls,
+          };
+        }
+
+        const calls: Array<{ id: number; name: string; args: unknown[] }> = Array.isArray((step.envelope as any).calls)
+          ? (step.envelope as any).calls
+          : [];
+        toolCalls += calls.length;
+
+        const startedDurables: Array<{ id: number; name: string; key: string; token: unknown }> = [];
+        const batchResults = await Promise.all(
+          calls.map(async (c) => {
+            const cArgs = Array.isArray(c.args) ? c.args : [];
+            const callKey = `${id}:${c.name}:${++callCounter}`;
+            const resolved = resolveHostTool(tools, c.name);
+            if (!resolved.ok) {
+              const sug = resolved.suggestions.length > 0 ? ` Did you mean: ${resolved.suggestions.join(", ")}?` : "";
+              return {
+                id: c.id,
+                ok: false,
+                error: `${resolved.message}.${sug}`,
+                suggestions: resolved.suggestions,
+              };
+            }
+            try {
+              checkValueDepth(cArgs, maxValueDepth);
+            } catch (e: any) {
+              return { id: c.id, ok: false, error: e.message };
+            }
+            const ctx: HostCallContext = {
+              key: callKey,
+              path: resolved.tool.path,
+              args: cArgs,
+              signal: ac.signal,
+              suspending: () => Boolean(opts.suspendOnDurable),
+            };
+            const t0 = performance.now();
+            try {
+              await runHooksBefore(resolved.tool.hooks, ctx);
+              if (resolved.tool.spec.__exoHostKind === "durableFn") {
+                const dSpec = resolved.tool.spec as HostDurableFnSpec<any>;
+                const token = await dSpec.start(cArgs, ctx);
+                if (opts.suspendOnDurable) {
+                  startedDurables.push({ id: c.id, name: c.name, key: callKey, token });
+                  return null; // suspend cleanly without firing `after` hook!
+                }
+                const val = await dSpec.wait(token, ctx);
+                checkValueDepth(val, maxValueDepth);
+                await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
+                return { id: c.id, ok: true, value: val };
+              }
+              const fSpec = resolved.tool.spec as HostFnSpec;
+              const val = await fSpec.fn(cArgs, ctx);
+              checkValueDepth(val, maxValueDepth);
+              await runHooksAfter(resolved.tool.hooks, ctx, { status: "success", value: val, durationMs: performance.now() - t0 });
+              return { id: c.id, ok: true, value: val };
+            } catch (err: any) {
+              const dur = performance.now() - t0;
+              const outcome: ObserveOutcome = ac.signal.aborted
+                ? { status: "interrupted", durationMs: dur }
+                : { status: "failure", error: err, durationMs: dur };
+              await runHooksAfter(resolved.tool.hooks, ctx, outcome);
+              if (err instanceof HostFailure) {
+                const sug = err.suggestions.length > 0 ? ` (suggestions: ${err.suggestions.join(", ")})` : "";
+                return { id: c.id, ok: false, error: `[${err.kind}] ${err.message}${sug}` };
+              }
+              return { id: c.id, ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+          }),
+        );
+
+        if (startedDurables.length > 0) {
+          for (const r of batchResults) {
+            if (r !== null) resolvedResults.push({ id: r.id, ok: r.ok, value: (r as any).value, error: (r as any).error });
+          }
+          pendingDurable = {
+            code: payload.code ?? "",
+            callKind: kind,
+            fnName: payload.fnName,
+            argsJson: payload.argsJson,
+            resolvedResults,
+            pendingCalls: startedDurables,
+          };
+          const durableTokens: Record<string, { name: string; token: unknown }> = {};
+          for (const d of startedDurables) durableTokens[d.key] = { name: d.name, token: d.token };
+          return {
+            status: "suspended",
+            turns,
+            toolCalls,
+            durableTokens,
+          };
+        }
+
+        for (const r of batchResults) {
+          if (r !== null) resolvedResults.push({ id: r.id, ok: r.ok, value: (r as any).value, error: (r as any).error });
+        }
+      }
+    } finally {
+      if (sliceTimer) clearTimeout(sliceTimer);
+      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+    }
+  };
+
+  const session: ExocompSession = {
+    id,
+    label,
+
+    eval(code: string, opts?: SessionEvalOptions): Promise<SessionEvalResult> {
+      return driveExecution("eval", { code }, opts);
+    },
+
+    call(fnName: string, args: unknown[] = [], opts?: SessionEvalOptions): Promise<SessionEvalResult> {
+      return driveExecution("call", { fnName, argsJson: JSON.stringify(args) }, opts);
+    },
+
+    resumeDurable(opts?: SessionEvalOptions): Promise<SessionEvalResult> {
+      if (!pendingDurable) {
+        return Promise.resolve({
+          status: "rejected",
+          kind: "SessionError",
+          message: "No suspended durable calls to resume",
+          turns: 0,
+          toolCalls: 0,
+        });
+      }
+      const snap = pendingDurable;
+      return driveExecution(
+        snap.callKind,
+        { code: snap.code, fnName: snap.fnName, argsJson: snap.argsJson },
+        opts,
+        snap,
+      );
+    },
+
+    save(): { bytes: Uint8Array; meta: SessionVerifyInfo } {
+      const meta = eng.sessionVerifyJs(stateBytes) as SessionVerifyInfo;
+      const bytes = pendingDurable ? packDurableBundle(stateBytes, pendingDurable) : new Uint8Array(stateBytes);
+      return { bytes, meta };
+    },
+
+    fork(forkLabel?: string): ExocompSession {
+      const saved = session.save().bytes;
+      return buildSessionOverEngine(eng, false, options, saved, forkLabel ?? `${label}-fork`);
+    },
+
+    history(): Array<{ turn: number; bytesLen: number }> {
+      return checkpoints.map((b, idx) => ({ turn: idx, bytesLen: b.length }));
+    },
+
+    rollback(turnIndex?: number): boolean {
+      if (checkpoints.length <= 1) return false;
+      const target = turnIndex === undefined ? checkpoints.length - 2 : turnIndex;
+      if (target < 0 || target >= checkpoints.length) return false;
+      stateBytes = checkpoints[target]!;
+      checkpoints.length = target + 1;
+      pendingDurable = null;
+      return true;
+    },
+
+    vars(): string[] {
+      const vr = eng.sessionVerifyJs(stateBytes) as SessionVerifyInfo;
+      return Array.isArray(vr?.vars) ? vr.vars : [];
+    },
+
+    verify(): SessionVerifyInfo {
+      return eng.sessionVerifyJs(stateBytes) as SessionVerifyInfo;
+    },
+
+    close(): void {
+      if (!closed) {
+        closed = true;
+        if (ownsEngine) eng.close();
+      }
+    },
+  };
+
+  return session;
+}
+
+/** Create a standalone zero-capability stateful Code Mode REPL session (`EXOC v2` backed). */
+export async function createExocompSession(options: ExocompSessionOptions = {}): Promise<ExocompSession> {
+  const eng = await loadExocompEngine(options.engine ?? "fast");
+  return buildSessionOverEngine(eng, true, options);
+}
+
+/** Restore a standalone stateful Code Mode REPL session from signed `EXOC v2` (or `EXOD` durable) bytes. */
+export async function restoreExocompSession(
+  bytes: Uint8Array,
+  options: ExocompSessionOptions = {},
+): Promise<ExocompSession> {
+  const eng = await loadExocompEngine(options.engine ?? "fast");
+  return buildSessionOverEngine(eng, true, options, bytes);
 }

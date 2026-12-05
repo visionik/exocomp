@@ -237,7 +237,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const listRes = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     assert.deepEqual(
       listRes.result.tools.map((t: any) => t.name),
-      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume", "exocomp_batch", "exocomp_explain", "exocomp_stats", "exocomp_profile"],
+      ["exocomp_eval", "exocomp_eval_hybrid", "exocomp_check", "exocomp_dts", "exocomp_trace", "exocomp_aot", "exocomp_snapshot", "exocomp_resume", "exocomp_batch", "exocomp_explain", "exocomp_stats", "exocomp_profile", "exocomp_session_create", "exocomp_session_eval", "exocomp_session_fork", "exocomp_session_snapshot"],
     );
     const evalCall = await mcpRpc({
       jsonrpc: "2.0",
@@ -952,7 +952,7 @@ return u.name.toUpperCase() + ":" + u.score;`,
     const capsDoc = JSON.parse(mcpResLines[2].result.contents[0].text);
     assert.equal(capsDoc.caps, "none");
     assert.equal(capsDoc.security.evalDisabled, true);
-    assert.equal(capsDoc.tools.length, 12);
+    assert.equal(capsDoc.tools.length, 16);
     const statsDoc = JSON.parse(mcpResLines[4].result.contents[0].text);
     assert.equal(statsDoc.totalEvals, 1);
     assert.equal(statsDoc.tier0Evals, 1);

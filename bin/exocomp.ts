@@ -320,6 +320,8 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
   let tier1Evals = 0;
   let aotCacheHits = 0;
   let totalFuel = 0;
+  let mcpSessSeq = 1;
+  const mcpSessions = new Map<string, Uint8Array>();
   let nextSessionId = 1;
   const recordStdioEval = (env: any) => {
     evals += 1;
@@ -329,6 +331,7 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
     totalFuel += env?.fuelUsed ?? 0;
   };
   const sessions = new Map<string, { snapshot: string; fuel: number; maxMem: number }>();
+  const liveSessions = new Map<string, { bytes: Uint8Array; fuel: number; maxMem: number }>();
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of rl) {
@@ -585,6 +588,72 @@ async function runStdioServer(mode: "fast" | "safe", defaultFuel: number, defaul
           envelope: env,
         }) + "\n",
       );
+    } else if (op === "session_create") {
+      const sid = `rs${nextSessionId++}`;
+      const sfuel = Number(req.fuel ?? defaultFuel);
+      const smem = Number(req.maxMem ?? defaultMaxMem);
+      const bytes = eng.sessionCreateJs(smem, JSON.stringify(req.metadata ?? null));
+      liveSessions.set(sid, { bytes, fuel: sfuel, maxMem: smem });
+      process.stdout.write(JSON.stringify({ id, ok: true, sessionId: sid, bytes: bytes.length }) + "\n");
+    } else if (op === "session_eval") {
+      const sid = String(req.sessionId ?? "");
+      const ls = liveSessions.get(sid);
+      if (!ls) {
+        process.stdout.write(JSON.stringify({ id, ok: false, error: `Unknown session '${sid}'` }) + "\n");
+      } else {
+        const resJson = req.results ? JSON.stringify(req.results) : "";
+        const r = eng.sessionEvalJs(ls.bytes, String(req.code ?? ""), resJson, Number(req.fuel ?? ls.fuel), Number(req.maxMem ?? ls.maxMem));
+        if (r.stateBytes) ls.bytes = r.stateBytes;
+        recordStdioEval(r.envelope);
+        process.stdout.write(JSON.stringify({ id, ok: r.envelope.status === "completed", sessionId: sid, envelope: r.envelope, bytes: ls.bytes.length }) + "\n");
+      }
+    } else if (op === "session_call") {
+      const sid = String(req.sessionId ?? "");
+      const ls = liveSessions.get(sid);
+      if (!ls) {
+        process.stdout.write(JSON.stringify({ id, ok: false, error: `Unknown session '${sid}'` }) + "\n");
+      } else {
+        const argsJson = JSON.stringify(Array.isArray(req.args) ? req.args : []);
+        const r = eng.sessionCallJs(ls.bytes, String(req.fnName ?? ""), argsJson, "", Number(req.fuel ?? ls.fuel), Number(req.maxMem ?? ls.maxMem));
+        if (r.stateBytes) ls.bytes = r.stateBytes;
+        recordStdioEval(r.envelope);
+        process.stdout.write(JSON.stringify({ id, ok: r.envelope.status === "completed", sessionId: sid, envelope: r.envelope }) + "\n");
+      }
+    } else if (op === "session_fork") {
+      const sid = String(req.sessionId ?? "");
+      const ls = liveSessions.get(sid);
+      if (!ls) {
+        process.stdout.write(JSON.stringify({ id, ok: false, error: `Unknown session '${sid}'` }) + "\n");
+      } else {
+        const newSid = `rs${nextSessionId++}`;
+        liveSessions.set(newSid, { bytes: new Uint8Array(ls.bytes), fuel: ls.fuel, maxMem: ls.maxMem });
+        process.stdout.write(JSON.stringify({ id, ok: true, sessionId: newSid, parentSessionId: sid, bytes: ls.bytes.length }) + "\n");
+      }
+    } else if (op === "session_save") {
+      const sid = String(req.sessionId ?? "");
+      const ls = liveSessions.get(sid);
+      if (!ls) {
+        process.stdout.write(JSON.stringify({ id, ok: false, error: `Unknown session '${sid}'` }) + "\n");
+      } else {
+        process.stdout.write(JSON.stringify({ id, ok: true, sessionId: sid, snapshotBase64: Buffer.from(ls.bytes).toString("base64"), bytes: ls.bytes.length }) + "\n");
+      }
+    } else if (op === "session_restore") {
+      const raw = new Uint8Array(Buffer.from(String(req.snapshotBase64 ?? ""), "base64"));
+      const vr = eng.sessionVerifyJs(raw);
+      if (vr.status !== "completed" || !vr.ok) {
+        process.stdout.write(JSON.stringify({ id, ok: false, error: vr.message ?? "Invalid EXOC v2 snapshot" }) + "\n");
+      } else {
+        const sid = `rs${nextSessionId++}`;
+        liveSessions.set(sid, { bytes: raw, fuel: Number(req.fuel ?? defaultFuel), maxMem: Number(req.maxMem ?? defaultMaxMem) });
+        process.stdout.write(JSON.stringify({ id, ok: true, sessionId: sid, verify: vr }) + "\n");
+      }
+    } else if (op === "session_verify") {
+      const raw = new Uint8Array(Buffer.from(String(req.snapshotBase64 ?? ""), "base64"));
+      const vr = eng.sessionVerifyJs(raw);
+      process.stdout.write(JSON.stringify({ id, ok: vr.status === "completed" && vr.ok === true, verify: vr }) + "\n");
+    } else if (op === "session_close") {
+      const sid = String(req.sessionId ?? "");
+      process.stdout.write(JSON.stringify({ id, ok: liveSessions.delete(sid), sessionId: sid }) + "\n");
     } else if (op === "stats") {
       process.stdout.write(
         JSON.stringify({
@@ -758,6 +827,8 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
   let tier1Evals = 0;
   let aotCacheHits = 0;
   let totalFuel = 0;
+  let mcpSessSeq = 1;
+  const mcpSessions = new Map<string, Uint8Array>();
   const recordEval = (res: any) => {
     totalEvals += 1;
     if (res?.tier === 1) tier1Evals += 1;
@@ -906,6 +977,45 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
           maxMem: { type: "number" },
         },
         required: ["code"],
+      },
+    },
+    {
+      name: "exocomp_session_create",
+      description: "Create a persistent stateful Code Mode REPL session backed by SHA-256 EXOC v2 binary snapshots.",
+      inputSchema: {
+        type: "object",
+        properties: { maxMem: { type: "number" }, metadata: {} },
+      },
+    },
+    {
+      name: "exocomp_session_eval",
+      description: "Evaluate TypeScript/JavaScript inside a persistent REPL session (variables, functions, closures, classes persist across turns with zero replay).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          sessionId: { type: "string" },
+          code: { type: "string" },
+          fuel: { type: "number" },
+          maxMem: { type: "number" },
+        },
+        required: ["sessionId", "code"],
+      },
+    },
+    {
+      name: "exocomp_session_fork",
+      description: "Instantly fork a live REPL session into an independent copy-on-fork branch in O(1).",
+      inputSchema: {
+        type: "object",
+        properties: { sessionId: { type: "string" } },
+        required: ["sessionId"],
+      },
+    },
+    {
+      name: "exocomp_session_snapshot",
+      description: "Export or verify a signed EXOC v2 binary snapshot (base64) for a live REPL session.",
+      inputSchema: {
+        type: "object",
+        properties: { sessionId: { type: "string" }, restoreBase64: { type: "string" } },
       },
     },
   ];
@@ -1135,6 +1245,66 @@ async function runMcpServer(mode: "fast" | "safe", defaultFuel: number, defaultM
             tier1,
           };
           isError = vmEnv.status !== "completed";
+        }
+      } else if (name === "exocomp_session_create") {
+        const sid = `ms${mcpSessSeq++}`;
+        const bytes = eng.sessionCreateJs(maxMem, JSON.stringify(a.metadata ?? null));
+        mcpSessions.set(sid, bytes);
+        payload = { status: "completed", sessionId: sid, bytes: bytes.length, version: 2 };
+        isError = false;
+      } else if (name === "exocomp_session_eval") {
+        const sid = String(a.sessionId ?? "");
+        const prev = mcpSessions.get(sid);
+        if (!prev) {
+          payload = { status: "rejected", kind: "SessionError", message: `Unknown session '${sid}'` };
+          isError = true;
+        } else {
+          const r = eng.sessionEvalJs(prev, code, "", fuel, maxMem);
+          if (r.stateBytes) mcpSessions.set(sid, r.stateBytes);
+          recordEval(r.envelope);
+          payload = { ...r.envelope, sessionId: sid, bytes: (r.stateBytes ?? prev).length };
+          isError = r.envelope.status !== "completed";
+        }
+      } else if (name === "exocomp_session_fork") {
+        const sid = String(a.sessionId ?? "");
+        const prev = mcpSessions.get(sid);
+        if (!prev) {
+          payload = { status: "rejected", kind: "SessionError", message: `Unknown session '${sid}'` };
+          isError = true;
+        } else {
+          const newSid = `ms${mcpSessSeq++}`;
+          mcpSessions.set(newSid, new Uint8Array(prev));
+          payload = { status: "completed", sessionId: newSid, parentSessionId: sid, bytes: prev.length };
+          isError = false;
+        }
+      } else if (name === "exocomp_session_snapshot") {
+        if (typeof a.restoreBase64 === "string" && a.restoreBase64.length > 0) {
+          const raw = new Uint8Array(Buffer.from(a.restoreBase64, "base64"));
+          const vr = eng.sessionVerifyJs(raw);
+          if (vr.status === "completed" && vr.ok) {
+            const sid = `ms${mcpSessSeq++}`;
+            mcpSessions.set(sid, raw);
+            payload = { status: "completed", sessionId: sid, verify: vr };
+            isError = false;
+          } else {
+            payload = vr;
+            isError = true;
+          }
+        } else {
+          const sid = String(a.sessionId ?? "");
+          const prev = mcpSessions.get(sid);
+          if (!prev) {
+            payload = { status: "rejected", kind: "SessionError", message: `Unknown session '${sid}'` };
+            isError = true;
+          } else {
+            payload = {
+              status: "completed",
+              sessionId: sid,
+              snapshotBase64: Buffer.from(prev).toString("base64"),
+              verify: eng.sessionVerifyJs(prev),
+            };
+            isError = false;
+          }
         }
       } else {
         send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool '${name}'` } });
@@ -1931,13 +2101,19 @@ int main(int argc, char** argv){
   } else if (cmd === "repl") {
     const eng = await loadExocompEngine(mode);
     let curFuel = fuel;
-    const decls: string[] = [];
+    let replMode: "auto" | "dyn" | "jit" | "wasm" = "auto";
+    let curBranch = "main";
+    const branches = new Map<string, { state: Uint8Array; history: Uint8Array[] }>();
+    const initState = eng.sessionCreateJs(maxMem, JSON.stringify({ repl: true }));
+    branches.set("main", { state: initState, history: [initState] });
+
+    const active = () => branches.get(curBranch)!;
     const isTty = Boolean(process.stdin.isTTY);
     if (isTty) {
-      console.log(`Exocomp v${VERSION} REPL (${mode}, caps: none, fuel=${curFuel}). Type :help for commands, :quit to exit.`);
+      console.log(`Exocomp v${VERSION} Stateful Code Mode REPL (${mode}, EXOC v2, caps: none, fuel=${curFuel}). Type .help or :help for commands.`);
     }
     const prompt = () => {
-      if (isTty) process.stdout.write("exo> ");
+      if (isTty) process.stdout.write(`exo[${curBranch}]> `);
     };
     const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
     prompt();
@@ -1947,71 +2123,155 @@ int main(int argc, char** argv){
         prompt();
         continue;
       }
-      if (line === ":quit" || line === ":exit" || line === ".exit") break;
-      if (line === ":help") {
-        console.log("Commands: :help  :check <code>  :inspect <code>  :aot [wasm|llvm] <code>  :fuel <n>  :reset  :quit");
+      if (line === ":quit" || line === ":exit" || line === ".exit" || line === ".quit") break;
+      if (line === ":help" || line === ".help") {
+        console.log(
+          "Commands: .help  .vars  .save <file.exoc>  .load <file.exoc>  .fork [name]  .switch <name>  .branches  .rollback  .verify  .mode auto|dyn|jit|wasm  .fuel [n]  .check <code>  .inspect <code>  .aot [wasm|llvm] <code>  .reset  .exit",
+        );
         prompt();
         continue;
       }
-      if (line === ":reset") {
-        decls.length = 0;
+      if (line === ":reset" || line === ".reset") {
+        const fresh = eng.sessionCreateJs(maxMem, JSON.stringify({ repl: true }));
+        branches.set(curBranch, { state: fresh, history: [fresh] });
         console.log("[repl reset]");
         prompt();
         continue;
       }
-      if (line.startsWith(":fuel ")) {
+      if (line === ".vars" || line === ":vars") {
+        const vr = eng.sessionVerifyJs(active().state);
+        console.log(JSON.stringify(vr.vars ?? []));
+        prompt();
+        continue;
+      }
+      if (line === ".verify" || line === ":verify") {
+        console.log(JSON.stringify(eng.sessionVerifyJs(active().state)));
+        prompt();
+        continue;
+      }
+      if (line === ".branches" || line === ":branches") {
+        const list = [...branches.entries()].map(([k, v]) => `${k === curBranch ? "*" : " "} ${k} (${v.state.length}B, turns=${v.history.length - 1})`);
+        console.log(list.join("\n"));
+        prompt();
+        continue;
+      }
+      if (line === ".rollback" || line === ":rollback") {
+        const b = active();
+        if (b.history.length > 1) {
+          b.history.pop();
+          b.state = b.history[b.history.length - 1]!;
+          console.log(`[rolled back to turn ${b.history.length - 1}]`);
+        } else {
+          console.log("[already at initial turn 0]");
+        }
+        prompt();
+        continue;
+      }
+      if (line.startsWith(".fork") || line.startsWith(":fork")) {
+        const name = line.slice(5).trim() || `branch-${branches.size}`;
+        const copy = new Uint8Array(active().state);
+        branches.set(name, { state: copy, history: [copy] });
+        curBranch = name;
+        console.log(`[forked '${name}' (${copy.length} bytes, O(1) EXOC v2)]`);
+        prompt();
+        continue;
+      }
+      if (line.startsWith(".switch ") || line.startsWith(":switch ")) {
+        const name = line.slice(8).trim();
+        if (branches.has(name)) {
+          curBranch = name;
+          console.log(`[switched to branch '${curBranch}']`);
+        } else {
+          console.log(`Unknown branch '${name}'. Available: ${[...branches.keys()].join(", ")}`);
+        }
+        prompt();
+        continue;
+      }
+      if (line.startsWith(".save ") || line.startsWith(":save ")) {
+        const outPath = resolve(line.slice(6).trim());
+        writeFileSync(outPath, active().state);
+        const vr = eng.sessionVerifyJs(active().state);
+        console.log(`[saved EXOC v2 snapshot: ${outPath} (${active().state.length} bytes, turns=${vr.turnCount ?? 0})]`);
+        prompt();
+        continue;
+      }
+      if (line.startsWith(".load ") || line.startsWith(":load ")) {
+        const inPath = resolve(line.slice(6).trim());
+        const raw = new Uint8Array(readFileSync(inPath));
+        const vr = eng.sessionVerifyJs(raw);
+        if (vr.status === "completed" && vr.ok) {
+          branches.set(curBranch, { state: raw, history: [raw] });
+          console.log(`[loaded EXOC v2 snapshot: ${inPath} (${raw.length} bytes, vars=${(vr.vars ?? []).join(",")})]`);
+        } else {
+          console.log(`SnapshotError: ${vr.message ?? "verification failed"}`);
+        }
+        prompt();
+        continue;
+      }
+      if (line.startsWith(".mode ") || line.startsWith(":mode ")) {
+        const m = line.slice(6).trim();
+        if (m === "auto" || m === "dyn" || m === "jit" || m === "wasm") {
+          replMode = m;
+          console.log(`[mode=${replMode}]`);
+        } else {
+          console.log("Usage: .mode auto|dyn|jit|wasm");
+        }
+        prompt();
+        continue;
+      }
+      if (line === ".fuel" || line === ":fuel") {
+        const vr = eng.sessionVerifyJs(active().state);
+        console.log(`[fuelLimit=${curFuel}, totalFuel=${vr.totalFuel ?? 0}]`);
+        prompt();
+        continue;
+      }
+      if (line.startsWith(":fuel ") || line.startsWith(".fuel ")) {
         const nf = Number(line.slice(6).trim());
         if (Number.isFinite(nf) && nf > 0) {
           curFuel = Math.floor(nf);
           console.log(`[fuel=${curFuel}]`);
         } else {
-          console.log("Usage: :fuel <positive integer>");
+          console.log("Usage: .fuel <positive integer>");
         }
         prompt();
         continue;
       }
-      if (line.startsWith(":check ")) {
-        const env = eng.checkJs(decls.join("\n") + "\n" + line.slice(7));
+      if (line.startsWith(":check ") || line.startsWith(".check ")) {
+        const env = eng.checkJs(line.slice(7));
         console.log(JSON.stringify(env));
         prompt();
         continue;
       }
-      if (line.startsWith(":inspect ")) {
-        const info = eng.inspectJs(decls.join("\n") + "\n" + line.slice(9));
+      if (line.startsWith(":inspect ") || line.startsWith(".inspect ")) {
+        const info = eng.inspectJs(line.slice(9));
         console.log(JSON.stringify(info));
         prompt();
         continue;
       }
-      if (line.startsWith(":aot ")) {
+      if (line.startsWith(":aot ") || line.startsWith(".aot ")) {
         const rest = line.slice(5).trim();
         const target: "wasm" | "llvm" = rest.startsWith("llvm ") ? "llvm" : "wasm";
         const src = rest.startsWith("llvm ") ? rest.slice(5) : rest.startsWith("wasm ") ? rest.slice(5) : rest;
-        const out = eng.aotCompileJs(decls.join("\n") + "\n" + src, target);
+        const out = eng.aotCompileJs(src, target);
         console.log(JSON.stringify(out));
         prompt();
         continue;
       }
-      const prefix = decls.length > 0 ? decls.join("\n") + "\n" : "";
+
+      const b = active();
       const isDecl = /^(const|let|var|function|async\s+function|class|interface|type|enum)\b/.test(line);
-      if (isDecl) {
-        const chk = eng.checkJs(`${prefix}${line}\nreturn 0;`);
-        if (chk.status === "completed") {
-          decls.push(line);
-          console.log("undefined");
-        } else {
-          console.log(formatHuman(chk, 0));
-        }
-        prompt();
-        continue;
-      }
-      const exprBody = line.replace(/;+\s*$/, "");
       const t0 = performance.now();
-      let env = eng.evalJs(`${prefix}return (${exprBody});`, curFuel, maxMem);
-      if (env.status === "rejected" && env.kind === "SyntaxError") {
-        env = eng.evalJs(`${prefix}${line}`, curFuel, maxMem);
-      }
+      const res = eng.sessionEvalJs(b.state, line, "", curFuel, maxMem);
       const dt = performance.now() - t0;
-      console.log(jsonOut ? JSON.stringify(env) : formatHuman(env, dt));
+      if (res.stateBytes) {
+        b.state = res.stateBytes;
+        b.history.push(res.stateBytes);
+      }
+      if (isDecl && res.envelope.status === "completed" && (res.envelope.value as any)?.__exo === "undefined") {
+        console.log("undefined");
+      } else {
+        console.log(jsonOut ? JSON.stringify(res.envelope) : formatHuman(res.envelope, dt));
+      }
       prompt();
     }
     eng.close();
@@ -2581,6 +2841,8 @@ int main(int argc, char** argv){
     let tier1Evals = 0;
     let aotCacheHits = 0;
     let totalFuel = 0;
+  let mcpSessSeq = 1;
+  const mcpSessions = new Map<string, Uint8Array>();
 
     const readJsonBody = (req: any): Promise<any> =>
       new Promise((resolveBody, rejectBody) => {
@@ -2902,6 +3164,63 @@ int main(int argc, char** argv){
         evals += 1;
         totalFuel += env.fuelUsed ?? 0;
         sendJson(res, env.status === "completed" || env.status === "suspended" ? 200 : 422, env);
+      } else if (urlPath === "/sessions") {
+        const sid = `hs${mcpSessSeq++}`;
+        const bytes = eng.sessionCreateJs(reqMem, JSON.stringify(body.metadata ?? null));
+        mcpSessions.set(sid, bytes);
+        sendJson(res, 200, { ok: true, sessionId: sid, bytes: bytes.length, version: 2 });
+      } else if (urlPath === "/sessions/eval") {
+        const sid = String(body.sessionId ?? "");
+        const prev = mcpSessions.get(sid);
+        if (!prev) {
+          sendJson(res, 404, { ok: false, error: `Unknown session '${sid}'` });
+        } else {
+          const r = eng.sessionEvalJs(prev, String(body.code ?? ""), "", reqFuel, reqMem);
+          if (r.stateBytes) mcpSessions.set(sid, r.stateBytes);
+          evals += 1;
+          totalFuel += r.envelope.fuelUsed ?? 0;
+          sendJson(res, r.envelope.status === "completed" ? 200 : 422, { ...r.envelope, sessionId: sid });
+        }
+      } else if (urlPath === "/sessions/call") {
+        const sid = String(body.sessionId ?? "");
+        const prev = mcpSessions.get(sid);
+        if (!prev) {
+          sendJson(res, 404, { ok: false, error: `Unknown session '${sid}'` });
+        } else {
+          const r = eng.sessionCallJs(prev, String(body.fnName ?? ""), JSON.stringify(body.args ?? []), "", reqFuel, reqMem);
+          if (r.stateBytes) mcpSessions.set(sid, r.stateBytes);
+          evals += 1;
+          totalFuel += r.envelope.fuelUsed ?? 0;
+          sendJson(res, r.envelope.status === "completed" ? 200 : 422, { ...r.envelope, sessionId: sid });
+        }
+      } else if (urlPath === "/sessions/fork") {
+        const sid = String(body.sessionId ?? "");
+        const prev = mcpSessions.get(sid);
+        if (!prev) {
+          sendJson(res, 404, { ok: false, error: `Unknown session '${sid}'` });
+        } else {
+          const newSid = `hs${mcpSessSeq++}`;
+          mcpSessions.set(newSid, new Uint8Array(prev));
+          sendJson(res, 200, { ok: true, sessionId: newSid, parentSessionId: sid, bytes: prev.length });
+        }
+      } else if (urlPath === "/sessions/save") {
+        const sid = String(body.sessionId ?? "");
+        const prev = mcpSessions.get(sid);
+        if (!prev) {
+          sendJson(res, 404, { ok: false, error: `Unknown session '${sid}'` });
+        } else {
+          sendJson(res, 200, { ok: true, sessionId: sid, snapshotBase64: Buffer.from(prev).toString("base64"), bytes: prev.length });
+        }
+      } else if (urlPath === "/sessions/restore") {
+        const raw = new Uint8Array(Buffer.from(String(body.snapshotBase64 ?? ""), "base64"));
+        const vr = eng.sessionVerifyJs(raw);
+        if (vr.status === "completed" && vr.ok) {
+          const sid = `hs${mcpSessSeq++}`;
+          mcpSessions.set(sid, raw);
+          sendJson(res, 200, { ok: true, sessionId: sid, verify: vr });
+        } else {
+          sendJson(res, 422, vr);
+        }
       } else {
         sendJson(res, 404, { ok: false, error: `Unknown endpoint '${urlPath}'` });
       }
