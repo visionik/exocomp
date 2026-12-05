@@ -75,9 +75,9 @@ impl {
 
   /// Convert IEEE-754 float32 bits (u32) to f64.
   pure fn f32BitsToF64(bits: int): float {
-    sign = bits.shr.u(31).and(1)
-    exp = bits.shr.u(23).and(255)
-    mant = bits.and(8388607)
+    sign = (bits >>> 31) & 1
+    exp = (bits >>> 23) & 255
+    mant = bits & 8388607
     if exp == 255 {
       if mant != 0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
       return f64.fromHalves(0, sign == 1 ? val.NEG_INF_HI : val.POS_INF_HI)
@@ -90,8 +90,8 @@ impl {
       return sign == 1 ? -v : v
     }
     e64 = exp - 127 + 1023
-    hi64 = sign.shl(31).or(e64.shl(20)).or(mant.shr.u(3))
-    lo64 = mant.and(7).shl(29)
+    hi64 = (sign << 31) | (e64 << 20) | (mant >>> 3)
+    lo64 = (mant & 7) << 29
     return f64.fromHalves(lo64, hi64)
   }
 
@@ -100,15 +100,15 @@ impl {
     if x != x { return 2143289344 } // 0x7fc00000
     hi = f64.bitsHi(x)
     lo = f64.bitsLo(x)
-    sign = hi.shr.u(31).and(1)
-    exp = hi.shr.u(20).and(2047)
-    if exp == 2047 { return sign.shl(31).or(2139095040) } // +/-Inf
-    if exp == 0 { return sign.shl(31) }
+    sign = (hi >>> 31) & 1
+    exp = (hi >>> 20) & 2047
+    if exp == 2047 { return (sign << 31) | 2139095040 } // +/-Inf
+    if exp == 0 { return sign << 31 }
     e32 = exp - 1023 + 127
-    if e32 >= 255 { return sign.shl(31).or(2139095040) }
-    if e32 <= 0 { return sign.shl(31) }
-    mant = hi.and(1048575).shl(3).or(lo.shr.u(29))
-    return sign.shl(31).or(e32.shl(23)).or(mant)
+    if e32 >= 255 { return (sign << 31) | 2139095040 }
+    if e32 <= 0 { return sign << 31 }
+    mant = (hi & 1048575) << 3 | (lo >>> 29)
+    return (sign << 31) | (e32 << 23) | mant
   }
 
   fn BufferSlab.new {
@@ -178,8 +178,8 @@ impl {
     k = self.viewKind[viewId]
     eb = elemBytes(k)
     off = idx * eb
-    if k == KIND_UINT8 || k == KIND_INT8 { self.dvSetUint8(viewId, off, val.toUint32(f).and(255)); return }
-    if k == KIND_UINT16 || k == KIND_INT16 { self.dvSetUint16(viewId, off, val.toUint32(f).and(65535), true); return }
+    if k == KIND_UINT8 || k == KIND_INT8 { self.dvSetUint8(viewId, off, val.toUint32(f) & 255); return }
+    if k == KIND_UINT16 || k == KIND_INT16 { self.dvSetUint16(viewId, off, val.toUint32(f) & 65535, true); return }
     if k == KIND_UINT32 || k == KIND_INT32 { self.dvSetUint32(viewId, off, val.toUint32(f), true); return }
     if k == KIND_FLOAT32 { self.dvSetFloat32(viewId, off, f, true); return }
     if k == KIND_FLOAT64 { self.dvSetFloat64(viewId, off, f, true); return }
@@ -201,85 +201,59 @@ impl {
   fn BufferSlab.dvGetUint16 {
     if off < 0 || off + 2 > self.viewByteLen[viewId] { return val.mkUndefined() }
     p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
-    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256) : (self.rawBytes[p] * 256 + self.rawBytes[p + 1])
-    return val.mkSmi(u)
+    return val.mkSmi(le ? self.rawBytes.as.u16le(p) : self.rawBytes.as.u16be(p))
   }
 
   fn BufferSlab.dvGetInt16 {
     if off < 0 || off + 2 > self.viewByteLen[viewId] { return val.mkUndefined() }
     p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
-    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256) : (self.rawBytes[p] * 256 + self.rawBytes[p + 1])
-    return val.mkSmi(u >= 32768 ? (u - 65536) : u)
+    return val.mkSmi(le ? self.rawBytes.as.i16le(p) : self.rawBytes.as.i16be(p))
   }
 
   fn BufferSlab.dvGetUint32 {
     if off < 0 || off + 4 > self.viewByteLen[viewId] { return val.mkUndefined() }
     p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
-    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256 + self.rawBytes[p + 2] * 65536 + self.rawBytes[p + 3] * 16777216) : (self.rawBytes[p] * 16777216 + self.rawBytes[p + 1] * 65536 + self.rawBytes[p + 2] * 256 + self.rawBytes[p + 3])
+    u = le ? self.rawBytes.as.u32le(p) : self.rawBytes.as.u32be(p)
     return val.mkNum(u + 0.0)
   }
 
   fn BufferSlab.dvGetInt32 {
     if off < 0 || off + 4 > self.viewByteLen[viewId] { return val.mkUndefined() }
     p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
-    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256 + self.rawBytes[p + 2] * 65536 + self.rawBytes[p + 3] * 16777216) : (self.rawBytes[p] * 16777216 + self.rawBytes[p + 1] * 65536 + self.rawBytes[p + 2] * 256 + self.rawBytes[p + 3])
-    return val.mkSmi(val.decodeSmiLo(u))
+    return val.mkSmi(le ? self.rawBytes.as.i32le(p) : self.rawBytes.as.i32be(p))
   }
 
   fn BufferSlab.dvGetFloat32 {
     if off < 0 || off + 4 > self.viewByteLen[viewId] { return val.mkUndefined() }
     p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
-    u = le ? (self.rawBytes[p] + self.rawBytes[p + 1] * 256 + self.rawBytes[p + 2] * 65536 + self.rawBytes[p + 3] * 16777216) : (self.rawBytes[p] * 16777216 + self.rawBytes[p + 1] * 65536 + self.rawBytes[p + 2] * 256 + self.rawBytes[p + 3])
+    u = le ? self.rawBytes.as.u32le(p) : self.rawBytes.as.u32be(p)
     return val.mkNum(f32BitsToF64(u))
   }
 
   fn BufferSlab.dvGetFloat64 {
     if off < 0 || off + 8 > self.viewByteLen[viewId] { return val.mkUndefined() }
     p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
-    lo = 0; hi = 0
-    if le {
-      lo = self.rawBytes[p] + self.rawBytes[p + 1] * 256 + self.rawBytes[p + 2] * 65536 + self.rawBytes[p + 3] * 16777216
-      hi = self.rawBytes[p + 4] + self.rawBytes[p + 5] * 256 + self.rawBytes[p + 6] * 65536 + self.rawBytes[p + 7] * 16777216
-    } else {
-      hi = self.rawBytes[p] * 16777216 + self.rawBytes[p + 1] * 65536 + self.rawBytes[p + 2] * 256 + self.rawBytes[p + 3]
-      lo = self.rawBytes[p + 4] * 16777216 + self.rawBytes[p + 5] * 65536 + self.rawBytes[p + 6] * 256 + self.rawBytes[p + 7]
-    }
+    lo = le ? self.rawBytes.as.u32le(p) : self.rawBytes.as.u32be(p + 4)
+    hi = le ? self.rawBytes.as.u32le(p + 4) : self.rawBytes.as.u32be(p)
     return val.mkNum(f64.fromHalves(lo, hi))
   }
 
   fn BufferSlab.dvSetUint8 {
     if off < 0 || off >= self.viewByteLen[viewId] { return }
     base = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId]
-    self.rawBytes[base + off] = v.and(255)
+    self.rawBytes[base + off] = v & 255
   }
 
   fn BufferSlab.dvSetUint16 {
     if off < 0 || off + 2 > self.viewByteLen[viewId] { return }
     p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
-    if le {
-      self.rawBytes[p] = v.and(255)
-      self.rawBytes[p + 1] = v.shr.u(8).and(255)
-    } else {
-      self.rawBytes[p] = v.shr.u(8).and(255)
-      self.rawBytes[p + 1] = v.and(255)
-    }
+    if le { self.rawBytes.write.u16le(p, v) } else { self.rawBytes.write.u16be(p, v) }
   }
 
   fn BufferSlab.dvSetUint32 {
     if off < 0 || off + 4 > self.viewByteLen[viewId] { return }
     p = self.bufOff[self.viewBufId[viewId]] + self.viewByteOff[viewId] + off
-    u = v.and(4294967295)
-    if le {
-      self.rawBytes[p] = u.and(255)
-      self.rawBytes[p + 1] = u.shr.u(8).and(255)
-      self.rawBytes[p + 2] = u.shr.u(16).and(255)
-      self.rawBytes[p + 3] = u.shr.u(24).and(255)
-    } else {
-      self.rawBytes[p] = u.shr.u(24).and(255)
-      self.rawBytes[p + 1] = u.shr.u(16).and(255)
-      self.rawBytes[p + 2] = u.shr.u(8).and(255)
-      self.rawBytes[p + 3] = u.and(255)
-    }
+    if le { self.rawBytes.write.u32le(p, v) } else { self.rawBytes.write.u32be(p, v) }
   }
 
   fn BufferSlab.dvSetFloat32 {
@@ -292,23 +266,11 @@ impl {
     lo = f64.bitsLo(v)
     hi = f64.bitsHi(v)
     if le {
-      self.rawBytes[p] = lo.and(255)
-      self.rawBytes[p + 1] = lo.shr.u(8).and(255)
-      self.rawBytes[p + 2] = lo.shr.u(16).and(255)
-      self.rawBytes[p + 3] = lo.shr.u(24).and(255)
-      self.rawBytes[p + 4] = hi.and(255)
-      self.rawBytes[p + 5] = hi.shr.u(8).and(255)
-      self.rawBytes[p + 6] = hi.shr.u(16).and(255)
-      self.rawBytes[p + 7] = hi.shr.u(24).and(255)
+      self.rawBytes.write.u32le(p, lo)
+      self.rawBytes.write.u32le(p + 4, hi)
     } else {
-      self.rawBytes[p] = hi.shr.u(24).and(255)
-      self.rawBytes[p + 1] = hi.shr.u(16).and(255)
-      self.rawBytes[p + 2] = hi.shr.u(8).and(255)
-      self.rawBytes[p + 3] = hi.and(255)
-      self.rawBytes[p + 4] = lo.shr.u(24).and(255)
-      self.rawBytes[p + 5] = lo.shr.u(16).and(255)
-      self.rawBytes[p + 6] = lo.shr.u(8).and(255)
-      self.rawBytes[p + 7] = lo.and(255)
+      self.rawBytes.write.u32be(p, hi)
+      self.rawBytes.write.u32be(p + 4, lo)
     }
   }
 

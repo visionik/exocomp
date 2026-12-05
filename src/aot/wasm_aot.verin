@@ -177,10 +177,10 @@ impl {
   pure fn pushUleb(buf: u8[], valIn: int) {
     v = valIn
     while true {
-      b = v.and(127)
-      v = v.shr.u(7)
+      b = v & 127
+      v = v >>> 7
       if v != 0 {
-        buf.push(b.or(128))
+        buf.push(b | 128)
       } else {
         buf.push(b)
         break
@@ -191,26 +191,26 @@ impl {
   pure fn pushSleb(buf: u8[], valIn: int) {
     v = valIn
     while true {
-      b = v.and(127)
-      v = v.shr(7)
-      if (v == 0 && b.and(64) == 0) || (v == -1 && b.and(64) != 0) {
+      b = v & 127
+      v = v >> 7
+      if (v == 0 && b & 64 == 0) || (v == -1 && b & 64 != 0) {
         buf.push(b)
         break
       }
-      buf.push(b.or(128))
+      buf.push(b | 128)
     }
   }
 
   pure fn pushF64Const(buf: u8[], lo: int, hi: int) {
     buf.push(68) // 0x44 f64.const
-    buf.push(lo.and(255))
-    buf.push(lo.shr.u(8).and(255))
-    buf.push(lo.shr.u(16).and(255))
-    buf.push(lo.shr.u(24).and(255))
-    buf.push(hi.and(255))
-    buf.push(hi.shr.u(8).and(255))
-    buf.push(hi.shr.u(16).and(255))
-    buf.push(hi.shr.u(24).and(255))
+    buf.push(lo & 255)
+    buf.push((lo >>> 8) & 255)
+    buf.push((lo >>> 16) & 255)
+    buf.push((lo >>> 24) & 255)
+    buf.push(hi & 255)
+    buf.push((hi >>> 8) & 255)
+    buf.push((hi >>> 16) & 255)
+    buf.push((hi >>> 24) & 255)
   }
 
   pure fn pushSection(out: u8[], secId: int, body: u8[]) {
@@ -3534,7 +3534,7 @@ impl {
             } else if hasSimd && sLen >= 4 {
               // 32-byte/iter (4 doubles/iter) WASM 128-bit SIMD splat initialization!
               vTmp = tmpAddrSlot + 8
-              simdCnt = sLen.and(-4)
+              simdCnt = sLen & -4
               endSimd = off + simdCnt * 8
               emitExpr(ast, tbl, plan, fnIdx, fillArg, buf, tmpSlot, tmpAddrSlot)
               buf.push(34); pushUleb(buf, tmpSlot)
@@ -3833,8 +3833,8 @@ impl {
     sb = str.builder(cap: n * 2)
     for i in 0..n {
       b = buf[i]
-      sb.push.byte(hex.byte(b.shr.u(4).and(15)))
-      sb.push.byte(hex.byte(b.and(15)))
+      sb.push.byte(hex.byte((b >>> 4) & 15))
+      sb.push.byte(hex.byte(b & 15))
     }
     return sb.str()
   }
@@ -4048,7 +4048,7 @@ impl {
       if anyMemory {
         initPages = 1
         if hasMain && mainPlan.staticMemBytes > 0 {
-          needPages = (mainPlan.staticMemBytes + 65535).shr.u(16)
+          needPages = (mainPlan.staticMemBytes + 65535) >>> 16
           if needPages > initPages { initPages = needPages }
         }
         // Section 5: 1 linear memory with initial `initPages` pages (64KB each), unbounded max

@@ -141,10 +141,10 @@ pure fn inspectGuest(src: str): str {
     for pc in 0..maxShow {
       if pc > 0 { sb.push(",") }
       w = mod.code[off + pc]
-      op = w.and(255)
-      ra = w.shr.u(8).and(255)
-      rb = w.shr.u(16).and(255)
-      rc = w.shr.u(24).and(255)
+      op = w & 255
+      ra = (w >>> 8) & 255
+      rb = (w >>> 16) & 255
+      rc = (w >>> 24) & 255
       sb.push("\"")
       sb.push(builtins.formatNum(pc + 0.0))
       sb.push(":")
@@ -233,6 +233,25 @@ pure fn aotGuest(src: str, target: str): str {
   return wasm_aot.compileModule(ast)
 }
 
+pure fn compileExojRawGuest(src: str, arch: int, strictMath: int): bytes {
+  ast = parser.parse(src)
+  if ast.errKind != parser.ERR_NONE {
+    ek = ast.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return bytes(builtins.mkRejectedJson(ek, ast.errMsg, ast.errLine, ast.errCol))
+  }
+  sc = scope.resolve(ast)
+  if sc.errKind != parser.ERR_NONE {
+    ek = sc.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
+    return bytes(builtins.mkRejectedJson(ek, sc.errMsg, sc.errLine, sc.errCol))
+  }
+  useArch = arch > 0 ? arch : exo_jit.defaultNativeArch()
+  mod = exo_jit.compileModuleExojRawOpts(ast, useArch, 8388608, strictMath != 0)
+  if !mod.ok {
+    return u8[]
+  }
+  return mod.bytes
+}
+
 view evalJs(src: str, fuel: int, maxMem: int): str = runGuest(src, fuel, maxMem)
 view evalWithTools(src: str, toolResultsJson: str, fuel: int, maxMem: int): str = runGuestWithTools(src, toolResultsJson, fuel, maxMem)
 view snapshotJs(src: str, toolResultsJson: str, fuel: int, maxMem: int): str = host_bridge.evalAndSnapshot(src, toolResultsJson, fuel, maxMem)
@@ -240,5 +259,6 @@ view resumeJs(snapHex: str, newToolResultsJson: str, fuel: int, maxMem: int): st
 view checkJs(src: str): str = checkGuest(src)
 view inspectJs(src: str): str = inspectGuest(src)
 view aotCompileJs(src: str, target: str): str = aotGuest(src, target)
+view compileExojBytes(src: str, arch: int, strictMath: int): bytes = compileExojRawGuest(src, arch, strictMath)
 
 final state ready

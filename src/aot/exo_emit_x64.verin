@@ -104,22 +104,16 @@ impl {
     }
   }
 
-  fn b1(a: X64Asm, x: int) { a.code.push(x.and(255)) }
-  fn b2(a: X64Asm, x: int, y: int) { a.code.push(x.and(255)); a.code.push(y.and(255)) }
-  fn b3(a: X64Asm, x: int, y: int, z: int) { a.code.push(x.and(255)); a.code.push(y.and(255)); a.code.push(z.and(255)) }
+  fn b1(a: X64Asm, x: int) { a.code.push(x & 255) }
+  fn b2(a: X64Asm, x: int, y: int) { a.code.push(x & 255); a.code.push(y & 255) }
+  fn b3(a: X64Asm, x: int, y: int, z: int) { a.code.push(x & 255); a.code.push(y & 255); a.code.push(z & 255) }
 
   fn u32le(a: X64Asm, v: int) {
-    a.code.push(v.and(255))
-    a.code.push(v.shr.u(8).and(255))
-    a.code.push(v.shr.u(16).and(255))
-    a.code.push(v.shr.u(24).and(255))
+    a.code.push.u32le(v)
   }
 
   fn patchU32(a: X64Asm, pos: int, v: int) {
-    a.code[pos] = v.and(255)
-    a.code[pos + 1] = v.shr.u(8).and(255)
-    a.code[pos + 2] = v.shr.u(16).and(255)
-    a.code[pos + 3] = v.shr.u(24).and(255)
+    a.code.write.u32le(pos, v)
   }
 
   fn newLabel(a: X64Asm): int {
@@ -133,26 +127,26 @@ impl {
   }
 
   fn modrm(mod: int, reg: int, rm: int): int {
-    return mod.shl(6).or(reg.and(7).shl(3)).or(rm.and(7))
+    return (mod << 6) | ((reg & 7) << 3) | (rm & 7)
   }
 
   fn rex(a: X64Asm, w: int, r: int, x: int, b: int) {
-    v = w.shl(3).or(r.shr.u(3).and(1).shl(2)).or(x.shr.u(3).and(1).shl(1)).or(b.shr.u(3).and(1))
-    if v != 0 { b1(a, 64.or(v)) }
+    v = (w << 3) | (((r >>> 3) & 1) << 2) | (((x >>> 3) & 1) << 1) | ((b >>> 3) & 1)
+    if v != 0 { b1(a, 64 | v) }
   }
 
   fn rexForce(a: X64Asm, w: int, r: int, x: int, b: int) {
-    v = w.shl(3).or(r.shr.u(3).and(1).shl(2)).or(x.shr.u(3).and(1).shl(1)).or(b.shr.u(3).and(1))
-    b1(a, 64.or(v))
+    v = (w << 3) | (((r >>> 3) & 1) << 2) | (((x >>> 3) & 1) << 1) | ((b >>> 3) & 1)
+    b1(a, 64 | v)
   }
 
   /// Emit 3-byte VEX prefix (C4) with explicit vector length `l` (0=128-bit XMM, 1=256-bit YMM).
   fn vex3L(a: X64Asm, r: int, x: int, b: int, mapSel: int, w: int, vvvv: int, l: int, pp: int) {
-    rInv = 1 - r.shr.u(3).and(1)
-    xInv = 1 - x.shr.u(3).and(1)
-    bInv = 1 - b.shr.u(3).and(1)
-    b1Val = rInv.shl(7).or(xInv.shl(6)).or(bInv.shl(5)).or(mapSel)
-    b2Val = w.shl(7).or((15 - vvvv.and(15)).shl(3)).or(l.shl(2)).or(pp)
+    rInv = 1 - ((r >>> 3) & 1)
+    xInv = 1 - ((x >>> 3) & 1)
+    bInv = 1 - ((b >>> 3) & 1)
+    b1Val = (rInv << 7) | (xInv << 6) | (bInv << 5) | mapSel
+    b2Val = (w << 7) | ((15 - (vvvv & 15)) << 3) | (l << 2) | pp
     b3(a, 0xC4, b1Val, b2Val)
   }
 
@@ -163,14 +157,14 @@ impl {
 
   /// Emit ModRM + optional SIB + disp for `[base + disp]` with register field `reg`.
   fn emitMemBaseDisp(a: X64Asm, reg: int, base: int, disp: int) {
-    bLow = base.and(7)
+    bLow = base & 7
     if disp == 0 && bLow != 5 {
       b1(a, modrm(0, reg, bLow))
       if bLow == 4 { b1(a, 0x24) }
     } else if disp >= -128 && disp <= 127 {
       b1(a, modrm(1, reg, bLow))
       if bLow == 4 { b1(a, 0x24) }
-      b1(a, disp.and(255))
+      b1(a, disp & 255)
     } else {
       b1(a, modrm(2, reg, bLow))
       if bLow == 4 { b1(a, 0x24) }
@@ -180,14 +174,14 @@ impl {
 
   /// Emit ModRM + SIB + optional disp8 for `[base + idx*(1<<scale) + disp8]` (idx != RSP).
   fn emitMemIdxDisp(a: X64Asm, reg: int, base: int, idx: int, scale: int, disp8: int) {
-    bLow = base.and(7)
-    iLow = idx.and(7)
-    sib = scale.shl(6).or(iLow.shl(3)).or(bLow)
+    bLow = base & 7
+    iLow = idx & 7
+    sib = (scale << 6) | (iLow << 3) | bLow
     if disp8 == 0 && bLow != 5 {
       b2(a, modrm(0, reg, 4), sib)
     } else {
       b2(a, modrm(1, reg, 4), sib)
-      b1(a, disp8.and(255))
+      b1(a, disp8 & 255)
     }
   }
 
@@ -199,11 +193,11 @@ impl {
   // ---- GP Instructions ----
   fn pushR(a: X64Asm, r: int) {
     if r >= 8 { b1(a, 0x41) }
-    b1(a, 0x50 + r.and(7))
+    b1(a, 0x50 + (r & 7))
   }
   fn popR(a: X64Asm, r: int) {
     if r >= 8 { b1(a, 0x41) }
-    b1(a, 0x58 + r.and(7))
+    b1(a, 0x58 + (r & 7))
   }
   fn mov64rr(a: X64Asm, dst: int, src: int) {
     if dst == src { return }
@@ -223,13 +217,13 @@ impl {
         b2(a, 0x31, modrm(3, dst, dst))
       } else {
         rex(a, 0, 0, 0, dst)
-        b1(a, 0xB8 + dst.and(7))
+        b1(a, 0xB8 + (dst & 7))
         u32le(a, lo)
       }
       return
     }
     rex(a, 1, 0, 0, dst)
-    b1(a, 0xB8 + dst.and(7))
+    b1(a, 0xB8 + (dst & 7))
     u32le(a, lo)
     u32le(a, hi)
   }
@@ -261,7 +255,7 @@ impl {
     if imm == 0 { return }
     rex(a, 1, 0, 0, dst)
     if imm >= -128 && imm <= 127 {
-      b3(a, 0x83, modrm(3, 0, dst), imm.and(255))
+      b3(a, 0x83, modrm(3, 0, dst), imm & 255)
     } else {
       b2(a, 0x81, modrm(3, 0, dst))
       u32le(a, imm)
@@ -271,7 +265,7 @@ impl {
     if imm == 0 { return }
     rex(a, 1, 0, 0, dst)
     if imm >= -128 && imm <= 127 {
-      b3(a, 0x83, modrm(3, 5, dst), imm.and(255))
+      b3(a, 0x83, modrm(3, 5, dst), imm & 255)
     } else {
       b2(a, 0x81, modrm(3, 5, dst))
       u32le(a, imm)
@@ -280,7 +274,7 @@ impl {
   fn sub64mi(a: X64Asm, base: int, disp: int, imm: int) {
     rex(a, 1, 0, 0, base)
     if imm >= -128 && imm <= 127 {
-      b1(a, 0x83); emitMemBaseDisp(a, 5, base, disp); b1(a, imm.and(255))
+      b1(a, 0x83); emitMemBaseDisp(a, 5, base, disp); b1(a, imm & 255)
     } else {
       b1(a, 0x81); emitMemBaseDisp(a, 5, base, disp); u32le(a, imm)
     }
@@ -292,15 +286,15 @@ impl {
   }
   fn add32mi(a: X64Asm, base: int, disp: int, imm: int) {
     rex(a, 0, 0, 0, base)
-    b1(a, 0x83); emitMemBaseDisp(a, 0, base, disp); b1(a, imm.and(255))
+    b1(a, 0x83); emitMemBaseDisp(a, 0, base, disp); b1(a, imm & 255)
   }
   fn sub32mi(a: X64Asm, base: int, disp: int, imm: int) {
     rex(a, 0, 0, 0, base)
-    b1(a, 0x83); emitMemBaseDisp(a, 5, base, disp); b1(a, imm.and(255))
+    b1(a, 0x83); emitMemBaseDisp(a, 5, base, disp); b1(a, imm & 255)
   }
   fn cmp32mi(a: X64Asm, base: int, disp: int, imm: int) {
     rex(a, 0, 0, 0, base)
-    b1(a, 0x83); emitMemBaseDisp(a, 7, base, disp); b1(a, imm.and(255))
+    b1(a, 0x83); emitMemBaseDisp(a, 7, base, disp); b1(a, imm & 255)
   }
   fn cmp64rr(a: X64Asm, lhs: int, rhs: int) {
     rex(a, 1, rhs, 0, lhs)
@@ -317,11 +311,11 @@ impl {
   }
   fn shl64i(a: X64Asm, dst: int, imm8: int) {
     rex(a, 1, 0, 0, dst)
-    b3(a, 0xC1, modrm(3, 4, dst), imm8.and(63))
+    b3(a, 0xC1, modrm(3, 4, dst), imm8 & 63)
   }
   fn and64ri8(a: X64Asm, dst: int, imm8: int) {
     rex(a, 1, 0, 0, dst)
-    b3(a, 0x83, modrm(3, 4, dst), imm8.and(255))
+    b3(a, 0x83, modrm(3, 4, dst), imm8 & 255)
   }
   fn and32ri(a: X64Asm, dst: int, imm: int) {
     rex(a, 0, 0, 0, dst)
@@ -337,7 +331,7 @@ impl {
     b3(a, 0x0F, 0x47, modrm(3, dst, src))
   }
   fn and64rr(a: X64Asm, dst: int, src: int) { rex(a, 1, src, 0, dst); b2(a, 0x21, modrm(3, src, dst)) }
-  fn shr64i(a: X64Asm, dst: int, imm8: int) { rex(a, 1, 0, 0, dst); b3(a, 0xC1, modrm(3, 5, dst), imm8.and(63)) }
+  fn shr64i(a: X64Asm, dst: int, imm8: int) { rex(a, 1, 0, 0, dst); b3(a, 0xC1, modrm(3, 5, dst), imm8 & 63) }
   fn imul64rri(a: X64Asm, dst: int, src: int, imm32: int) { rex(a, 1, dst, 0, src); b2(a, 0x69, modrm(3, dst, src)); u32le(a, imm32) }
   fn or64rr(a: X64Asm, dst: int, src: int) { rex(a, 1, src, 0, dst); b2(a, 0x09, modrm(3, src, dst)) }
   fn xor64rr(a: X64Asm, dst: int, src: int) { rex(a, 1, src, 0, dst); b2(a, 0x31, modrm(3, src, dst)) }
@@ -742,7 +736,7 @@ impl {
     fMoves = edgeNeedsPhiMoves(m, plan, curBb, falseBb)
     tLbl = bbLbls[trueBb - bbBase]
     fLbl = bbLbls[falseBb - bbBase]
-    invCc = cc.xor(1)
+    invCc = cc ^ 1
 
     if !tMoves && !fMoves {
       // ZERO PHI moves (coalesced hot loop backedge!): 1 single branch!
@@ -814,16 +808,16 @@ impl {
   }
   fn vecPsrldq128(a: X64Asm, dst: int, imm8: int) {
     if a.useAvx {
-      vex3L(a, 0, 0, dst, 1, 0, dst, 0, 1); b3(a, 0x73, modrm(3, 3, dst), imm8.and(255))
+      vex3L(a, 0, 0, dst, 1, 0, dst, 0, 1); b3(a, 0x73, modrm(3, 3, dst), imm8 & 255)
     } else {
-      b1(a, 0x66); rex(a, 0, 0, 0, dst); b3(a, 0x0F, 0x73, modrm(3, 3, dst)); b1(a, imm8.and(255))
+      b1(a, 0x66); rex(a, 0, 0, 0, dst); b3(a, 0x0F, 0x73, modrm(3, 3, dst)); b1(a, imm8 & 255)
     }
   }
   fn vecPshufd128(a: X64Asm, dst: int, src: int, imm8: int) {
     if a.useAvx {
-      vex3L(a, dst, 0, src, 1, 0, 0, 0, 1); b3(a, 0x70, modrm(3, dst, src), imm8.and(255))
+      vex3L(a, dst, 0, src, 1, 0, 0, 0, 1); b3(a, 0x70, modrm(3, dst, src), imm8 & 255)
     } else {
-      b1(a, 0x66); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x70, modrm(3, dst, src)); b1(a, imm8.and(255))
+      b1(a, 0x66); rex(a, 0, dst, 0, src); b3(a, 0x0F, 0x70, modrm(3, dst, src)); b1(a, imm8 & 255)
     }
   }
   fn vecUnpckhpd128(a: X64Asm, dst: int, src: int) {
@@ -1222,7 +1216,7 @@ impl {
 
     for fi in 0..m.fnCount {
       // Align each function to 16 bytes
-      while a.code.len.and(15) != 0 { b1(a, 0x90) }
+      a.code.align(16, 0x90)
       fnOffsets[fi] = a.code.len
 
       raArch = avxLevel >= 2 ? exo_regalloc.ARCH_X64_AVX2 : (avxLevel == 1 ? exo_regalloc.ARCH_X64_AVX : exo_regalloc.ARCH_X64)
@@ -1254,13 +1248,13 @@ impl {
       allCsr[0] = RBX; allCsr[1] = R12; allCsr[2] = R13; allCsr[3] = R14; allCsr[4] = R15
       for ci in 0..5 {
         r = allCsr[ci]
-        if plan.usedCsrGpMask.and(1.shl(r)) != 0 { csrList.push(r) }
+        if plan.usedCsrGpMask & (1 << r) != 0 { csrList.push(r) }
       }
       csrCnt = csrList.len
       spillBytes = plan.spillCount * 8
       // Ensure (csrCnt*8 + subBytes) % 16 == 0 (after push rbp, rsp % 16 == 0!)
       subBytes = spillBytes
-      if ((csrCnt * 8 + subBytes).and(15)) != 0 { subBytes += 8 }
+      if ((csrCnt * 8 + subBytes) & 15) != 0 { subBytes += 8 }
 
       // Frameless leaf-entry fast path (shrink-wrapping): handle fuel check + base-case return with 0 stack touches!
       lg = exo_ssa.detectLeafGuard(m, fi)
@@ -1415,7 +1409,7 @@ impl {
               fpBin3(a, 0x5E, q, lr, rr) // q = a / b
               rhsFiniteNonZero = false
               if rhsVid >= 0 && rhsVid < m.valOp.len && m.valOp[rhsVid] == 2 {
-                rAbsHi = m.valImm1[rhsVid].and(0x7FFFFFFF)
+                rAbsHi = m.valImm1[rhsVid] & 0x7FFFFFFF
                 if rAbsHi < 0x7FF00000 && (rAbsHi != 0 || m.valImm0[rhsVid] != 0) { rhsFiniteNonZero = true }
               }
               lblSpec = newLabel(a); lblNan = newLabel(a); lblDone = newLabel(a)
@@ -1482,7 +1476,7 @@ impl {
               dr = plan.regOf(iv)
               dst = dr >= 0 ? dr : X14
               fpMovX2G(a, RAX, ar)
-              mov64imm(a, R10, 0, 0x80000000.or(0))
+              mov64imm(a, R10, 0, 0x80000000 | 0)
               xor64rr(a, RAX, R10)
               fpMovG2X(a, dst, RAX)
               if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
@@ -1572,7 +1566,7 @@ impl {
                   bindLabel(a, lblNoInc)
                   fpMovrr(a, dst, X14); jmpLbl(a, lblDone)
                   bindLabel(a, lblNegZ)
-                  fpLoadConst(a, dst, 0, 0x80000000.or(0)); jmpLbl(a, lblDone)
+                  fpLoadConst(a, dst, 0, 0x80000000 | 0); jmpLbl(a, lblDone)
                   bindLabel(a, lblSelf)
                   ar2 = loadFpVal(a, plan, csrCnt, m.operands[ob], X13)
                   fpMovrr(a, dst, ar2)
@@ -1658,8 +1652,8 @@ impl {
               if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
             }
             16, 18 => { // SOP_ARR_LOAD / SOP_ARR_LOAD_INBOUNDS
-              ek = aux.and(127)
-              hasBase = aux.and(128) != 0
+              ek = aux & 127
+              hasBase = aux & 128 != 0
               checked = op == 16
               idxVid = m.operands[ob + 1]
               baseOrCtx = loadGpVal(a, plan, csrCnt, m.operands[ob], R10)
@@ -1696,8 +1690,8 @@ impl {
               if dr < 0 { storeFpVal(a, plan, csrCnt, iv, dst) }
             }
             17, 19 => { // SOP_ARR_STORE / SOP_ARR_STORE_INBOUNDS
-              ek = aux.and(127)
-              hasBase = aux.and(128) != 0
+              ek = aux & 127
+              hasBase = aux & 128 != 0
               checked = op == 17
               idxVid = m.operands[ob + 1]
               valVid = m.operands[ob + 2]
@@ -1971,7 +1965,7 @@ impl {
                 mF = (1099511627776.0 + (imm0 - 1)) / (imm0 + 0.0)
                 mHi = int(mF / 4294967296.0)
                 mLoF = mF - (mHi + 0.0) * 4294967296.0
-                mLo = mLoF >= 2147483648.0 ? int(mLoF - 2147483648.0).or(-2147483648) : int(mLoF)
+                mLo = mLoF >= 2147483648.0 ? int(mLoF - 2147483648.0) | -2147483648 : int(mLoF)
                 mov64imm(a, R10, mLo, mHi)
                 imul64rr(a, R10, ar)
                 shr64i(a, R10, 40)
@@ -2024,7 +2018,7 @@ impl {
 
       // Append 8-byte-aligned embedded f64 constant pool for this function & patch RIP-relative loads!
       if a.cpLo.len > 0 {
-        while a.code.len.and(7) != 0 { b1(a, 0x90) }
+        a.code.align(8, 0x90)
         cpBase = a.code.len
         for i in 0..a.cpLo.len {
           u32le(a, a.cpLo[i])

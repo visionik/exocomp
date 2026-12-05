@@ -20,57 +20,17 @@ static const char *verin_str_ptr(VerinVal v, size_t *outLen) {
   return s->ptr;
 }
 
-static bool json_find_str(const char *json, size_t jsonLen, const char *key,
-                          const char **valStart, size_t *valLen) {
-  char pat[64];
-  int patLen = snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-  if (patLen <= 0 || (size_t)patLen >= sizeof(pat)) return false;
-  for (size_t i = 0; i + (size_t)patLen <= jsonLen; ++i) {
-    if (memcmp(json + i, pat, (size_t)patLen) == 0) {
-      size_t s = i + (size_t)patLen;
-      size_t e = s;
-      while (e < jsonLen && json[e] != '"') {
-        if (json[e] == '\\' && e + 1 < jsonLen) e += 2;
-        else ++e;
-      }
-      *valStart = json + s;
-      *valLen = e - s;
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool json_has_true(const char *json, size_t jsonLen, const char *key) {
-  char pat[64];
-  int patLen = snprintf(pat, sizeof(pat), "\"%s\":true", key);
-  if (patLen <= 0 || (size_t)patLen >= sizeof(pat)) return false;
-  for (size_t i = 0; i + (size_t)patLen <= jsonLen; ++i) {
-    if (memcmp(json + i, pat, (size_t)patLen) == 0) return true;
-  }
-  return false;
-}
-
-static bool json_has_rejected(const char *json, size_t jsonLen) {
-  const char *needle = "\"status\":\"rejected\"";
-  size_t nlen = strlen(needle);
-  for (size_t i = 0; i + nlen <= jsonLen; ++i) {
-    if (memcmp(json + i, needle, nlen) == 0) return true;
-  }
-  return false;
-}
-
-static const char *pick_exoj_target(const char *mode) {
+static int pick_exoj_arch(const char *mode) {
 #if defined(EXO_ARCH_A64)
   (void)mode;
-  return "exoj-arm64";
+  return 3; // ARCH_ARM64
 #else
-  if (strcmp(mode, "jit-sse2") == 0) return "exoj-x64-sse2";
-  if (strcmp(mode, "jit-avx") == 0) return "exoj-x64-avx";
-  if (strcmp(mode, "jit-avx2") == 0) return "exoj-x64-avx2";
+  if (strcmp(mode, "jit-sse2") == 0) return 1; // ARCH_X64_SSE2
+  if (strcmp(mode, "jit-avx") == 0) return 2;  // ARCH_X64_AVX
+  if (strcmp(mode, "jit-avx2") == 0) return 4; // ARCH_X64_AVX2
   __builtin_cpu_init();
-  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return "exoj-x64-avx2";
-  return __builtin_cpu_supports("avx") ? "exoj-x64-avx" : "exoj-x64-sse2";
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return 4;
+  return __builtin_cpu_supports("avx") ? 2 : 1;
 #endif
 }
 
@@ -96,59 +56,48 @@ static int run_eval(VerinMachine *m, const char *src, size_t srcLen,
   VerinRtHeader *hdr = (VerinRtHeader *)m;
 
   if (strcmp(mode, "dyn") != 0) {
-    char tgtBuf[64];
-    const char *baseTgt = pick_exoj_target(mode);
-    snprintf(tgtBuf, sizeof(tgtBuf), "%s%s", baseTgt, strictMath ? "-strict" : "");
-    const char *tgt = tgtBuf;
+    int archId = pick_exoj_arch(mode);
     verin_rt_reset_step(hdr);
     double t0 = now_sec();
     VerinVal vSrc = verin_str_lit(hdr, src, (uint32_t)srcLen);
-    VerinVal vTgt = verin_str_lit(hdr, tgt, (uint32_t)strlen(tgt));
-    VerinVal vOut = exocomp_view_aotCompileJs(m, vSrc, vTgt);
+    VerinBytesView bv = exocomp_view_compileExojBytes_bytes(
+        m, vSrc, (double)archId, strictMath ? 1.0 : 0.0);
     double t1 = now_sec();
     double verinCompileMs = (t1 - t0) * 1e3;
 
-    size_t jLen = 0;
-    const char *jPtr = verin_str_ptr(vOut, &jLen);
-
-    if (json_has_rejected(jPtr, jLen)) {
-      fwrite(jPtr, 1, jLen, stdout);
+    if (bv.len > 0 && bv.ptr && bv.ptr[0] == '{') {
+      fwrite(bv.ptr, 1, bv.len, stdout);
       fputc('\n', stdout);
       verin_rt_reset_step(hdr);
       return 1;
     }
 
-    if (json_has_true(jPtr, jLen, "ok")) {
-      const char *hexPtr = NULL;
-      size_t hexLen = 0;
-      if (json_find_str(jPtr, jLen, "exojHex", &hexPtr, &hexLen)) {
-        size_t binLen = 0;
-        uint8_t *bin = exo_hex_to_bytes(hexPtr, hexLen, &binLen);
-        verin_rt_reset_step(hdr);
-        ExoJitResult jr = exo_run_exoj(bin, binLen, iters, warmup, fuel, maxMem, maxDepth);
-        free(bin);
-        if (jr.ok) {
+    if (bv.len >= 24 && bv.ptr &&
+        bv.ptr[0] == 'E' && bv.ptr[1] == 'X' && bv.ptr[2] == 'O' && bv.ptr[3] == 'J') {
+      // Zero-copy EXOJ execution directly from Verin step arena (no JSON, no hex, no malloc)
+      ExoJitResult jr = exo_run_exoj(bv.ptr, bv.len, iters, warmup, fuel, maxMem, maxDepth);
+      verin_rt_reset_step(hdr);
+      if (jr.ok) {
 #if defined(EXO_ARCH_X64)
-          const char *arch = (jr.archCode == 4) ? "x86_64-avx2" : ((jr.archCode == 2) ? "x86_64-avx" : "x86_64-sse2");
+        const char *arch = (jr.archCode == 4) ? "x86_64-avx2" : ((jr.archCode == 2) ? "x86_64-avx" : "x86_64-sse2");
 #else
-          const char *arch = "arm64";
+        const char *arch = "arm64";
 #endif
 #if defined(__APPLE__)
-          const char *osName = "darwin";
+        const char *osName = "darwin";
 #else
-          const char *osName = "linux";
+        const char *osName = "linux";
 #endif
-          printf("{\"status\":\"completed\",\"backend\":\"pure-verin-jit\",\"arch\":\"%s\",\"os\":\"%s\",", arch, osName);
-          if (isnan(jr.value)) printf("\"value\":\"NaN\"");
-          else if (isinf(jr.value)) printf("\"value\":\"%s\"", jr.value > 0 ? "Infinity" : "-Infinity");
-          else printf("\"value\":%.15g", jr.value);
-          printf(",\"fuelUsed\":%lld,\"verinCompileMs\":%.6f,\"mapMs\":%.6f,\"totalCompileMs\":%.6f,\"runUs\":%.6f,\"mappedBytes\":%zu,\"scratchBytesUsed\":%u}\n",
-                 (long long)jr.fuelUsed, verinCompileMs, jr.mapMs, verinCompileMs + jr.mapMs, jr.runUs, jr.mappedBytes, jr.scratchBytes);
-          return 0;
-        }
-        exo_print_result_json(stdout, &jr);
-        return 1;
+        printf("{\"status\":\"completed\",\"backend\":\"pure-verin-jit\",\"arch\":\"%s\",\"os\":\"%s\",", arch, osName);
+        if (isnan(jr.value)) printf("\"value\":\"NaN\"");
+        else if (isinf(jr.value)) printf("\"value\":\"%s\"", jr.value > 0 ? "Infinity" : "-Infinity");
+        else printf("\"value\":%.15g", jr.value);
+        printf(",\"fuelUsed\":%lld,\"verinCompileMs\":%.6f,\"mapMs\":%.6f,\"totalCompileMs\":%.6f,\"runUs\":%.6f,\"mappedBytes\":%zu,\"scratchBytesUsed\":%u}\n",
+               (long long)jr.fuelUsed, verinCompileMs, jr.mapMs, verinCompileMs + jr.mapMs, jr.runUs, jr.mappedBytes, jr.scratchBytes);
+        return 0;
       }
+      exo_print_result_json(stdout, &jr);
+      return 1;
     }
     verin_rt_reset_step(hdr);
     if (strcmp(mode, "jit") == 0 || strcmp(mode, "jit-sse2") == 0 || strcmp(mode, "jit-avx") == 0 || strcmp(mode, "jit-avx2") == 0) {

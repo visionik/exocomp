@@ -727,6 +727,7 @@ static void exo_print_result_json(FILE *fp, const ExoJitResult *r) {
   }
 }
 
+#ifndef EXO_JIT_AS_LIBRARY
 static int hex_val(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -750,7 +751,6 @@ static uint8_t *exo_hex_to_bytes(const char *hex, size_t hexLen, size_t *outLen)
   return buf;
 }
 
-#ifndef EXO_JIT_AS_LIBRARY
 static uint8_t *read_all_stream(FILE *fp, size_t *outLen) {
   size_t cap = 4096, len = 0;
   uint8_t *buf = (uint8_t *)malloc(cap);

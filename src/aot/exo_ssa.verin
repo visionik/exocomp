@@ -217,33 +217,27 @@ impl {
   }
 
   pure fn rU16(data: u8[], pos: int): int {
-    return data[pos] + data[pos + 1].shl(8)
+    return data.as.u16le(pos)
   }
 
   pure fn rI16(data: u8[], pos: int): int {
-    v = data[pos] + data[pos + 1].shl(8)
-    return v >= 32768 ? (v - 65536) : v
+    return data.as.i16le(pos)
   }
 
   pure fn rU32(data: u8[], pos: int): int {
-    return data[pos] + data[pos + 1].shl(8) + data[pos + 2].shl(16) + data[pos + 3].shl(24)
+    return data.as.u32le(pos)
   }
 
   pure fn rI32Raw(data: u8[], pos: int): int {
-    // Store raw 32-bit pattern in i32 safely via bitwise OR
-    return data[pos].or(data[pos + 1].shl(8)).or(data[pos + 2].shl(16)).or(data[pos + 3].shl(24))
+    return data.as.i32le(pos)
   }
 
   fn pushU16(out: u8[], v: int) {
-    out.push(v.and(255))
-    out.push(v.shr.u(8).and(255))
+    out.push.u16le(v)
   }
 
   fn pushU32(out: u8[], v: int) {
-    out.push(v.and(255))
-    out.push(v.shr.u(8).and(255))
-    out.push(v.shr.u(16).and(255))
-    out.push(v.shr.u(24).and(255))
+    out.push.u32le(v)
   }
 
   fn hexToBytes {
@@ -257,7 +251,7 @@ impl {
       c1 = b[i + 1]
       lo = (c1 >= 48 && c1 <= 57) ? (c1 - 48) : ((c1 >= 97 && c1 <= 102) ? (c1 - 87) : ((c1 >= 65 && c1 <= 70) ? (c1 - 55) : -1))
       if lo < 0 { break }
-      out.push(hi.shl(4).or(lo))
+      out.push((hi << 4) | lo)
       i += 2
     }
     return out
@@ -271,8 +265,8 @@ impl {
     i = 0
     while i + 16 <= n {
       c16: u8x16 = u8x16.load(buf, i)
-      hi16: u8x16 = hexLut.swizzle(c16.shr.u(4))
-      lo16: u8x16 = hexLut.swizzle(c16.and(15))
+      hi16: u8x16 = hexLut.swizzle(c16 >>> 4)
+      lo16: u8x16 = hexLut.swizzle(c16 & 15)
       oLo16: u8x16 = hi16.zip.lo(lo16)
       oHi16: u8x16 = hi16.zip.hi(lo16)
       oLo16.store(out, i * 2)
@@ -282,8 +276,8 @@ impl {
     hex = "0123456789abcdef"
     while i < n {
       v = buf[i]
-      out[i * 2] = hex.byte(v.shr.u(4).and(15))
-      out[i * 2 + 1] = hex.byte(v.and(15))
+      out[i * 2] = hex.byte((v >>> 4) & 15)
+      out[i * 2 + 1] = hex.byte(v & 15)
       i += 1
     }
     return out.str()
@@ -1313,7 +1307,7 @@ impl {
               }
             } else if (iop == SOP_ARR_LOAD || iop == SOP_ARR_LOAD_INBOUNDS ||
                        iop == SOP_ARR_STORE || iop == SOP_ARR_STORE_INBOUNDS) &&
-                      w.inAux[ix].and(128) == 0 {
+                      w.inAux[ix] & 128 == 0 {
               boff = w.inImm0[ix]
               foundB = -1
               for bk in 0..bCnt {
@@ -1321,13 +1315,13 @@ impl {
               }
               if foundB >= 0 {
                 w.opPool[w.inOpBegin[ix]] = foundB
-                w.inAux[ix] = w.inAux[ix].or(128)
+                w.inAux[ix] = w.inAux[ix] | 128
               } else if bCnt < 2 {
                 bid = insertBeforeTerm(w, pre, SOP_SCRATCH_BASE, 1, true, boff, 0, ctxOps)
                 bKeyOff[bCnt] = boff; bVal[bCnt] = bid
                 bCnt += 1
                 w.opPool[w.inOpBegin[ix]] = bid
-                w.inAux[ix] = w.inAux[ix].or(128)
+                w.inAux[ix] = w.inAux[ix] | 128
               }
             }
             ix = w.inNext[ix]
@@ -1631,7 +1625,7 @@ impl {
               isIntSlot = ((bOp == SOP_ARR_LOAD || bOp == SOP_ARR_LOAD_INBOUNDS ||
                             bOp == SOP_ARR_STORE || bOp == SOP_ARR_STORE_INBOUNDS) && oi == 1) ||
                           ((bOp == SOP_ARR_STORE || bOp == SOP_ARR_STORE_INBOUNDS) && oi == 2 &&
-                           (bAux.and(127) == 2 || bAux.and(127) == 3))
+                           (bAux & 127 == 2 || bAux & 127 == 3))
               if isIntSlot { continue }
               rv = resolveVal(w, w.opPool[bOb + oi])
               if rv >= 0 && rv < nTv && intDepth[rv] >= 0 {

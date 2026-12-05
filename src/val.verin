@@ -174,11 +174,11 @@ impl {
   }
 
   fn getTag {
-    return hi.shr.u(16)
+    return hi >>> 16
   }
 
   fn getSubtag {
-    return hi.and(65535)
+    return hi & 65535
   }
 
   fn mkUndefined {
@@ -314,7 +314,7 @@ impl {
   }
 
   fn isObj {
-    return hi.shr.u(16) == TAG_OBJ
+    return hi >>> 16 == TAG_OBJ
   }
 
   fn isArr {
@@ -330,7 +330,7 @@ impl {
   }
 
   fn isFn {
-    return hi.shr.u(16) == TAG_FN
+    return hi >>> 16 == TAG_FN
   }
 
   fn isClosure {
@@ -386,7 +386,7 @@ impl {
   }
 
   fn isHeapRef {
-    t = hi.shr.u(16)
+    t = hi >>> 16
     return t >= TAG_STR && t <= TAG_BUF
   }
 
@@ -426,14 +426,14 @@ impl {
     if hi == HI_SMI { return true }
     if hi >= HI_PRIM { return false }
     // Exponent bits [30:20] == 0x7ff (2047) means Inf or NaN
-    exp = hi.shr.u(20).and(2047)
+    exp = (hi >>> 20) & 2047
     return exp != 2047
   }
 
   fn toInt32 {
     if x != x || x == 0.0 { return 0 }
     hi = f64.bitsHi(x)
-    exp = hi.shr.u(20).and(2047)
+    exp = (hi >>> 20) & 2047
     if exp == 2047 { return 0 }
     // Fast path for values already within signed 32-bit range
     if x >= -2147483648.0 && x <= 2147483647.0 {

@@ -100,24 +100,15 @@ impl {
   }
 
   fn emitW(a: A64Asm, w: int) {
-    a.code.push(w.and(255))
-    a.code.push(w.shr.u(8).and(255))
-    a.code.push(w.shr.u(16).and(255))
-    a.code.push(w.shr.u(24).and(255))
+    a.code.push.u32le(w)
   }
 
   fn patchW(a: A64Asm, pos: int, w: int) {
-    a.code[pos] = w.and(255)
-    a.code[pos + 1] = w.shr.u(8).and(255)
-    a.code[pos + 2] = w.shr.u(16).and(255)
-    a.code[pos + 3] = w.shr.u(24).and(255)
+    a.code.write.u32le(pos, w)
   }
 
   fn readW(a: A64Asm, pos: int): int {
-    return a.code[pos]
-      .or(a.code[pos + 1].shl(8))
-      .or(a.code[pos + 2].shl(16))
-      .or(a.code[pos + 3].shl(24))
+    return a.code.as.i32le(pos)
   }
 
   fn newLabel(a: A64Asm): int {
@@ -143,7 +134,7 @@ impl {
   // ---- Core ARM64 Instruction Encoders ----
   fn nop(a: A64Asm) { emitW(a, 0xD503201F) }
   fn ret(a: A64Asm) { emitW(a, 0xD65F03C0) }
-  fn blr(a: A64Asm, rn: int) { emitW(a, 0xD63F0000.or(rn.and(31).shl(5))) }
+  fn blr(a: A64Asm, rn: int) { emitW(a, 0xD63F0000 | ((rn & 31) << 5)) }
 
   fn bLbl(a: A64Asm, lbl: int) {
     pos = a.code.len
@@ -153,19 +144,19 @@ impl {
 
   fn bccLbl(a: A64Asm, cond: int, lbl: int) {
     pos = a.code.len
-    emitW(a, 0x54000000.or(cond.and(15)))
+    emitW(a, 0x54000000 | (cond & 15))
     a.fixPos.push(pos); a.fixLbl.push(lbl); a.fixKind.push(FIX_BCC19)
   }
 
   fn cbnzWLbl(a: A64Asm, wt: int, lbl: int) {
     pos = a.code.len
-    emitW(a, 0x35000000.or(wt.and(31)))
+    emitW(a, 0x35000000 | (wt & 31))
     a.fixPos.push(pos); a.fixLbl.push(lbl); a.fixKind.push(FIX_BCC19)
   }
 
   fn cbzWLbl(a: A64Asm, wt: int, lbl: int) {
     pos = a.code.len
-    emitW(a, 0x34000000.or(wt.and(31)))
+    emitW(a, 0x34000000 | (wt & 31))
     a.fixPos.push(pos); a.fixLbl.push(lbl); a.fixKind.push(FIX_BCC19)
   }
 
@@ -179,31 +170,31 @@ impl {
   fn movX(a: A64Asm, rd: int, rm: int) {
     if rd == rm { return }
     if rd == SP || rm == SP {
-      emitW(a, 0x91000000.or(rm.and(31).shl(5)).or(rd.and(31)))
+      emitW(a, 0x91000000 | ((rm & 31) << 5) | (rd & 31))
     } else {
-      emitW(a, 0xAA0003E0.or(rm.and(31).shl(16)).or(rd.and(31)))
+      emitW(a, 0xAA0003E0 | ((rm & 31) << 16) | (rd & 31))
     }
   }
 
   fn movzX(a: A64Asm, rd: int, imm16: int, hw: int) {
-    emitW(a, 0xD2800000.or(hw.and(3).shl(21)).or(imm16.and(0xFFFF).shl(5)).or(rd.and(31)))
+    emitW(a, 0xD2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
   }
   fn movkX(a: A64Asm, rd: int, imm16: int, hw: int) {
-    emitW(a, 0xF2800000.or(hw.and(3).shl(21)).or(imm16.and(0xFFFF).shl(5)).or(rd.and(31)))
+    emitW(a, 0xF2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
   }
   fn movnX(a: A64Asm, rd: int, imm16: int, hw: int) {
-    emitW(a, 0x92800000.or(hw.and(3).shl(21)).or(imm16.and(0xFFFF).shl(5)).or(rd.and(31)))
+    emitW(a, 0x92800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
   }
 
   /// Materialize any 64-bit constant (lo32, hi32) into Xd in 1..4 instructions.
   fn movImm64(a: A64Asm, rd: int, lo: int, hi: int) {
-    h0 = lo.and(0xFFFF)
-    h1 = lo.shr.u(16).and(0xFFFF)
-    h2 = hi.and(0xFFFF)
-    h3 = hi.shr.u(16).and(0xFFFF)
+    h0 = lo & 0xFFFF
+    h1 = (lo >>> 16) & 0xFFFF
+    h2 = hi & 0xFFFF
+    h3 = (hi >>> 16) & 0xFFFF
     // Special fast case: small negative (all-1s upper halfwords)
     if h3 == 0xFFFF && h2 == 0xFFFF && h1 == 0xFFFF {
-      movnX(a, rd, h0.xor(0xFFFF), 0)
+      movnX(a, rd, h0 ^ 0xFFFF, 0)
       return
     }
     first = true
@@ -221,28 +212,28 @@ impl {
   }
 
   fn movImm32(a: A64Asm, rd: int, imm: int) {
-    h0 = imm.and(0xFFFF)
-    h1 = imm.shr.u(16).and(0xFFFF)
-    emitW(a, 0x52800000.or(h0.shl(5)).or(rd.and(31)))
+    h0 = imm & 0xFFFF
+    h1 = (imm >>> 16) & 0xFFFF
+    emitW(a, 0x52800000 | (h0 << 5) | (rd & 31))
     if h1 != 0 {
-      emitW(a, 0x72A00000.or(h1.shl(5)).or(rd.and(31)))
+      emitW(a, 0x72A00000 | (h1 << 5) | (rd & 31))
     }
   }
 
   fn addXi(a: A64Asm, rd: int, rn: int, imm12: int) {
-    emitW(a, 0x91000000.or(imm12.and(0xFFF).shl(10)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x91000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
   }
   fn subXi(a: A64Asm, rd: int, rn: int, imm12: int) {
-    emitW(a, 0xD1000000.or(imm12.and(0xFFF).shl(10)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0xD1000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
   }
   fn subsXi(a: A64Asm, rd: int, rn: int, imm12: int) {
-    emitW(a, 0xF1000000.or(imm12.and(0xFFF).shl(10)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0xF1000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
   }
   fn addWi(a: A64Asm, rd: int, rn: int, imm12: int) {
-    emitW(a, 0x11000000.or(imm12.and(0xFFF).shl(10)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x11000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
   }
   fn subsWi(a: A64Asm, rd: int, rn: int, imm12: int) {
-    emitW(a, 0x71000000.or(imm12.and(0xFFF).shl(10)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x71000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
   }
 
   /// Add signed 32-bit immediate to Xn into Xd (uses T3 if out of 12-bit range).
@@ -256,209 +247,209 @@ impl {
   }
 
   fn addX(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x8B000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn subX(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0xCB000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn subsX(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0xEB000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0xEB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn cmpX(a: A64Asm, rn: int, rm: int) { subsX(a, XZR, rn, rm) }
   fn cmpXi(a: A64Asm, rn: int, imm12: int) { subsXi(a, XZR, rn, imm12) }
   fn cmpWi(a: A64Asm, rn: int, imm12: int) { subsWi(a, XZR, rn, imm12) }
   fn mulX(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x9B007C00.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn mulW(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x1B007C00.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x1B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn andX(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x8A000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x8A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn eorX(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0xCA000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0xCA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn andW(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x0A000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x0A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn orrW(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x2A000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x2A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn eorW(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x4A000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x4A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn lslW(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x1AC02000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x1AC02000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn lsrW(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x1AC02400.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x1AC02400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn asrW(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0x1AC02800.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0x1AC02800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn mvnW(a: A64Asm, rd: int, rm: int) {
-    emitW(a, 0x2A2003E0.or(rm.and(31).shl(16)).or(rd.and(31)))
+    emitW(a, 0x2A2003E0 | ((rm & 31) << 16) | (rd & 31))
   }
   fn csetW(a: A64Asm, rd: int, cond: int) {
-    emitW(a, 0x1A9F07E0.or(cond.xor(1).and(15).shl(12)).or(rd.and(31)))
+    emitW(a, 0x1A9F07E0 | (((cond ^ 1) & 15) << 12) | (rd & 31))
   }
 
   // Loads & Stores (unsigned scaled offsets)
   fn ldrXu(a: A64Asm, rt: int, rn: int, byteOff: int) {
-    imm12 = byteOff.shr.u(3).and(0xFFF)
-    emitW(a, 0xF9400000.or(imm12.shl(10)).or(rn.and(31).shl(5)).or(rt.and(31)))
+    imm12 = (byteOff >>> 3) & 0xFFF
+    emitW(a, 0xF9400000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31))
   }
   fn strXu(a: A64Asm, rt: int, rn: int, byteOff: int) {
-    imm12 = byteOff.shr.u(3).and(0xFFF)
-    emitW(a, 0xF9000000.or(imm12.shl(10)).or(rn.and(31).shl(5)).or(rt.and(31)))
+    imm12 = (byteOff >>> 3) & 0xFFF
+    emitW(a, 0xF9000000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31))
   }
   fn ldrWu(a: A64Asm, rt: int, rn: int, byteOff: int) {
-    imm12 = byteOff.shr.u(2).and(0xFFF)
-    emitW(a, 0xB9400000.or(imm12.shl(10)).or(rn.and(31).shl(5)).or(rt.and(31)))
+    imm12 = (byteOff >>> 2) & 0xFFF
+    emitW(a, 0xB9400000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31))
   }
   fn strWu(a: A64Asm, rt: int, rn: int, byteOff: int) {
-    imm12 = byteOff.shr.u(2).and(0xFFF)
-    emitW(a, 0xB9000000.or(imm12.shl(10)).or(rn.and(31).shl(5)).or(rt.and(31)))
+    imm12 = (byteOff >>> 2) & 0xFFF
+    emitW(a, 0xB9000000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31))
   }
   fn ldrDu(a: A64Asm, dt: int, rn: int, byteOff: int) {
-    imm12 = byteOff.shr.u(3).and(0xFFF)
-    emitW(a, 0xFD400000.or(imm12.shl(10)).or(rn.and(31).shl(5)).or(dt.and(31)))
+    imm12 = (byteOff >>> 3) & 0xFFF
+    emitW(a, 0xFD400000 | (imm12 << 10) | ((rn & 31) << 5) | (dt & 31))
   }
   fn strDu(a: A64Asm, dt: int, rn: int, byteOff: int) {
-    imm12 = byteOff.shr.u(3).and(0xFFF)
-    emitW(a, 0xFD000000.or(imm12.shl(10)).or(rn.and(31).shl(5)).or(dt.and(31)))
+    imm12 = (byteOff >>> 3) & 0xFFF
+    emitW(a, 0xFD000000 | (imm12 << 10) | ((rn & 31) << 5) | (dt & 31))
   }
 
   // Pair loads/stores (signed imm7 * 8)
   fn stpX(a: A64Asm, r1: int, r2: int, rn: int, byteOff: int) {
-    simm7 = byteOff.shr(3).and(0x7F)
-    emitW(a, 0xA9000000.or(simm7.shl(15)).or(r2.and(31).shl(10)).or(rn.and(31).shl(5)).or(r1.and(31)))
+    simm7 = (byteOff >> 3) & 0x7F
+    emitW(a, 0xA9000000 | (simm7 << 15) | ((r2 & 31) << 10) | ((rn & 31) << 5) | (r1 & 31))
   }
   fn ldpX(a: A64Asm, r1: int, r2: int, rn: int, byteOff: int) {
-    simm7 = byteOff.shr(3).and(0x7F)
-    emitW(a, 0xA9400000.or(simm7.shl(15)).or(r2.and(31).shl(10)).or(rn.and(31).shl(5)).or(r1.and(31)))
+    simm7 = (byteOff >> 3) & 0x7F
+    emitW(a, 0xA9400000 | (simm7 << 15) | ((r2 & 31) << 10) | ((rn & 31) << 5) | (r1 & 31))
   }
   fn stpD(a: A64Asm, d1: int, d2: int, rn: int, byteOff: int) {
-    simm7 = byteOff.shr(3).and(0x7F)
-    emitW(a, 0x6D000000.or(simm7.shl(15)).or(d2.and(31).shl(10)).or(rn.and(31).shl(5)).or(d1.and(31)))
+    simm7 = (byteOff >> 3) & 0x7F
+    emitW(a, 0x6D000000 | (simm7 << 15) | ((d2 & 31) << 10) | ((rn & 31) << 5) | (d1 & 31))
   }
   fn ldpD(a: A64Asm, d1: int, d2: int, rn: int, byteOff: int) {
-    simm7 = byteOff.shr(3).and(0x7F)
-    emitW(a, 0x6D400000.or(simm7.shl(15)).or(d2.and(31).shl(10)).or(rn.and(31).shl(5)).or(d1.and(31)))
+    simm7 = (byteOff >> 3) & 0x7F
+    emitW(a, 0x6D400000 | (simm7 << 15) | ((d2 & 31) << 10) | ((rn & 31) << 5) | (d1 & 31))
   }
 
   // Register-indexed TypedArray loads/stores
   fn ldrbIdx(a: A64Asm, wt: int, base: int, idx: int) {
-    emitW(a, 0x38606800.or(idx.and(31).shl(16)).or(base.and(31).shl(5)).or(wt.and(31)))
+    emitW(a, 0x38606800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
   }
   fn strbIdx(a: A64Asm, wt: int, base: int, idx: int) {
-    emitW(a, 0x38206800.or(idx.and(31).shl(16)).or(base.and(31).shl(5)).or(wt.and(31)))
+    emitW(a, 0x38206800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
   }
   fn ldrwIdx(a: A64Asm, wt: int, base: int, idx: int) {
-    emitW(a, 0xB8607800.or(idx.and(31).shl(16)).or(base.and(31).shl(5)).or(wt.and(31)))
+    emitW(a, 0xB8607800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
   }
   fn strwIdx(a: A64Asm, wt: int, base: int, idx: int) {
-    emitW(a, 0xB8207800.or(idx.and(31).shl(16)).or(base.and(31).shl(5)).or(wt.and(31)))
+    emitW(a, 0xB8207800 | ((idx & 31) << 16) | ((base & 31) << 5) | (wt & 31))
   }
   fn ldrsIdx(a: A64Asm, st: int, base: int, idx: int) {
-    emitW(a, 0xBC607800.or(idx.and(31).shl(16)).or(base.and(31).shl(5)).or(st.and(31)))
+    emitW(a, 0xBC607800 | ((idx & 31) << 16) | ((base & 31) << 5) | (st & 31))
   }
   fn strsIdx(a: A64Asm, st: int, base: int, idx: int) {
-    emitW(a, 0xBC207800.or(idx.and(31).shl(16)).or(base.and(31).shl(5)).or(st.and(31)))
+    emitW(a, 0xBC207800 | ((idx & 31) << 16) | ((base & 31) << 5) | (st & 31))
   }
   fn ldrdIdx(a: A64Asm, dt: int, base: int, idx: int) {
-    emitW(a, 0xFC607800.or(idx.and(31).shl(16)).or(base.and(31).shl(5)).or(dt.and(31)))
+    emitW(a, 0xFC607800 | ((idx & 31) << 16) | ((base & 31) << 5) | (dt & 31))
   }
   fn strdIdx(a: A64Asm, dt: int, base: int, idx: int) {
-    emitW(a, 0xFC207800.or(idx.and(31).shl(16)).or(base.and(31).shl(5)).or(dt.and(31)))
+    emitW(a, 0xFC207800 | ((idx & 31) << 16) | ((base & 31) << 5) | (dt & 31))
   }
 
   // Scalar Floating-Point (64-bit D registers)
   fn fmovD(a: A64Asm, dd: int, dn: int) {
     if dd == dn { return }
-    emitW(a, 0x1E604000.or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1E604000 | ((dn & 31) << 5) | (dd & 31))
   }
-  fn fabsD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E60C000.or(dn.and(31).shl(5)).or(dd.and(31))) }
-  fn fnegD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E614000.or(dn.and(31).shl(5)).or(dd.and(31))) }
-  fn fsqrtD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E61C000.or(dn.and(31).shl(5)).or(dd.and(31))) }
-  fn frintpD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E64C000.or(dn.and(31).shl(5)).or(dd.and(31))) }
-  fn frintmD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E654000.or(dn.and(31).shl(5)).or(dd.and(31))) }
-  fn frintzD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E65C000.or(dn.and(31).shl(5)).or(dd.and(31))) }
-  fn fcvtSD(a: A64Asm, sd: int, dn: int) { emitW(a, 0x1E624000.or(dn.and(31).shl(5)).or(sd.and(31))) }
-  fn fcvtDS(a: A64Asm, dd: int, sn: int) { emitW(a, 0x1E22C000.or(sn.and(31).shl(5)).or(dd.and(31))) }
+  fn fabsD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E60C000 | ((dn & 31) << 5) | (dd & 31)) }
+  fn fnegD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E614000 | ((dn & 31) << 5) | (dd & 31)) }
+  fn fsqrtD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E61C000 | ((dn & 31) << 5) | (dd & 31)) }
+  fn frintpD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E64C000 | ((dn & 31) << 5) | (dd & 31)) }
+  fn frintmD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E654000 | ((dn & 31) << 5) | (dd & 31)) }
+  fn frintzD(a: A64Asm, dd: int, dn: int) { emitW(a, 0x1E65C000 | ((dn & 31) << 5) | (dd & 31)) }
+  fn fcvtSD(a: A64Asm, sd: int, dn: int) { emitW(a, 0x1E624000 | ((dn & 31) << 5) | (sd & 31)) }
+  fn fcvtDS(a: A64Asm, dd: int, sn: int) { emitW(a, 0x1E22C000 | ((sn & 31) << 5) | (dd & 31)) }
 
   fn faddD(a: A64Asm, dd: int, dn: int, dm: int) {
-    emitW(a, 0x1E602800.or(dm.and(31).shl(16)).or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1E602800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
   }
   fn fsubD(a: A64Asm, dd: int, dn: int, dm: int) {
-    emitW(a, 0x1E603800.or(dm.and(31).shl(16)).or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1E603800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
   }
   fn fmulD(a: A64Asm, dd: int, dn: int, dm: int) {
-    emitW(a, 0x1E600800.or(dm.and(31).shl(16)).or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1E600800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
   }
   fn fdivD(a: A64Asm, dd: int, dn: int, dm: int) {
-    emitW(a, 0x1E601800.or(dm.and(31).shl(16)).or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1E601800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
   }
   fn fmaddD(a: A64Asm, dd: int, dn: int, dm: int, da: int) {
-    emitW(a, 0x1F400000.or(dm.and(31).shl(16)).or(da.and(31).shl(10)).or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1F400000 | ((dm & 31) << 16) | ((da & 31) << 10) | ((dn & 31) << 5) | (dd & 31))
   }
   fn fmsubD(a: A64Asm, dd: int, dn: int, dm: int, da: int) {
-    emitW(a, 0x1F408000.or(dm.and(31).shl(16)).or(da.and(31).shl(10)).or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1F408000 | ((dm & 31) << 16) | ((da & 31) << 10) | ((dn & 31) << 5) | (dd & 31))
   }
   fn fmaxD(a: A64Asm, dd: int, dn: int, dm: int) {
-    emitW(a, 0x1E604800.or(dm.and(31).shl(16)).or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1E604800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
   }
   fn fminD(a: A64Asm, dd: int, dn: int, dm: int) {
-    emitW(a, 0x1E605800.or(dm.and(31).shl(16)).or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1E605800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
   }
   fn fcmpD(a: A64Asm, dn: int, dm: int) {
-    emitW(a, 0x1E602000.or(dm.and(31).shl(16)).or(dn.and(31).shl(5)))
+    emitW(a, 0x1E602000 | ((dm & 31) << 16) | ((dn & 31) << 5))
   }
   fn fcmpZeroD(a: A64Asm, dn: int) {
-    emitW(a, 0x1E602008.or(dn.and(31).shl(5)))
+    emitW(a, 0x1E602008 | ((dn & 31) << 5))
   }
   fn fcselD(a: A64Asm, dd: int, dn: int, dm: int, cc: int) {
-    emitW(a, 0x1E600C00.or(dm.and(31).shl(16)).or(cc.and(15).shl(12)).or(dn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x1E600C00 | ((dm & 31) << 16) | ((cc & 15) << 12) | ((dn & 31) << 5) | (dd & 31))
   }
   fn cselX(a: A64Asm, xd: int, xn: int, xm: int, cc: int) {
-    emitW(a, 0x9A800000.or(xm.and(31).shl(16)).or(cc.and(15).shl(12)).or(xn.and(31).shl(5)).or(xd.and(31)))
+    emitW(a, 0x9A800000 | ((xm & 31) << 16) | ((cc & 15) << 12) | ((xn & 31) << 5) | (xd & 31))
   }
   fn udivX(a: A64Asm, xd: int, xn: int, xm: int) {
-    emitW(a, 0x9AC00800.or(xm.and(31).shl(16)).or(xn.and(31).shl(5)).or(xd.and(31)))
+    emitW(a, 0x9AC00800 | ((xm & 31) << 16) | ((xn & 31) << 5) | (xd & 31))
   }
   fn msubX(a: A64Asm, xd: int, xn: int, xm: int, xa: int) {
-    emitW(a, 0x9B008000.or(xm.and(31).shl(16)).or(xa.and(31).shl(10)).or(xn.and(31).shl(5)).or(xd.and(31)))
+    emitW(a, 0x9B008000 | ((xm & 31) << 16) | ((xa & 31) << 10) | ((xn & 31) << 5) | (xd & 31))
   }
   // 128-bit NEON pair load/store (post-index & signed-offset in 16-byte units) & widening add
   fn ldpQPost(a: A64Asm, qt1: int, qt2: int, rn: int, imm16: int) {
-    emitW(a, 0xACC00000.or(imm16.and(127).shl(15)).or(qt2.and(31).shl(10)).or(rn.and(31).shl(5)).or(qt1.and(31)))
+    emitW(a, 0xACC00000 | ((imm16 & 127) << 15) | ((qt2 & 31) << 10) | ((rn & 31) << 5) | (qt1 & 31))
   }
   fn stpQPost(a: A64Asm, qt1: int, qt2: int, rn: int, imm16: int) {
-    emitW(a, 0xAC800000.or(imm16.and(127).shl(15)).or(qt2.and(31).shl(10)).or(rn.and(31).shl(5)).or(qt1.and(31)))
+    emitW(a, 0xAC800000 | ((imm16 & 127) << 15) | ((qt2 & 31) << 10) | ((rn & 31) << 5) | (qt1 & 31))
   }
   fn ldpQOff(a: A64Asm, qt1: int, qt2: int, rn: int, imm16: int) {
-    emitW(a, 0xAD400000.or(imm16.and(127).shl(15)).or(qt2.and(31).shl(10)).or(rn.and(31).shl(5)).or(qt1.and(31)))
+    emitW(a, 0xAD400000 | ((imm16 & 127) << 15) | ((qt2 & 31) << 10) | ((rn & 31) << 5) | (qt1 & 31))
   }
   fn neonUaddlp8H(a: A64Asm, vd: int, vn: int) {
-    emitW(a, 0x6E202800.or(vn.and(31).shl(5)).or(vd.and(31)))
+    emitW(a, 0x6E202800 | ((vn & 31) << 5) | (vd & 31))
   }
   fn neonUadalp4S(a: A64Asm, vd: int, vn: int) {
-    emitW(a, 0x6E606800.or(vn.and(31).shl(5)).or(vd.and(31)))
+    emitW(a, 0x6E606800 | ((vn & 31) << 5) | (vd & 31))
   }
   fn neonAdd4S(a: A64Asm, vd: int, vn: int, vm: int) {
-    emitW(a, 0x4EA08400.or(vm.and(31).shl(16)).or(vn.and(31).shl(5)).or(vd.and(31)))
+    emitW(a, 0x4EA08400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
   }
   fn neonUaddlv4S(a: A64Asm, vd: int, vn: int) {
-    emitW(a, 0x6EB03800.or(vn.and(31).shl(5)).or(vd.and(31)))
+    emitW(a, 0x6EB03800 | ((vn & 31) << 5) | (vd & 31))
   }
 
-  fn fmovXD(a: A64Asm, xd: int, dn: int) { emitW(a, 0x9E660000.or(dn.and(31).shl(5)).or(xd.and(31))) }
-  fn fmovDX(a: A64Asm, dd: int, xn: int) { emitW(a, 0x9E670000.or(xn.and(31).shl(5)).or(dd.and(31))) }
-  fn scvtfDX(a: A64Asm, dd: int, xn: int) { emitW(a, 0x9E620000.or(xn.and(31).shl(5)).or(dd.and(31))) }
-  fn scvtfDW(a: A64Asm, dd: int, wn: int) { emitW(a, 0x1E620000.or(wn.and(31).shl(5)).or(dd.and(31))) }
-  fn ucvtfDW(a: A64Asm, dd: int, wn: int) { emitW(a, 0x1E630000.or(wn.and(31).shl(5)).or(dd.and(31))) }
-  fn fcvtzsXD(a: A64Asm, xd: int, dn: int) { emitW(a, 0x9E780000.or(dn.and(31).shl(5)).or(xd.and(31))) }
+  fn fmovXD(a: A64Asm, xd: int, dn: int) { emitW(a, 0x9E660000 | ((dn & 31) << 5) | (xd & 31)) }
+  fn fmovDX(a: A64Asm, dd: int, xn: int) { emitW(a, 0x9E670000 | ((xn & 31) << 5) | (dd & 31)) }
+  fn scvtfDX(a: A64Asm, dd: int, xn: int) { emitW(a, 0x9E620000 | ((xn & 31) << 5) | (dd & 31)) }
+  fn scvtfDW(a: A64Asm, dd: int, wn: int) { emitW(a, 0x1E620000 | ((wn & 31) << 5) | (dd & 31)) }
+  fn ucvtfDW(a: A64Asm, dd: int, wn: int) { emitW(a, 0x1E630000 | ((wn & 31) << 5) | (dd & 31)) }
+  fn fcvtzsXD(a: A64Asm, xd: int, dn: int) { emitW(a, 0x9E780000 | ((dn & 31) << 5) | (xd & 31)) }
 
   /// Load 64-bit f64 constant via `FMOV Dt, XZR` (+0.0), 1-cycle `FMOV Dt, #imm8` (e.g. 0.5, 1.0, 2.0), or PC-relative `LDR Dt`.
   fn fpLoadConst(a: A64Asm, dt: int, lo: int, hi: int) {
@@ -466,21 +457,21 @@ impl {
       fmovDX(a, dt, XZR)
       return
     }
-    if lo == 0 && hi.and(0xFFFF) == 0 {
-      exp11 = hi.shr.u(20).and(0x7FF)
+    if lo == 0 && hi & 0xFFFF == 0 {
+      exp11 = (hi >>> 20) & 0x7FF
       if exp11 >= 1020 && exp11 <= 1027 {
-        sign = hi.shr.u(31).and(1)
+        sign = (hi >>> 31) & 1
         bBit = exp11 < 1024 ? 1 : 0
-        cd = exp11.and(3)
-        efgh = hi.shr.u(16).and(15)
-        imm8 = sign.shl(7).or(bBit.shl(6)).or(cd.shl(4)).or(efgh)
-        emitW(a, 0x1E601000.or(imm8.shl(13)).or(dt.and(31)))
+        cd = exp11 & 3
+        efgh = (hi >>> 16) & 15
+        imm8 = (sign << 7) | (bBit << 6) | (cd << 4) | efgh
+        emitW(a, 0x1E601000 | (imm8 << 13) | (dt & 31))
         return
       }
     }
     cid = internConst(a, lo, hi)
     pos = a.code.len
-    emitW(a, 0x5C000000.or(dt.and(31)))
+    emitW(a, 0x5C000000 | (dt & 31))
     a.cpFixPos.push(pos)
     a.cpFixIdx.push(cid)
   }
@@ -677,7 +668,7 @@ impl {
     fHas = edgeHasPhiMoves(m, plan, fromBb, falseBb)
     if !tHas && !fHas {
       if trueBb == nextBb {
-        bccLbl(a, cond.xor(1), bbLbls[falseBb - bbB])
+        bccLbl(a, cond ^ 1, bbLbls[falseBb - bbB])
       } else if falseBb == nextBb {
         bccLbl(a, cond, bbLbls[trueBb - bbB])
       } else {
@@ -693,7 +684,7 @@ impl {
       return
     }
     if !fHas {
-      bccLbl(a, cond.xor(1), bbLbls[falseBb - bbB])
+      bccLbl(a, cond ^ 1, bbLbls[falseBb - bbB])
       emitPhiEdgeMoves(a, m, plan, fromBb, trueBb)
       if trueBb != nextBb { bLbl(a, bbLbls[trueBb - bbB]) }
       return
@@ -709,54 +700,54 @@ impl {
 
   // ---- 128-bit ARM64 NEON Vector Encoders & Inline SIMD Kernels ----
   fn addsX(a: A64Asm, rd: int, rn: int, rm: int) {
-    emitW(a, 0xAB000000.or(rm.and(31).shl(16)).or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0xAB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
   }
   fn lslX3(a: A64Asm, rd: int, rn: int) {
     // UBFM Xd, Xn, #61, #60 == LSL Xd, Xn, #3
-    emitW(a, 0xD37DF000.or(rn.and(31).shl(5)).or(rd.and(31)))
+    emitW(a, 0xD37DF000 | ((rn & 31) << 5) | (rd & 31))
   }
   fn ldrQu(a: A64Asm, qt: int, rn: int, off16: int) {
     // LDR Qt, [Xn, #(off16*16)]
-    emitW(a, 0x3DC00000.or(off16.and(0xFFF).shl(10)).or(rn.and(31).shl(5)).or(qt.and(31)))
+    emitW(a, 0x3DC00000 | ((off16 & 0xFFF) << 10) | ((rn & 31) << 5) | (qt & 31))
   }
   fn strQu(a: A64Asm, qt: int, rn: int, off16: int) {
     // STR Qt, [Xn, #(off16*16)]
-    emitW(a, 0x3D800000.or(off16.and(0xFFF).shl(10)).or(rn.and(31).shl(5)).or(qt.and(31)))
+    emitW(a, 0x3D800000 | ((off16 & 0xFFF) << 10) | ((rn & 31) << 5) | (qt & 31))
   }
   fn neonZero16B(a: A64Asm, vd: int) {
     // MOVI Vd.16B, #0
-    emitW(a, 0x4F00E400.or(vd.and(31)))
+    emitW(a, 0x4F00E400 | (vd & 31))
   }
   fn neonDup16B(a: A64Asm, vd: int, wn: int) {
     // DUP Vd.16B, Wn
-    emitW(a, 0x4E010C00.or(wn.and(31).shl(5)).or(vd.and(31)))
+    emitW(a, 0x4E010C00 | ((wn & 31) << 5) | (vd & 31))
   }
   fn neonUmax16B(a: A64Asm, vd: int, vn: int, vm: int) {
-    emitW(a, 0x6E206400.or(vm.and(31).shl(16)).or(vn.and(31).shl(5)).or(vd.and(31)))
+    emitW(a, 0x6E206400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
   }
   fn neonUmaxvB(a: A64Asm, bd: int, vn: int) {
-    emitW(a, 0x6E30A800.or(vn.and(31).shl(5)).or(bd.and(31)))
+    emitW(a, 0x6E30A800 | ((vn & 31) << 5) | (bd & 31))
   }
   fn neonUaddlvH(a: A64Asm, hd: int, vn: int) {
-    emitW(a, 0x6E303800.or(vn.and(31).shl(5)).or(hd.and(31)))
+    emitW(a, 0x6E303800 | ((vn & 31) << 5) | (hd & 31))
   }
   fn neonUmovB0(a: A64Asm, wd: int, vn: int) {
-    emitW(a, 0x0E013C00.or(vn.and(31).shl(5)).or(wd.and(31)))
+    emitW(a, 0x0E013C00 | ((vn & 31) << 5) | (wd & 31))
   }
   fn neonUmovH0(a: A64Asm, wd: int, vn: int) {
-    emitW(a, 0x0E023C00.or(vn.and(31).shl(5)).or(wd.and(31)))
+    emitW(a, 0x0E023C00 | ((vn & 31) << 5) | (wd & 31))
   }
   fn neonEor16B(a: A64Asm, vd: int, vn: int, vm: int) {
-    emitW(a, 0x6E201C00.or(vm.and(31).shl(16)).or(vn.and(31).shl(5)).or(vd.and(31)))
+    emitW(a, 0x6E201C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
   }
   fn neonFadd2D(a: A64Asm, vd: int, vn: int, vm: int) {
-    emitW(a, 0x4E60D400.or(vm.and(31).shl(16)).or(vn.and(31).shl(5)).or(vd.and(31)))
+    emitW(a, 0x4E60D400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
   }
   fn neonFmla2D(a: A64Asm, vd: int, vn: int, vm: int) {
-    emitW(a, 0x4E60CC00.or(vm.and(31).shl(16)).or(vn.and(31).shl(5)).or(vd.and(31)))
+    emitW(a, 0x4E60CC00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
   }
   fn neonFaddpD(a: A64Asm, dd: int, vn: int) {
-    emitW(a, 0x7E70D800.or(vn.and(31).shl(5)).or(dd.and(31)))
+    emitW(a, 0x7E70D800 | ((vn & 31) << 5) | (dd & 31))
   }
 
   /// Extract non-negative integer constant from SOP_CONST_F64, or -1 if not a small exact non-negative int.
@@ -1092,7 +1083,7 @@ impl {
 
     for fi in 0..m.fnCount {
       // Align function entry to 16 bytes
-      while a.code.len.and(15) != 0 { nop(a) }
+      while a.code.len & 15 != 0 { nop(a) }
       fnOffsets[fi] = a.code.len
 
       plan = exo_regalloc.allocateFn(m, fi, exo_regalloc.ARCH_ARM64)
@@ -1122,11 +1113,11 @@ impl {
       // Collect callee-saved GP (x19..x28) and FP (d8..d15) registers used
       csrGp = i32[](cap: 10)
       for r in 19..29 {
-        if plan.usedCsrGpMask.and(1.shl(r)) != 0 { csrGp.push(r) }
+        if plan.usedCsrGpMask & (1 << r) != 0 { csrGp.push(r) }
       }
       csrFp = i32[](cap: 8)
       for r in 8..16 {
-        if plan.usedCsrFpMask.and(1.shl(r)) != 0 { csrFp.push(r) }
+        if plan.usedCsrFpMask & (1 << r) != 0 { csrFp.push(r) }
       }
 
       // Compute 16-byte-aligned stack frame layout (pack GP + FP CSRs contiguously to save 16B!):
@@ -1135,11 +1126,11 @@ impl {
       //   [SP + fpOff .. fpLrOff-1]           : saved FP CSRs (+ optional 8B pad)
       //   [SP + frameSize - 16]               : FP (X29), LR (X30)
       spillBytes = plan.spillCount * 8
-      if spillBytes.and(15) != 0 { spillBytes += 8 }
+      if spillBytes & 15 != 0 { spillBytes += 8 }
       gpOff = spillBytes
       fpOff = gpOff + csrGp.len * 8
       csrBytes = (csrGp.len + csrFp.len) * 8
-      if csrBytes.and(15) != 0 { csrBytes += 8 }
+      if csrBytes & 15 != 0 { csrBytes += 8 }
       fpLrOff = spillBytes + csrBytes
       frameSize = fpLrOff + 16
 
@@ -1162,7 +1153,7 @@ impl {
           4 => COND_GT
           _ => COND_GE
         }
-        ccSlow = lg.slowOnTrue ? ccBase : ccBase.xor(1)
+        ccSlow = lg.slowOnTrue ? ccBase : ccBase ^ 1
         bccLbl(a, ccSlow, lblSlow)
         if lg.retKind == 0 {
           if lg.retParamIdx != 0 { fmovD(a, 0, lg.retParamIdx) }
@@ -1303,7 +1294,7 @@ impl {
               fdivD(a, q, lr, rr)
               rhsFiniteNonZero = false
               if rhsVid >= 0 && rhsVid < m.valOp.len && m.valOp[rhsVid] == 2 {
-                rAbsHi = m.valImm1[rhsVid].and(0x7FFFFFFF)
+                rAbsHi = m.valImm1[rhsVid] & 0x7FFFFFFF
                 if rAbsHi < 0x7FF00000 && (rAbsHi != 0 || m.valImm0[rhsVid] != 0) { rhsFiniteNonZero = true }
               }
               lblSpec = newLabel(a); lblNan = newLabel(a); lblDone = newLabel(a)
@@ -1311,14 +1302,14 @@ impl {
               movImm64(a, T3, 0, 0x43300000)  // 2^52 (single MOVZ!)
               if rhsFiniteNonZero {
                 // Constant finite non-zero divisor: skip all b==0/b==Inf/b==NaN checks!
-                fmovXD(a, T2, q); emitW(a, 0x9240F800.or(T2.shl(5)).or(T2))
+                fmovXD(a, T2, q); emitW(a, 0x9240F800 | (T2 << 5) | T2)
                 cmpX(a, T2, T3); bccLbl(a, COND_CS, lblSpec)
                 frintzD(a, q, q)
                 fmulD(a, q, q, rr)
                 fsubD(a, dst, lr, q)
                 bLbl(a, lblDone)
                 bindLabel(a, lblSpec)
-                fmovXD(a, T2, lr); emitW(a, 0x9240F800.or(T2.shl(5)).or(T2))
+                fmovXD(a, T2, lr); emitW(a, 0x9240F800 | (T2 << 5) | T2)
                 cmpX(a, T2, T1); bccLbl(a, COND_CS, lblNan)
                 frintzD(a, q, q)
                 fmulD(a, q, q, rr)
@@ -1328,9 +1319,9 @@ impl {
                 fpLoadConst(a, dst, 0, 0x7FF80000)
                 bindLabel(a, lblDone)
               } else {
-                fmovXD(a, T0, rr); emitW(a, 0x9240F800.or(T0.shl(5)).or(T0)) // AND X14, X14, #0x7FFFFFFFFFFFFFFF
+                fmovXD(a, T0, rr); emitW(a, 0x9240F800 | (T0 << 5) | T0) // AND X14, X14, #0x7FFFFFFFFFFFFFFF
                 cmpX(a, T0, T1); bccLbl(a, COND_CS, lblSpec)
-                fmovXD(a, T2, q); emitW(a, 0x9240F800.or(T2.shl(5)).or(T2))
+                fmovXD(a, T2, q); emitW(a, 0x9240F800 | (T2 << 5) | T2)
                 cmpX(a, T2, T3); bccLbl(a, COND_CS, lblSpec)
                 frintzD(a, q, q)
                 fmulD(a, q, q, rr)
@@ -1341,14 +1332,14 @@ impl {
                 cmpX(a, T0, T1)
                 lblNotInfB = newLabel(a)
                 bccLbl(a, COND_NE, lblNotInfB)
-                fmovXD(a, T2, lr); emitW(a, 0x9240F800.or(T2.shl(5)).or(T2))
+                fmovXD(a, T2, lr); emitW(a, 0x9240F800 | (T2 << 5) | T2)
                 cmpX(a, T2, T1); bccLbl(a, COND_CS, lblNan)
                 fmovD(a, dst, lr); bLbl(a, lblDone)
 
                 bindLabel(a, lblNotInfB)
                 cmpX(a, T0, T1); bccLbl(a, COND_HI, lblNan)
                 cmpXi(a, T0, 0); bccLbl(a, COND_EQ, lblNan)
-                fmovXD(a, T2, lr); emitW(a, 0x9240F800.or(T2.shl(5)).or(T2))
+                fmovXD(a, T2, lr); emitW(a, 0x9240F800 | (T2 << 5) | T2)
                 cmpX(a, T2, T1); bccLbl(a, COND_CS, lblNan)
                 frintzD(a, q, q)
                 fmulD(a, q, q, rr)
@@ -1441,7 +1432,7 @@ impl {
                 4 => frintzD(a, dst, ar)
                 5 => { // Exact ECMA-262 Math.round (branchless FCSEL + zero dead b #4!)
                   lblSelf = newLabel(a); lblDone = newLabel(a); lblZero = newLabel(a)
-                  fmovXD(a, T0, ar); emitW(a, 0x9240F800.or(T0.shl(5)).or(T0)) // AND X14, X14, #0x7FFFFFFFFFFFFFFF
+                  fmovXD(a, T0, ar); emitW(a, 0x9240F800 | (T0 << 5) | T0) // AND X14, X14, #0x7FFFFFFFFFFFFFFF
                   movImm64(a, T1, 0, 0x43300000) // 2^52 (single MOVZ!)
                   cmpX(a, T0, T1); bccLbl(a, COND_CS, lblSelf)
                   frintmD(a, D30, ar)
@@ -1459,7 +1450,7 @@ impl {
                   bindLabel(a, lblZero)
                   ar2 = loadFpVal(a, plan, m.operands[ob], D29)
                   fmovXD(a, T0, ar2)
-                  movImm64(a, T1, 0, 0x80000000.or(0))
+                  movImm64(a, T1, 0, 0x80000000 | 0)
                   andX(a, T0, T0, T1)
                   fmovDX(a, dst, T0)
                   if ar != dst { bLbl(a, lblDone) }
@@ -1556,8 +1547,8 @@ impl {
               if dr < 0 { storeFpVal(a, plan, iv, dst) }
             }
             16, 18 => { // SOP_ARR_LOAD / SOP_ARR_LOAD_INBOUNDS (ek: 1=f64, 2=i32, 3=u8, 4=f32)
-              ek = aux.and(127)
-              hasBase = aux.and(128) != 0
+              ek = aux & 127
+              hasBase = aux & 128 != 0
               checked = op == 16
               idxVid = m.operands[ob + 1]
               baseOrCtx = loadGpVal(a, plan, m.operands[ob], T0)
@@ -1602,8 +1593,8 @@ impl {
               if dr < 0 { storeFpVal(a, plan, iv, dst) }
             }
             17, 19 => { // SOP_ARR_STORE / SOP_ARR_STORE_INBOUNDS
-              ek = aux.and(127)
-              hasBase = aux.and(128) != 0
+              ek = aux & 127
+              hasBase = aux & 128 != 0
               checked = op == 17
               idxVid = m.operands[ob + 1]
               valVid = m.operands[ob + 2]
@@ -1882,11 +1873,11 @@ impl {
               ar = loadGpVal(a, plan, m.operands[ob], T0)
               dr = plan.regOf(iv)
               dst = dr >= 0 ? dr : T0
-              if imm0 > 0 && imm0.and(imm0 + 1) == 0 {
+              if imm0 > 0 && imm0 & imm0 + 1 == 0 {
                 kBits = 0
                 tmpM = imm0
-                while tmpM > 0 { kBits += 1; tmpM = tmpM.shr.u(1) }
-                emitW(a, 0x92400000.or((kBits - 1).shl(10)).or(ar.and(31).shl(5)).or(dst.and(31)))
+                while tmpM > 0 { kBits += 1; tmpM = tmpM >>> 1 }
+                emitW(a, 0x92400000 | ((kBits - 1) << 10) | ((ar & 31) << 5) | (dst & 31))
               } else {
                 movImm32(a, T1, imm0)
                 andX(a, dst, ar, T1)
@@ -1927,7 +1918,7 @@ impl {
 
       // Append 8-byte-aligned embedded f64 constant pool & patch PC-relative `LDR Dt, #imm19*4`
       if a.cpLo.len > 0 {
-        while a.code.len.and(7) != 0 { nop(a) }
+        while a.code.len & 7 != 0 { nop(a) }
         cpBase = a.code.len
         for i in 0..a.cpLo.len {
           emitW(a, a.cpLo[i])
@@ -1936,9 +1927,9 @@ impl {
         for ci in 0..a.cpFixPos.len {
           pos = a.cpFixPos[ci]
           targetOff = cpBase + a.cpFixIdx[ci] * 8
-          imm19 = (targetOff - pos).shr(2).and(0x7FFFF)
+          imm19 = ((targetOff - pos) >> 2) & 0x7FFFF
           oldW = readW(a, pos)
-          patchW(a, pos, oldW.or(imm19.shl(5)))
+          patchW(a, pos, oldW | (imm19 << 5))
         }
       }
 
@@ -1948,11 +1939,11 @@ impl {
         targetOff = a.lblOff[a.fixLbl[ci]]
         oldW = readW(a, pos)
         if a.fixKind[ci] == FIX_B26 {
-          imm26 = (targetOff - pos).shr(2).and(0x03FFFFFF)
-          patchW(a, pos, oldW.or(imm26))
+          imm26 = ((targetOff - pos) >> 2) & 0x03FFFFFF
+          patchW(a, pos, oldW | imm26)
         } else {
-          imm19 = (targetOff - pos).shr(2).and(0x7FFFF)
-          patchW(a, pos, oldW.or(imm19.shl(5)))
+          imm19 = ((targetOff - pos) >> 2) & 0x7FFFF
+          patchW(a, pos, oldW | (imm19 << 5))
         }
       }
     }
@@ -1961,9 +1952,9 @@ impl {
     for ci in 0..a.callFixPos.len {
       pos = a.callFixPos[ci]
       targetOff = fnOffsets[a.callFixFn[ci]]
-      imm26 = (targetOff - pos).shr(2).and(0x03FFFFFF)
+      imm26 = ((targetOff - pos) >> 2) & 0x03FFFFFF
       oldW = readW(a, pos)
-      patchW(a, pos, oldW.or(imm26))
+      patchW(a, pos, oldW | imm26)
     }
 
     return A64Module { ok: true, err: "", entryOffset: fnOffsets[m.mainFnIdx], code: a.code }

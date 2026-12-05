@@ -369,7 +369,7 @@ impl {
     argOff = ast.b[nodeId]
     fnN = ast.children[argOff]
     if (fnN == parser.NO_NODE || ast.kind[fnN] != parser.NK_ARROW_FN || ast.d[fnN] != 1) { return RED_NONE }
-    if (ast.flags[fnN].and(parser.NF_ASYNC) != 0 || ast.b[fnN] != 2) { return RED_NONE }
+    if (ast.flags[fnN] & parser.NF_ASYNC != 0 || ast.b[fnN] != 2) { return RED_NONE }
     pOff = ast.a[fnN]
     p0 = ast.children[pOff]
     p1 = ast.children[pOff + 1]
@@ -468,7 +468,7 @@ impl {
     if !isSome && !isEvery { return QRY_NONE }
     fnN = ast.children[ast.b[nodeId]]
     if (fnN == parser.NO_NODE || ast.kind[fnN] != parser.NK_ARROW_FN || ast.d[fnN] != 1) { return QRY_NONE }
-    if (ast.flags[fnN].and(parser.NF_ASYNC) != 0 || ast.b[fnN] != 1) { return QRY_NONE }
+    if (ast.flags[fnN] & parser.NF_ASYNC != 0 || ast.b[fnN] != 1) { return QRY_NONE }
     p0 = ast.children[ast.a[fnN]]
     if (ast.b[p0] != parser.NO_NODE || ast.c[p0] != 0) { return QRY_NONE }
     xId = ast.a[p0]
@@ -1246,7 +1246,7 @@ impl {
     fnN = topFnNode(ast, stmt)
     if (fnN == parser.NO_NODE) { return false }
     fl = ast.flags[fnN]
-    if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 { return false }
+    if fl & parser.NF_ASYNC != 0 || fl & parser.NF_GEN != 0 { return false }
     if topFnNameId(ast, stmt) == parser.NO_NODE { return false }
     if lookupNodeType(ast, fnN) != parser.TY_NUMBER { return false }
     pOff = fnParamsOff(ast, fnN)
@@ -1263,7 +1263,7 @@ impl {
     fnN = topFnNode(ast, stmt)
     if (fnN == parser.NO_NODE) { return false }
     fl = ast.flags[fnN]
-    if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 { return false }
+    if fl & parser.NF_ASYNC != 0 || fl & parser.NF_GEN != 0 { return false }
     if topFnNameId(ast, stmt) == parser.NO_NODE { return false }
     // Return type must be `: number` or completely unannotated (rejects explicit `: any`, `: string`, `: boolean`)
     if hasTypeAnnotation(ast, fnN) && lookupNodeType(ast, fnN) != parser.TY_NUMBER { return false }
@@ -1443,7 +1443,7 @@ impl {
             numI = ast.a[ast.b[initN]]
             loC = ast.numLo[numI]
             hiC = ast.numHi[numI]
-            if (ast.a[initN] == lexer.TK_MINUS) { hiC = hiC.xor(-2147483648) }
+            if (ast.a[initN] == lexer.TK_MINUS) { hiC = hiC ^ -2147483648 }
             okC = true
           } else if (ik == parser.NK_MEMBER) {
             mc = matchMathConst(ast, initN, emptyVars)
@@ -1703,7 +1703,7 @@ impl {
       return AotFnPlan { eligible: false, reason: "not a function declaration", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI, forOfNodes: empty, forOfIdxSlots: emptyI, redNodes: empty, redAccSlots: emptyI, redIdxSlots: emptyI }
     }
     fl = ast.flags[fnN]
-    if fl.and(parser.NF_ASYNC) != 0 || fl.and(parser.NF_GEN) != 0 {
+    if fl & parser.NF_ASYNC != 0 || fl & parser.NF_GEN != 0 {
       return AotFnPlan { eligible: false, reason: "async/generator requires Tier 0 state machine", fnNodeId: fnNodeId, fnName: "", paramCount: 0, localCount: 0, usesMemory: false, varNameIds: empty, varTypes: emptyT, varStaticLen: emptyI, varStaticOff: emptyI, staticMemBytes: 0, objFieldOwner: emptyI, objFieldKeyId: empty, objFieldSlot: emptyI, forOfNodes: empty, forOfIdxSlots: emptyI, redNodes: empty, redAccSlots: emptyI, redIdxSlots: emptyI }
     }
     nameId = topFnNameId(ast, fnNodeId)
@@ -1912,7 +1912,7 @@ impl {
     for v in 0..vars.len {
       if vTypes[v] != VT_F64 && vTypes[v] != VT_OBJ {
         usesMem = true
-        memOff = (memOff + 15).and(-16)
+        memOff = (memOff + 15) & -16
         vOffs.push(memOff)
         elemB = vTypes[v] == VT_F64_ARR ? 8 : (vTypes[v] == VT_U8_ARR ? 1 : 4)
         memOff = memOff + vLens[v] * elemB

@@ -50,8 +50,8 @@ impl {
         sb.push.byte(c)
       } else {
         sb.push.byte(37)
-        sb.push.byte(hex.byte(c.shr.u(4)))
-        sb.push.byte(hex.byte(c.and(15)))
+        sb.push.byte(hex.byte(c >>> 4))
+        sb.push.byte(hex.byte(c & 15))
       }
     }
     return sb.str()
@@ -121,8 +121,8 @@ impl {
         sb.push.byte(c)
       } else {
         sb.push.byte(37)
-        sb.push.byte(hex.byte(c.shr.u(4)))
-        sb.push.byte(hex.byte(c.and(15)))
+        sb.push.byte(hex.byte(c >>> 4))
+        sb.push.byte(hex.byte(c & 15))
       }
     }
     return sb.str()

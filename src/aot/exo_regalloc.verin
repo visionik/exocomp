@@ -60,16 +60,16 @@ impl {
   }
 
   pure fn isBitSet(bits: i32[], base: int, bit: int): bool {
-    w = bits[base + bit.shr.u(5)]
-    return w.and(1.shl(bit.and(31))) != 0
+    w = bits[base + (bit >>> 5)]
+    return w & (1 << (bit & 31)) != 0
   }
 
   fn setBit(bits: i32[], base: int, bit: int): bool {
-    idx = base + bit.shr.u(5)
-    m = 1.shl(bit.and(31))
+    idx = base + (bit >>> 5)
+    m = 1 << (bit & 31)
     old = bits[idx]
-    if old.and(m) != 0 { return false }
-    bits[idx] = old.or(m)
+    if old & m != 0 { return false }
+    bits[idx] = old | m
     return true
   }
 
@@ -187,8 +187,8 @@ impl {
             // Add liveIn[s] into liveOut[b]
             inW = liveIn[sBase + w]
             oldW = liveOut[base + w]
-            if oldW.or(inW) != oldW {
-              liveOut[base + w] = oldW.or(inW)
+            if oldW | inW != oldW {
+              liveOut[base + w] = oldW | inW
               changed = true
             }
           }
@@ -208,7 +208,7 @@ impl {
         }
         // liveIn[b] = use[b] U (liveOut[b] - def[b])
         for w in 0..words {
-          newIn = useSet[base + w].or(liveOut[base + w].and(defSet[base + w].bnot()))
+          newIn = useSet[base + w] | (liveOut[base + w] & defSet[base + w].bnot())
           // Exclude PHIs defined in b from liveIn[b] (already in defSet[b])
           if liveIn[base + w] != newIn {
             liveIn[base + w] = newIn
@@ -360,7 +360,7 @@ impl {
     ctxReg = isArm ? 19 : 3
     valReg[0] = ctxReg
     gpRegEnd[ctxReg] = pos + 100
-    usedCsrGp = 1.shl(ctxReg)
+    usedCsrGp = 1 << ctxReg
     usedCsrFp = 0
     spillCount = 0
 
@@ -450,12 +450,12 @@ impl {
         if is64 {
           gpRegEnd[chosen] = en
           for k in 0..gpCallee.len {
-            if gpCallee[k] == chosen { usedCsrGp = usedCsrGp.or(1.shl(chosen)); break }
+            if gpCallee[k] == chosen { usedCsrGp = usedCsrGp | (1 << chosen); break }
           }
         } else {
           fpRegEnd[chosen] = en
           for k in 0..fpCallee.len {
-            if fpCallee[k] == chosen { usedCsrFp = usedCsrFp.or(1.shl(chosen)); break }
+            if fpCallee[k] == chosen { usedCsrFp = usedCsrFp | (1 << chosen); break }
           }
         }
       } else {

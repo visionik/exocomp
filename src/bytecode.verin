@@ -283,40 +283,40 @@ impl {
 
   fn encABC {
     // [31:24]=c, [23:16]=b, [15:8]=a, [7:0]=op (computed in exact unsigned u32 arithmetic!)
-    return op.and(255) + a.and(255) * 256 + b.and(255) * 65536 + c.and(255) * 16777216
+    return (op & 255) + (a & 255) * 256 + (b & 255) * 65536 + (c & 255) * 16777216
   }
 
   fn encABx {
-    return op.and(255) + a.and(255) * 256 + bx.and(65535) * 65536
+    return (op & 255) + (a & 255) * 256 + (bx & 65535) * 65536
   }
 
   fn encAsBx {
     u16 = sbx < 0 ? (sbx + 65536) : sbx
-    return op.and(255) + a.and(255) * 256 + u16.and(65535) * 65536
+    return (op & 255) + (a & 255) * 256 + (u16 & 65535) * 65536
   }
 
   fn decOp {
-    return word.and(255)
+    return word & 255
   }
 
   fn decA {
-    return word.shr.u(8).and(255)
+    return (word >>> 8) & 255
   }
 
   fn decB {
-    return word.shr.u(16).and(255)
+    return (word >>> 16) & 255
   }
 
   fn decC {
-    return word.shr.u(24).and(255)
+    return (word >>> 24) & 255
   }
 
   fn decBx {
-    return word.shr.u(16).and(65535)
+    return (word >>> 16) & 65535
   }
 
   fn decSBx {
-    u16 = word.shr.u(16).and(65535)
+    u16 = (word >>> 16) & 65535
     if u16 >= 32768 { return u16 - 65536 }
     return u16
   }

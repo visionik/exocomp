@@ -364,10 +364,10 @@ impl {
       if k == "exec" { return val.mkNativeFn(builtins.NF_REGEXP_EXEC) }
       if k == "source" { return val.mkStr(a.rePatHandle[objLo]) }
       if k == "flags" { return val.mkStr(a.reFlagsHandle[objLo]) }
-      if k == "global" { return val.mkBool(a.reFlagsBits[objLo].and(regex.FLAG_G) != 0) }
-      if k == "ignoreCase" { return val.mkBool(a.reFlagsBits[objLo].and(regex.FLAG_I) != 0) }
-      if k == "multiline" { return val.mkBool(a.reFlagsBits[objLo].and(regex.FLAG_M) != 0) }
-      if k == "dotAll" { return val.mkBool(a.reFlagsBits[objLo].and(regex.FLAG_S) != 0) }
+      if k == "global" { return val.mkBool(a.reFlagsBits[objLo] & regex.FLAG_G != 0) }
+      if k == "ignoreCase" { return val.mkBool(a.reFlagsBits[objLo] & regex.FLAG_I != 0) }
+      if k == "multiline" { return val.mkBool(a.reFlagsBits[objLo] & regex.FLAG_M != 0) }
+      if k == "dotAll" { return val.mkBool(a.reFlagsBits[objLo] & regex.FLAG_S != 0) }
       if k == "lastIndex" { return val.mkSmi(a.reLastIndex[objLo]) }
       return val.mkUndefined()
     }
@@ -925,15 +925,15 @@ impl {
     if nfId == builtins.NF_STR_FROM_CHAR_CODE {
       sb = str.builder(cap: nArgs + 4)
       for i in 0..nArgs {
-        cp = int(builtins.valToFloat(a, argHi[argOff + i], argLo[argOff + i])).and(65535)
+        cp = int(builtins.valToFloat(a, argHi[argOff + i], argLo[argOff + i])) & 65535
         if cp < 128 { sb.push.byte(cp) }
         else if cp < 2048 {
-          sb.push.byte(192.or(cp.shr.u(6)))
-          sb.push.byte(128.or(cp.and(63)))
+          sb.push.byte(192 | (cp >>> 6))
+          sb.push.byte(128 | (cp & 63))
         } else {
-          sb.push.byte(224.or(cp.shr.u(12)))
-          sb.push.byte(128.or(cp.shr.u(6).and(63)))
-          sb.push.byte(128.or(cp.and(63)))
+          sb.push.byte(224 | (cp >>> 12))
+          sb.push.byte(128 | ((cp >>> 6) & 63))
+          sb.push.byte(128 | (cp & 63))
         }
       }
       sh = a.internStr(sb.str())
@@ -1020,7 +1020,7 @@ impl {
       text = nArgs > 0 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
       pH = a.rePatHandle[thisLo]
       fb = a.reFlagsBits[thisLo]
-      isGlobal = fb.and(regex.FLAG_G) != 0
+      isGlobal = fb & regex.FLAG_G != 0
       startPos = isGlobal ? a.reLastIndex[thisLo] : 0
       if startPos < 0 { startPos = 0 }
       rSlot = regex.findCached(a.reCache, pH, fb)
@@ -1060,7 +1060,7 @@ impl {
         prog = regex.compile(pat, fb)
         return errRes(ERR_SYNTAX, prog.errMsg, 1)
       }
-      if fb.and(regex.FLAG_G) != 0 {
+      if fb & regex.FLAG_G != 0 {
         out = a.allocArr(4)
         pos = 0
         steps = 0
@@ -1112,8 +1112,8 @@ impl {
       if argHi[argOff] == val.HI_REGEX {
         pH = a.rePatHandle[argLo[argOff]]
         fb = a.reFlagsBits[argLo[argOff]]
-        isG = nfId == builtins.NF_STR_REPLACE_ALL || fb.and(regex.FLAG_G) != 0
-        if nfId == builtins.NF_STR_REPLACE_ALL && fb.and(regex.FLAG_G) == 0 {
+        isG = nfId == builtins.NF_STR_REPLACE_ALL || fb & regex.FLAG_G != 0
+        if nfId == builtins.NF_STR_REPLACE_ALL && fb & regex.FLAG_G == 0 {
           return errRes(ERR_TYPE, "String.prototype.replaceAll called with a non-global RegExp", 1)
         }
         rSlot = regex.findCached(a.reCache, pH, fb)

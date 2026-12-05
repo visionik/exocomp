@@ -89,18 +89,11 @@ impl {
       return false
     }
     actual = fnv1aHash(self.bytes, 24, 24 + self.codeLen)
-    return actual.and(-1) == self.checksum.and(-1)
+    return actual & -1 == self.checksum & -1
   }
 
   fn ExojModule.toHex {
     return exo_ssa.bytesToHex(self.bytes)
-  }
-
-  fn pushU32le(buf: u8[], v: int) {
-    buf.push(v.and(255))
-    buf.push(v.shr.u(8).and(255))
-    buf.push(v.shr.u(16).and(255))
-    buf.push(v.shr.u(24).and(255))
   }
 
   fn packExoj(arch: int, entryOffset: int, staticMemBytes: int, code: u8[]): ExojModule {
@@ -109,13 +102,13 @@ impl {
     out = u8[](cap: 24 + codeLen)
     // Magic "EXOJ"
     out.push(69); out.push(88); out.push(79); out.push(74)
-    out.push(arch.and(255))
+    out.push(arch & 255)
     out.push(0) // flags
     out.push(0); out.push(0) // reserved
-    pushU32le(out, entryOffset)
-    pushU32le(out, codeLen)
-    pushU32le(out, staticMemBytes)
-    pushU32le(out, chk)
+    out.push.u32le(entryOffset)
+    out.push.u32le(codeLen)
+    out.push.u32le(staticMemBytes)
+    out.push.u32le(chk)
     for i in 0..codeLen {
       out.push(code[i])
     }

@@ -38,12 +38,12 @@ impl {
     sb.push("0x")
     sh = 28
     while sh >= 0 {
-      sb.push.byte(hex.byte(hi.shr.u(sh).and(15)))
+      sb.push.byte(hex.byte((hi >>> sh) & 15))
       sh -= 4
     }
     sh2 = 28
     while sh2 >= 0 {
-      sb.push.byte(hex.byte(lo.shr.u(sh2).and(15)))
+      sb.push.byte(hex.byte((lo >>> sh2) & 15))
       sh2 -= 4
     }
     return sb.str()

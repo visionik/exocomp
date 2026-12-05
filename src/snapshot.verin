@@ -40,14 +40,11 @@ interface {
 
 impl {
   pure fn pushU32Le(buf: u8[], v: int) {
-    buf.push(v.and(255))
-    buf.push(v.shr.u(8).and(255))
-    buf.push(v.shr.u(16).and(255))
-    buf.push(v.shr.u(24).and(255))
+    buf.push.u32le(v)
   }
 
   pure fn readU32Le(buf: u8[], off: int): int {
-    return buf[off] + buf[off + 1] * 256 + buf[off + 2] * 65536 + buf[off + 3] * 16777216
+    return buf.as.u32le(off)
   }
 
   pure fn hexNib(c: int): int {
@@ -63,8 +60,8 @@ impl {
     sb = str.builder(cap: n * 2)
     for i in 0..n {
       b = buf[i]
-      sb.push.byte(hex.byte(b.shr.u(4).and(15)))
-      sb.push.byte(hex.byte(b.and(15)))
+      sb.push.byte(hex.byte((b >>> 4) & 15))
+      sb.push.byte(hex.byte(b & 15))
     }
     return sb.str()
   }

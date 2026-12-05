@@ -361,7 +361,7 @@ impl {
     h = 2166136261 // FNV offset basis (32-bit)
     n = s.len
     for i in 0..n {
-      h = h.xor(s.byte(i))
+      h = h ^ s.byte(i)
       // FNV prime 16777619 = 2^24 + 2^8 + 0x93 (exact 32-bit wrap via wrap.mul)
       h = h.wrap.mul(16777619)
     }
@@ -371,7 +371,7 @@ impl {
   pure fn fnv1aSlice(buf: u8[], off: int, length: int): int {
     h = 2166136261
     for i in 0..length {
-      h = h.xor(buf[off + i])
+      h = h ^ buf[off + i]
       h = h.wrap.mul(16777619)
     }
     return h
@@ -425,9 +425,9 @@ impl {
         if ent != 0 {
           eh = ent - 1
           ehHash = val.isRomHandle(eh) ? a.romStrHash[val.handleIndex(eh)] : a.strHash[eh]
-          slot = ehHash.and(newMask)
+          slot = ehHash & newMask
           while newBuckets[slot] != 0 {
-            slot = (slot + 1).and(newMask)
+            slot = (slot + 1) & newMask
           }
           newBuckets[slot] = ent
         }
@@ -436,9 +436,9 @@ impl {
       a.internCap = newCap
     }
     mask = a.internCap - 1
-    slot = hash.and(mask)
+    slot = hash & mask
     while a.internBuckets[slot] != 0 {
-      slot = (slot + 1).and(mask)
+      slot = (slot + 1) & mask
     }
     a.internBuckets[slot] = handle + 1
     a.internUsed += 1
@@ -699,7 +699,7 @@ impl {
   fn Arena.internStr {
     h = fnv1aStr(s)
     mask = self.internCap - 1
-    slot = h.and(mask)
+    slot = h & mask
     while true {
       ent = self.internBuckets[slot]
       if ent == 0 { break }
@@ -708,7 +708,7 @@ impl {
       if ehHash == h && matchHandleStr(self, eh, s) {
         return eh
       }
-      slot = (slot + 1).and(mask)
+      slot = (slot + 1) & mask
     }
     n = s.len
     if !self.chargeMem(16 + n) { return val.mkRomHandle(ROM_STR_EMPTY) }
@@ -728,7 +728,7 @@ impl {
   fn Arena.internSlice {
     h = fnv1aSlice(buf, off, length)
     mask = self.internCap - 1
-    slot = h.and(mask)
+    slot = h & mask
     while true {
       ent = self.internBuckets[slot]
       if ent == 0 { break }
@@ -737,7 +737,7 @@ impl {
       if ehHash == h && matchHandleSlice(self, eh, buf, off, length) {
         return eh
       }
-      slot = (slot + 1).and(mask)
+      slot = (slot + 1) & mask
     }
     if !self.chargeMem(16 + length) { return val.mkRomHandle(ROM_STR_EMPTY) }
     id = self.strCount
@@ -925,7 +925,7 @@ impl {
       return ERR_ROM_IMMUTABLE
     }
     flags = self.objFlags[objHandle]
-    if flags.and(FLAG_FROZEN) != 0 {
+    if flags & FLAG_FROZEN != 0 {
       return ERR_FROZEN
     }
     sh = self.objShape[objHandle]
@@ -936,7 +936,7 @@ impl {
       self.slotLo[idx] = vLo
       return OK
     }
-    if flags.and(FLAG_EXTENSIBLE) == 0 {
+    if flags & FLAG_EXTENSIBLE == 0 {
       return ERR_NOT_EXTENSIBLE
     }
     st = self.shapes
@@ -998,7 +998,7 @@ impl {
       return ERR_ROM_IMMUTABLE
     }
     flags = self.objFlags[objHandle]
-    if flags.and(FLAG_FROZEN) != 0 {
+    if flags & FLAG_FROZEN != 0 {
       return ERR_FROZEN
     }
     sh = self.objShape[objHandle]
@@ -1019,7 +1019,7 @@ impl {
           self.slotLo[idx] = vLo
           return OK
         }
-        if flags.and(FLAG_EXTENSIBLE) != 0 {
+        if flags & FLAG_EXTENSIBLE != 0 {
           if off >= self.objSlotsCap[objHandle] {
             if !growObjSlots(self, objHandle, off + 1) { return ERR_OOM }
           }
@@ -1048,48 +1048,48 @@ impl {
 
   fn Arena.freezeObj {
     if val.isRomHandle(objHandle) { return OK }
-    self.objFlags[objHandle] = FLAG_SEALED.or(FLAG_FROZEN)
+    self.objFlags[objHandle] = FLAG_SEALED | FLAG_FROZEN
     return OK
   }
 
   fn Arena.isObjFrozen {
     if val.isRomHandle(objHandle) { return true }
-    return self.objFlags[objHandle].and(FLAG_FROZEN) != 0
+    return self.objFlags[objHandle] & FLAG_FROZEN != 0
   }
 
   fn Arena.sealObj {
     if val.isRomHandle(objHandle) { return OK }
-    self.objFlags[objHandle] = self.objFlags[objHandle].and(254).or(FLAG_SEALED)
+    self.objFlags[objHandle] = (self.objFlags[objHandle] & 254) | FLAG_SEALED
     return OK
   }
 
   fn Arena.isObjSealed {
     if val.isRomHandle(objHandle) { return true }
-    return self.objFlags[objHandle].and(FLAG_SEALED) != 0 || self.objFlags[objHandle].and(FLAG_FROZEN) != 0
+    return self.objFlags[objHandle] & FLAG_SEALED != 0 || self.objFlags[objHandle] & FLAG_FROZEN != 0
   }
 
   fn Arena.preventExtObj {
     if val.isRomHandle(objHandle) { return OK }
-    self.objFlags[objHandle] = self.objFlags[objHandle].and(254)
+    self.objFlags[objHandle] = self.objFlags[objHandle] & 254
     return OK
   }
 
   fn Arena.isObjExtensible {
     if val.isRomHandle(objHandle) { return false }
-    return self.objFlags[objHandle].and(FLAG_EXTENSIBLE) != 0
+    return self.objFlags[objHandle] & FLAG_EXTENSIBLE != 0
   }
 
   fn Arena.setObjProto {
     if val.isRomHandle(objHandle) { return ERR_ROM_IMMUTABLE }
-    if self.objFlags[objHandle].and(FLAG_EXTENSIBLE) == 0 { return ERR_NOT_EXTENSIBLE }
+    if self.objFlags[objHandle] & FLAG_EXTENSIBLE == 0 { return ERR_NOT_EXTENSIBLE }
     self.objProto[objHandle] = protoHandle
     return OK
   }
 
   fn Arena.defineAccessor {
     if val.isRomHandle(objHandle) { return ERR_ROM_IMMUTABLE }
-    if self.objFlags[objHandle].and(FLAG_FROZEN) != 0 { return ERR_FROZEN }
-    self.objFlags[objHandle] = self.objFlags[objHandle].or(FLAG_HAS_ACCESSORS)
+    if self.objFlags[objHandle] & FLAG_FROZEN != 0 { return ERR_FROZEN }
+    self.objFlags[objHandle] = self.objFlags[objHandle] | FLAG_HAS_ACCESSORS
     for i in 0..self.accCount {
       if self.accObj[i] == objHandle && self.accKey[i] == keyHandle {
         if !(gHi == val.HI_PRIM && gLo == val.PRIM_UNDEFINED) {
@@ -1115,7 +1115,7 @@ impl {
 
   fn Arena.findAccessor {
     if val.isRomHandle(objHandle) || objHandle >= self.objCount { return -1 }
-    if self.objFlags[objHandle].and(FLAG_HAS_ACCESSORS) == 0 { return -1 }
+    if self.objFlags[objHandle] & FLAG_HAS_ACCESSORS == 0 { return -1 }
     for i in 0..self.accCount {
       if self.accObj[i] == objHandle && self.accKey[i] == keyHandle { return i }
     }
@@ -1125,7 +1125,7 @@ impl {
   fn Arena.delObjProp {
     if val.isRomHandle(objHandle) { return ERR_ROM_IMMUTABLE }
     flags = self.objFlags[objHandle]
-    if flags.and(FLAG_FROZEN) != 0 || flags.and(FLAG_SEALED) != 0 {
+    if flags & FLAG_FROZEN != 0 || flags & FLAG_SEALED != 0 {
       return ERR_FROZEN
     }
     sh = self.objShape[objHandle]
@@ -1217,7 +1217,7 @@ impl {
 
   fn Arena.setArrElem {
     if val.isRomHandle(arrHandle) { return ERR_ROM_IMMUTABLE }
-    if self.arrFlags[arrHandle].and(FLAG_FROZEN) != 0 { return ERR_FROZEN }
+    if self.arrFlags[arrHandle] & FLAG_FROZEN != 0 { return ERR_FROZEN }
     if idx < 0 { return OK }
     if idx >= self.arrCap[arrHandle] {
       if !growArr(self, arrHandle, idx + 1) { return ERR_OOM }
@@ -1241,7 +1241,7 @@ impl {
 
   fn Arena.arrPush {
     if val.isRomHandle(arrHandle) { return ERR_ROM_IMMUTABLE }
-    if self.arrFlags[arrHandle].and(FLAG_FROZEN) != 0 { return ERR_FROZEN }
+    if self.arrFlags[arrHandle] & FLAG_FROZEN != 0 { return ERR_FROZEN }
     n = self.arrLen[arrHandle]
     if n >= self.arrCap[arrHandle] {
       if !growArr(self, arrHandle, n + 1) { return ERR_OOM }
@@ -1446,9 +1446,9 @@ impl {
   fn Arena.nextRngU32 {
     x = self.rngState
     if x == 0 { x = 2463534242 }
-    x = x.xor(x.shl(13)).and(4294967295)
-    x = x.xor(x.shr.u(17)).and(4294967295)
-    x = x.xor(x.shl(5)).and(4294967295)
+    x = (x ^ (x << 13)) & 4294967295
+    x = (x ^ (x >>> 17)) & 4294967295
+    x = (x ^ (x << 5)) & 4294967295
     self.rngState = x
     return x
   }
@@ -1655,16 +1655,16 @@ impl {
   fn Arena.gcResetMarks {
     clearMask = 247 // ~FLAG_GC_MARK (0xff ^ 8)
     for i in 0..self.objCount {
-      self.objFlags[i] = self.objFlags[i].and(clearMask)
+      self.objFlags[i] = self.objFlags[i] & clearMask
     }
     for i in 0..self.arrCount {
-      self.arrFlags[i] = self.arrFlags[i].and(clearMask)
+      self.arrFlags[i] = self.arrFlags[i] & clearMask
     }
     for i in 0..self.closCount {
-      self.closFlags[i] = self.closFlags[i].and(clearMask)
+      self.closFlags[i] = self.closFlags[i] & clearMask
     }
     for i in 0..self.upvalCount {
-      self.upvalFlags[i] = self.upvalFlags[i].and(clearMask)
+      self.upvalFlags[i] = self.upvalFlags[i] & clearMask
     }
     self.gcWorkHi = u32[](cap: 128)
     self.gcWorkLo = u32[](cap: 128)
@@ -1686,8 +1686,8 @@ impl {
       if val.isRomHandle(vLo) { continue }
 
       if vHi == val.HI_OBJ || vHi == val.HI_ERROR {
-        if vLo < self.objCount && self.objFlags[vLo].and(FLAG_GC_MARK) == 0 && self.objFlags[vLo].and(FLAG_FREE) == 0 {
-          self.objFlags[vLo] = self.objFlags[vLo].or(FLAG_GC_MARK)
+        if vLo < self.objCount && self.objFlags[vLo] & FLAG_GC_MARK == 0 && self.objFlags[vLo] & FLAG_FREE == 0 {
+          self.objFlags[vLo] = self.objFlags[vLo] | FLAG_GC_MARK
           pr = self.objProto[vLo]
           if pr != NULL_HANDLE && !val.isRomHandle(pr) {
             self.gcWorkHi.push(val.HI_OBJ)
@@ -1703,7 +1703,7 @@ impl {
               self.gcWorkLo.push(sl)
             }
           }
-          if self.objFlags[vLo].and(FLAG_HAS_ACCESSORS) != 0 {
+          if self.objFlags[vLo] & FLAG_HAS_ACCESSORS != 0 {
             for ai in 0..self.accCount {
               if self.accObj[ai] == vLo {
                 gh = self.accGetHi[ai]; gl = self.accGetLo[ai]
@@ -1715,8 +1715,8 @@ impl {
           }
         }
       } else if vHi == val.HI_ARR {
-        if vLo < self.arrCount && self.arrFlags[vLo].and(FLAG_GC_MARK) == 0 && self.arrFlags[vLo].and(FLAG_FREE) == 0 {
-          self.arrFlags[vLo] = self.arrFlags[vLo].or(FLAG_GC_MARK)
+        if vLo < self.arrCount && self.arrFlags[vLo] & FLAG_GC_MARK == 0 && self.arrFlags[vLo] & FLAG_FREE == 0 {
+          self.arrFlags[vLo] = self.arrFlags[vLo] | FLAG_GC_MARK
           off = self.arrOff[vLo]
           n = self.arrLen[vLo]
           for i in 0..n {
@@ -1729,14 +1729,14 @@ impl {
           }
         }
       } else if vHi == val.HI_CLOSURE {
-        if vLo < self.closCount && self.closFlags[vLo].and(FLAG_GC_MARK) == 0 && self.closFlags[vLo].and(FLAG_FREE) == 0 {
-          self.closFlags[vLo] = self.closFlags[vLo].or(FLAG_GC_MARK)
+        if vLo < self.closCount && self.closFlags[vLo] & FLAG_GC_MARK == 0 && self.closFlags[vLo] & FLAG_FREE == 0 {
+          self.closFlags[vLo] = self.closFlags[vLo] | FLAG_GC_MARK
           uOff = self.closUpvalOff[vLo]
           uN = self.closUpvalCount[vLo]
           for i in 0..uN {
             uid = self.closUpvalIds[uOff + i]
-            if uid < self.upvalCount && self.upvalFlags[uid].and(FLAG_GC_MARK) == 0 {
-              self.upvalFlags[uid] = self.upvalFlags[uid].or(FLAG_GC_MARK)
+            if uid < self.upvalCount && self.upvalFlags[uid] & FLAG_GC_MARK == 0 {
+              self.upvalFlags[uid] = self.upvalFlags[uid] | FLAG_GC_MARK
               if self.upvalIsOpen[uid] == 0 {
                 uh = self.upvalHi[uid]
                 ul = self.upvalLo[uid]
@@ -1808,7 +1808,7 @@ impl {
     reclaimed = 0
     for i in 0..self.objCount {
       fl = self.objFlags[i]
-      if fl.and(FLAG_FREE) == 0 && fl.and(FLAG_GC_MARK) == 0 {
+      if fl & FLAG_FREE == 0 && fl & FLAG_GC_MARK == 0 {
         freedBytes = 32 + self.objSlotsCap[i] * 8
         self.objFlags[i] = FLAG_FREE
         self.objNextFree[i] = self.objFreeHead
@@ -1819,7 +1819,7 @@ impl {
     }
     for i in 0..self.arrCount {
       fl = self.arrFlags[i]
-      if fl.and(FLAG_FREE) == 0 && fl.and(FLAG_GC_MARK) == 0 {
+      if fl & FLAG_FREE == 0 && fl & FLAG_GC_MARK == 0 {
         freedBytes = 24 + self.arrCap[i] * 8
         self.arrFlags[i] = FLAG_FREE
         self.arrNextFree[i] = self.arrFreeHead
@@ -1830,7 +1830,7 @@ impl {
     }
     for i in 0..self.closCount {
       fl = self.closFlags[i]
-      if fl.and(FLAG_FREE) == 0 && fl.and(FLAG_GC_MARK) == 0 {
+      if fl & FLAG_FREE == 0 && fl & FLAG_GC_MARK == 0 {
         freedBytes = 24 + self.closUpvalCount[i] * 4
         self.closFlags[i] = FLAG_FREE
         self.closNextFree[i] = self.closFreeHead
@@ -1841,7 +1841,7 @@ impl {
     }
     for i in 0..self.upvalCount {
       fl = self.upvalFlags[i]
-      if fl.and(FLAG_FREE) == 0 && fl.and(FLAG_GC_MARK) == 0 {
+      if fl & FLAG_FREE == 0 && fl & FLAG_GC_MARK == 0 {
         self.upvalFlags[i] = FLAG_FREE
         self.upvalNextFree[i] = self.upvalFreeHead
         self.upvalFreeHead = i

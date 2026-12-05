@@ -121,10 +121,10 @@ impl {
     mask = 0
     for i in 0..flags.len {
       c = flags.byte(i)
-      if c == 103 { mask = mask.or(FLAG_G) }       // g
-      else if c == 105 { mask = mask.or(FLAG_I) }  // i
-      else if c == 109 { mask = mask.or(FLAG_M) }  // m
-      else if c == 115 { mask = mask.or(FLAG_S) }  // s
+      if c == 103 { mask = mask | FLAG_G }       // g
+      else if c == 105 { mask = mask | FLAG_I }  // i
+      else if c == 109 { mask = mask | FLAG_M }  // m
+      else if c == 115 { mask = mask | FLAG_S }  // s
       else if c == 117 || c == 121 || c == 100 {}  // u, y, d accepted
       else { return -1 }
     }
@@ -700,9 +700,9 @@ impl {
       return MatchResult { matched: false, start: -1, endPos: -1, slots: bestSlots, stepsUsed: 0, fuelExhausted: false }
     }
 
-    ignoreCase = flags.and(FLAG_I) != 0
-    multiline = flags.and(FLAG_M) != 0
-    dotAll = flags.and(FLAG_S) != 0
+    ignoreCase = flags & FLAG_I != 0
+    multiline = flags & FLAG_M != 0
+    dotAll = flags & FLAG_S != 0
 
     // Lockstep Thompson NFA thread pools (at most nInst active states per byte!)
     curStates = u32[nInst + 2]
@@ -941,9 +941,9 @@ impl {
     if startPos > tLen {
       return TestResult { matched: false, stepsUsed: 0, fuelExhausted: false }
     }
-    ignoreCase = flags.and(FLAG_I) != 0
-    multiline = flags.and(FLAG_M) != 0
-    dotAll = flags.and(FLAG_S) != 0
+    ignoreCase = flags & FLAG_I != 0
+    multiline = flags & FLAG_M != 0
+    dotAll = flags & FLAG_S != 0
 
     curStates = u32[nInst + 2]
     nextStates = u32[nInst + 2]

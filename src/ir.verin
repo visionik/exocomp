@@ -221,8 +221,8 @@ impl {
       o = ctx.ast.nameOff[nameId]
       n = ctx.ast.nameLen[nameId]
       for i in 0..n {
-        h = h.xor(ctx.ast.nameBytes[o + i])
-        h = (h * 16777619).and(4294967295)
+        h = h ^ ctx.ast.nameBytes[o + i]
+        h = (h * 16777619) & 4294967295
       }
       return h
     }
@@ -230,8 +230,8 @@ impl {
     o = ctx.synStrOff[si]
     n = ctx.synStrLen[si]
     for i in 0..n {
-      h = h.xor(ctx.synStrBytes[o + i])
-      h = (h * 16777619).and(4294967295)
+      h = h ^ ctx.synStrBytes[o + i]
+      h = (h * 16777619) & 4294967295
     }
     return h
   }
@@ -239,7 +239,7 @@ impl {
   fn allocIcKind(ctx: CompCtx, nameId: int, kind: int): int {
     // O(1) FNV-1a hashed deduplication for SET_PROP_IC (kind == 1) so object-literal sets share warm 4-way PICs!
     if kind == 1 {
-      slot = rawNameHash(ctx, nameId).and(511)
+      slot = rawNameHash(ctx, nameId) & 511
       probes = 0
       while probes < 64 {
         ent = ctx.icSetBuckets[slot]
@@ -254,7 +254,7 @@ impl {
         if rawNamesEqual(ctx, ctx.icNameIds[cand], nameId) {
           return cand
         }
-        slot = (slot + 1).and(511)
+        slot = (slot + 1) & 511
         probes += 1
       }
     }
@@ -386,7 +386,7 @@ impl {
     rk = ctx.sc.resKind[identNode]
     rs = ctx.sc.resSlot[identNode]
     rf = ctx.sc.resFlags[identNode]
-    if rf.and(scope.FLAG_CONST) != 0 {
+    if rf & scope.FLAG_CONST != 0 {
       // Runtime TypeError("Assignment to constant variable.") — matches V8 even inside try/catch!
       emitABx(ctx, bytecode.OP_NEW_CLASS, srcReg, HELPER_THROW_CONST, ln)
       return
@@ -547,7 +547,7 @@ impl {
     // Fast path 1: statement-position `i++` / `i--` on mutable local -> 1 single OP_INC_SMI!
     if k == parser.NK_UPDATE {
       slot = localReg(ctx, b)
-      if slot >= 0 && ctx.sc.resFlags[b].and(scope.FLAG_CONST) == 0 {
+      if slot >= 0 && ctx.sc.resFlags[b] & scope.FLAG_CONST == 0 {
         delta = a == lexer.TK_PLUSPLUS ? 1 : 255
         emitABC(ctx, bytecode.OP_INC_SMI, slot, slot, delta, ln)
         ctx.st[ST_REG_TOP] = savedTop
@@ -558,7 +558,7 @@ impl {
     // Fast path 2: statement-position `x = expr` or `x += expr` on mutable local -> write directly into x's slot!
     if k == parser.NK_ASSIGN {
       slot = localReg(ctx, b)
-      if slot >= 0 && ctx.sc.resFlags[b].and(scope.FLAG_CONST) == 0 {
+      if slot >= 0 && ctx.sc.resFlags[b] & scope.FLAG_CONST == 0 {
         if a == lexer.TK_ASSIGN {
           emitExpr(ctx, c, slot)
           ctx.st[ST_REG_TOP] = savedTop
@@ -569,17 +569,17 @@ impl {
           s8 = smallSmi8(ctx, c)
           if s8 != 999 {
             if binTk == lexer.TK_PLUS {
-              emitABC(ctx, bytecode.OP_ADD_SMI, slot, slot, s8.and(255), ln)
+              emitABC(ctx, bytecode.OP_ADD_SMI, slot, slot, s8 & 255, ln)
               ctx.st[ST_REG_TOP] = savedTop
               return
             }
             if binTk == lexer.TK_MINUS && s8 >= -127 {
-              emitABC(ctx, bytecode.OP_INC_SMI, slot, slot, (-s8).and(255), ln)
+              emitABC(ctx, bytecode.OP_INC_SMI, slot, slot, (-s8) & 255, ln)
               ctx.st[ST_REG_TOP] = savedTop
               return
             }
             if binTk == lexer.TK_STAR {
-              emitABC(ctx, bytecode.OP_MUL_SMI, slot, slot, s8.and(255), ln)
+              emitABC(ctx, bytecode.OP_MUL_SMI, slot, slot, s8 & 255, ln)
               ctx.st[ST_REG_TOP] = savedTop
               return
             }
@@ -686,12 +686,12 @@ impl {
             emitABC(ctx, bytecode.OP_SET_ELEM, objR, kR, vR, ln)
           } else {
             pFlags = ctx.ast.flags[pr]
-            if pFlags.and(parser.NF_GETTER) != 0 || pFlags.and(parser.NF_SETTER) != 0 {
+            if pFlags & parser.NF_GETTER != 0 || pFlags & parser.NF_SETTER != 0 {
               aBase = allocRegBlock(ctx, 3)
               emitABC(ctx, bytecode.OP_MOV, aBase, objR, 0, ln)
               emitLoadStrName(ctx, aBase + 1, ctx.ast.a[pr], ln)
               emitExpr(ctx, ctx.ast.c[pr], aBase + 2)
-              hOp = pFlags.and(parser.NF_GETTER) != 0 ? HELPER_DEFINE_GETTER : HELPER_DEFINE_SETTER
+              hOp = pFlags & parser.NF_GETTER != 0 ? HELPER_DEFINE_GETTER : HELPER_DEFINE_SETTER
               emitABx(ctx, bytecode.OP_NEW_CLASS, aBase, hOp, ln)
             } else {
               vR = localReg(ctx, ctx.ast.c[pr])
@@ -743,7 +743,7 @@ impl {
           ni = ctx.ast.a[b]
           if a == lexer.TK_MINUS {
             // Exact IEEE-754 sign-bit flip (100% bit-exact across Safe, Fast, Native, including -0.0 & -3.75!)
-            emitLoadNumHalves(ctx, dst, ctx.ast.numHi[ni].xor(val.ROM_BIT), ctx.ast.numLo[ni], ln)
+            emitLoadNumHalves(ctx, dst, ctx.ast.numHi[ni] ^ val.ROM_BIT, ctx.ast.numLo[ni], ln)
           } else if a == lexer.TK_PLUS {
             emitLoadNumHalves(ctx, dst, ctx.ast.numHi[ni], ctx.ast.numLo[ni], ln)
           } else {
@@ -783,7 +783,7 @@ impl {
         isInc = a == lexer.TK_PLUSPLUS
         isPre = c == 1
         locSlot = localReg(ctx, b)
-        if locSlot >= 0 && ctx.sc.resFlags[b].and(scope.FLAG_CONST) == 0 {
+        if locSlot >= 0 && ctx.sc.resFlags[b] & scope.FLAG_CONST == 0 {
           delta = isInc ? 1 : 255
           if isPre {
             emitABC(ctx, bytecode.OP_INC_SMI, locSlot, locSlot, delta, ln)
@@ -864,19 +864,19 @@ impl {
             emitExpr(ctx, b, rL)
           }
           if a == lexer.TK_PLUS {
-            emitABC(ctx, bytecode.OP_ADD_SMI, dst, rL, s8.and(255), ln)
+            emitABC(ctx, bytecode.OP_ADD_SMI, dst, rL, s8 & 255, ln)
           } else if a == lexer.TK_MINUS {
-            emitABC(ctx, bytecode.OP_INC_SMI, dst, rL, (-s8).and(255), ln)
+            emitABC(ctx, bytecode.OP_INC_SMI, dst, rL, (-s8) & 255, ln)
           } else if a == lexer.TK_STAR {
-            emitABC(ctx, bytecode.OP_MUL_SMI, dst, rL, s8.and(255), ln)
+            emitABC(ctx, bytecode.OP_MUL_SMI, dst, rL, s8 & 255, ln)
           } else if a == lexer.TK_LT {
-            emitABC(ctx, bytecode.OP_LT_SMI, dst, rL, s8.and(255), ln)
+            emitABC(ctx, bytecode.OP_LT_SMI, dst, rL, s8 & 255, ln)
           } else if a == lexer.TK_LE {
-            emitABC(ctx, bytecode.OP_LE_SMI, dst, rL, s8.and(255), ln)
+            emitABC(ctx, bytecode.OP_LE_SMI, dst, rL, s8 & 255, ln)
           } else if a == lexer.TK_SHR {
             emitABC(ctx, bytecode.OP_SHR_SMI, dst, rL, s8, ln)
           } else if a == lexer.TK_PIPE {
-            emitABC(ctx, bytecode.OP_BOR_SMI, dst, rL, s8.and(255), ln)
+            emitABC(ctx, bytecode.OP_BOR_SMI, dst, rL, s8 & 255, ln)
           } else {
             emitABC(ctx, bytecode.OP_BAND_SMI, dst, rL, s8, ln)
           }
@@ -1398,11 +1398,11 @@ impl {
           if fReg >= 0 && fK != 999 {
             jmpIdx = ctx.code.len
             jmpRel = curPc(ctx)
-            emitABC(ctx, bytecode.OP_LE_SMI_JMP_FALSE, fReg, fK.and(255), 0, ln)
+            emitABC(ctx, bytecode.OP_LE_SMI_JMP_FALSE, fReg, fK & 255, 0, ln)
             emitStmt(ctx, b)
             skipDist = curPc(ctx) - (jmpRel + 1)
             if skipDist >= 0 && skipDist <= 255 {
-              ctx.code[jmpIdx] = bytecode.encABC(bytecode.OP_LE_SMI_JMP_FALSE, fReg, fK.and(255), skipDist)
+              ctx.code[jmpIdx] = bytecode.encABC(bytecode.OP_LE_SMI_JMP_FALSE, fReg, fK & 255, skipDist)
               fused = true
             }
           }
@@ -1690,7 +1690,7 @@ impl {
           mp = ctx.ast.children[c + i]
           if ctx.ast.d[mp] == 0 {
             mFl = ctx.ast.flags[mp]
-            isStat = mFl.and(parser.NF_STATIC) != 0
+            isStat = mFl & parser.NF_STATIC != 0
             targetR = isStat ? slot : protoR
             valN = ctx.ast.c[mp]
             if ctx.ast.kind[valN] == parser.NK_FUNC_EXPR {
@@ -1699,12 +1699,12 @@ impl {
             } else {
               emitExpr(ctx, valN, mR)
             }
-            if mFl.and(parser.NF_GETTER) != 0 || mFl.and(parser.NF_SETTER) != 0 {
+            if mFl & parser.NF_GETTER != 0 || mFl & parser.NF_SETTER != 0 {
               aBase = allocRegBlock(ctx, 3)
               emitABC(ctx, bytecode.OP_MOV, aBase, targetR, 0, ln)
               emitLoadStrName(ctx, aBase + 1, ctx.ast.a[mp], ln)
               emitABC(ctx, bytecode.OP_MOV, aBase + 2, mR, 0, ln)
-              hOp = mFl.and(parser.NF_GETTER) != 0 ? HELPER_DEFINE_GETTER : HELPER_DEFINE_SETTER
+              hOp = mFl & parser.NF_GETTER != 0 ? HELPER_DEFINE_GETTER : HELPER_DEFINE_SETTER
               emitABx(ctx, bytecode.OP_NEW_CLASS, aBase, hOp, ln)
             } else {
               ic = allocSetIc(ctx, ctx.ast.a[mp])

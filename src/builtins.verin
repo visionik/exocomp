@@ -372,7 +372,7 @@ impl {
     if x != x { return "NaN" }
     if x == 0.0 { return "0" }
     hi = f64.bitsHi(x)
-    expBits = hi.shr.u(20).and(2047)
+    expBits = (hi >>> 20) & 2047
     if expBits == 2047 {
       return x < 0.0 ? "-Infinity" : "Infinity"
     }
@@ -522,9 +522,9 @@ impl {
     res: float = 1.0
     base: float = 10.0
     while e > 0 {
-      if e.and(1) != 0 { res = res * base }
+      if e & 1 != 0 { res = res * base }
       base = base * base
-      e = e.shr.u(1)
+      e = e >>> 1
     }
     return neg ? (1.0 / res) : res
   }
@@ -623,11 +623,11 @@ impl {
     if x != x || x < 0.0 { return f64.fromHalves(0, val.CANON_NAN_HI) }
     if x == 0.0 { return x }
     hi = f64.bitsHi(x)
-    if hi.shr.u(20).and(2047) == 2047 { return x }
+    if (hi >>> 20) & 2047 == 2047 { return x }
     // Initial guess from half IEEE-754 exponent
-    exp = hi.shr.u(20).and(2047) - 1023
+    exp = ((hi >>> 20) & 2047) - 1023
     halfExp = int(exp / 2) + 1023
-    g: float = f64.fromHalves(0, halfExp.shl(20))
+    g: float = f64.fromHalves(0, halfExp << 20)
     for i in 0..8 {
       g = 0.5 * (g + x / g)
     }
@@ -698,8 +698,8 @@ impl {
     // Extract IEEE-754 exponent so x = m * 2^e with m in [1, 2)
     hi = f64.bitsHi(x)
     lo = f64.bitsLo(x)
-    e = hi.shr.u(20).and(2047) - 1023
-    mHi = hi.and(1048575).or(1072693248) // exp=1023 -> [1, 2)
+    e = ((hi >>> 20) & 2047) - 1023
+    mHi = (hi & 1048575) | 1072693248 // exp=1023 -> [1, 2)
     m: float = f64.fromHalves(lo, mHi)
     // Bring m closer to 1: if m > sqrt(2), divide by 2 and increment e
     if m > 1.4142135623730951 {
@@ -815,9 +815,9 @@ impl {
       res: float = 1.0
       b: float = base
       while e > 0 {
-        if e.and(1) != 0 { res = res * b }
+        if e & 1 != 0 { res = res * b }
         b = b * b
-        e = e.shr.u(1)
+        e = e >>> 1
       }
       return neg ? (1.0 / res) : res
     }
@@ -1121,8 +1121,8 @@ impl {
       else if c < 32 {
         hex = "0123456789abcdef"
         sb.push("\\u00")
-        sb.push.byte(hex.byte(c.shr.u(4)))
-        sb.push.byte(hex.byte(c.and(15)))
+        sb.push.byte(hex.byte(c >>> 4))
+        sb.push.byte(hex.byte(c & 15))
       } else {
         sb.push.byte(c)
       }

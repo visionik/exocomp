@@ -192,7 +192,7 @@ impl {
     }
     // Round-robin eviction across the 4 PIC ways
     way = self.picNext[icSlot]
-    self.picNext[icSlot] = (way + 1).and(3)
+    self.picNext[icSlot] = (way + 1) & 3
     self.picShape[pBase + way] = shapeId
     self.picOffset[pBase + way] = offset
     self.picTarget[pBase + way] = 0
@@ -211,7 +211,7 @@ impl {
       }
     }
     way = self.picNext[icSlot]
-    self.picNext[icSlot] = (way + 1).and(3)
+    self.picNext[icSlot] = (way + 1) & 3
     self.picShape[pBase + way] = fromShape
     self.picTarget[pBase + way] = toShape
     self.picOffset[pBase + way] = offset

@@ -223,8 +223,8 @@ impl {
     ctx.fnParamCount.push(paramCount)
     ctx.fnIsArrow.push(isArrow)
     fl = (astNode != parser.NO_NODE && astNode < ctx.ast.nodeCount) ? ctx.ast.flags[astNode] : 0
-    ctx.fnIsAsync.push(fl.and(parser.NF_ASYNC) != 0 ? 1 : 0)
-    ctx.fnIsGen.push(fl.and(parser.NF_GEN) != 0 ? 1 : 0)
+    ctx.fnIsAsync.push(fl & parser.NF_ASYNC != 0 ? 1 : 0)
+    ctx.fnIsGen.push(fl & parser.NF_GEN != 0 ? 1 : 0)
     ctx.fnHasCaptured.push(0)
     ctx.fnUpvalOff.push(0)
     ctx.fnUpvalCount.push(0)

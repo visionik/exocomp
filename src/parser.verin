@@ -720,7 +720,7 @@ impl {
       }
       if ctx.st[ST_ERR_KIND] == ERR_NONE && looksLikeArrow(ctx) {
         fnN = parseArrowFn(ctx)
-        if fnN != NO_NODE { ctx.flags[fnN] = ctx.flags[fnN].or(NF_ASYNC) }
+        if fnN != NO_NODE { ctx.flags[fnN] = ctx.flags[fnN] | NF_ASYNC }
         return fnN
       }
       ctx.st[ST_POS] = savePos
@@ -1183,8 +1183,8 @@ impl {
         } else if curKind(ctx) == lexer.TK_LPAREN || curKind(ctx) == lexer.TK_LT {
           if curKind(ctx) == lexer.TK_LT { skipBalancedAngles(ctx) }
           mFn = parseMethodTail(ctx, keyId, pln, pcl)
-          if isAsyncM { ctx.flags[mFn] = ctx.flags[mFn].or(NF_ASYNC) }
-          if isGenM { ctx.flags[mFn] = ctx.flags[mFn].or(NF_GEN) }
+          if isAsyncM { ctx.flags[mFn] = ctx.flags[mFn] | NF_ASYNC }
+          if isGenM { ctx.flags[mFn] = ctx.flags[mFn] | NF_GEN }
           pNode = addNode(ctx, NK_PROP_INIT, keyId, NO_NODE, mFn, 0, pln, pcl)
           if isGet { ctx.flags[pNode] = NF_GETTER }
           else if isSet { ctx.flags[pNode] = NF_SETTER }
@@ -1201,7 +1201,7 @@ impl {
         adv(ctx, 1)
         if curKind(ctx) == lexer.TK_LT { skipBalancedAngles(ctx) }
         mFn = parseMethodTail(ctx, keyId, pln, pcl)
-        ctx.flags[mFn] = ctx.flags[mFn].or(NF_GEN)
+        ctx.flags[mFn] = ctx.flags[mFn] | NF_GEN
         props.push(addNode(ctx, NK_PROP_INIT, keyId, NO_NODE, mFn, 0, pln, pcl))
       } else {
         failSyntax(ctx, "Expected property name in object literal")
@@ -1677,8 +1677,8 @@ impl {
 
         pOff = appendChildren(ctx, params)
         mFn = addNode(ctx, NK_FUNC_EXPR, mName, pOff, params.len, body, mln, mcl)
-        if isAsyncM { ctx.flags[mFn] = ctx.flags[mFn].or(NF_ASYNC) }
-        if isGenM { ctx.flags[mFn] = ctx.flags[mFn].or(NF_GEN) }
+        if isAsyncM { ctx.flags[mFn] = ctx.flags[mFn] | NF_ASYNC }
+        if isGenM { ctx.flags[mFn] = ctx.flags[mFn] | NF_GEN }
         if isCtor {
           hasCtor = true
           ctorMethodIdx = methods.len

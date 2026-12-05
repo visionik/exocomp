@@ -298,17 +298,17 @@ impl {
     if cp < 128 {
       ts.strBytes.push(cp)
     } else if cp < 2048 {
-      ts.strBytes.push(192.or(cp.shr.u(6)))
-      ts.strBytes.push(128.or(cp.and(63)))
+      ts.strBytes.push(192 | (cp >>> 6))
+      ts.strBytes.push(128 | (cp & 63))
     } else if cp < 65536 {
-      ts.strBytes.push(224.or(cp.shr.u(12)))
-      ts.strBytes.push(128.or(cp.shr.u(6).and(63)))
-      ts.strBytes.push(128.or(cp.and(63)))
+      ts.strBytes.push(224 | (cp >>> 12))
+      ts.strBytes.push(128 | (cp >>> 6) & 63)
+      ts.strBytes.push(128 | (cp & 63))
     } else {
-      ts.strBytes.push(240.or(cp.shr.u(18)))
-      ts.strBytes.push(128.or(cp.shr.u(12).and(63)))
-      ts.strBytes.push(128.or(cp.shr.u(6).and(63)))
-      ts.strBytes.push(128.or(cp.and(63)))
+      ts.strBytes.push(240 | (cp >>> 18))
+      ts.strBytes.push(128 | (cp >>> 12) & 63)
+      ts.strBytes.push(128 | (cp >>> 6) & 63)
+      ts.strBytes.push(128 | (cp & 63))
     }
   }
 
@@ -319,9 +319,9 @@ impl {
     res: float = 1.0
     base: float = 10.0
     while e > 0 {
-      if e.and(1) != 0 { res = res * base }
+      if e & 1 != 0 { res = res * base }
       base = base * base
-      e = e.shr.u(1)
+      e = e >>> 1
     }
     return neg ? (1.0 / res) : res
   }

@@ -223,7 +223,7 @@ impl {
       if a == lexer.TK_MINUS && ast.kind[b] == parser.NK_NUM_LIT {
         // Flip IEEE-754 sign bit directly so `-0` stays exact `-0.0`!
         nIdx = ast.a[b]
-        return emitOp(fb, OP_CONST_F64, 0, 0, ast.numLo[nIdx], ast.numHi[nIdx].xor(2147483648), 0)
+        return emitOp(fb, OP_CONST_F64, 0, 0, ast.numLo[nIdx], ast.numHi[nIdx] ^ 2147483648, 0)
       }
       v = emitExpr(ast, tbl, plan, fnMap, b, fb)
       if a == lexer.TK_MINUS { return emitOp(fb, OP_FNEG, 0, 0, v, 0, 0) }
@@ -1380,15 +1380,11 @@ impl {
   }
 
   fn pushU16(out: u8[], v: int) {
-    out.push(v.and(255))
-    out.push(v.shr.u(8).and(255))
+    out.push.u16le(v)
   }
 
   fn pushU32(out: u8[], v: int) {
-    out.push(v.and(255))
-    out.push(v.shr.u(8).and(255))
-    out.push(v.shr.u(16).and(255))
-    out.push(v.shr.u(24).and(255))
+    out.push.u32le(v)
   }
 
   pure fn isValRefA(op: int): bool {
@@ -1471,8 +1467,8 @@ impl {
     sb = str.builder(cap: buf.len * 2)
     for i in 0..buf.len {
       b = buf[i]
-      sb.push.byte(hex.byte(b.shr.u(4).and(15)))
-      sb.push.byte(hex.byte(b.and(15)))
+      sb.push.byte(hex.byte((b >>> 4) & 15))
+      sb.push.byte(hex.byte(b & 15))
     }
     return sb.str()
   }

@@ -109,8 +109,8 @@ impl {
           if h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0 { st[1] = 1; return "" }
           cp = h1 * 4096 + h2 * 256 + h3 * 16 + h4
           if cp < 128 { sb.push.byte(cp) }
-          else if cp < 2048 { sb.push.byte(192.or(cp.shr.u(6))); sb.push.byte(128.or(cp.and(63))) }
-          else { sb.push.byte(224.or(cp.shr.u(12))); sb.push.byte(128.or(cp.shr.u(6).and(63))); sb.push.byte(128.or(cp.and(63))) }
+          else if cp < 2048 { sb.push.byte(192 | (cp >>> 6)); sb.push.byte(128 | (cp & 63)) }
+          else { sb.push.byte(224 | (cp >>> 12)); sb.push.byte(128 | ((cp >>> 6) & 63)); sb.push.byte(128 | (cp & 63)) }
           p += 5
         } else { st[1] = 1; return "" }
       } else {
@@ -1919,10 +1919,10 @@ impl {
       w = mod.code[cOff + pc]
       frPc[fp] = pc + 1
 
-      op = w.and(255)
-      ra = w.shr.u(8).and(255)
-      rb = w.shr.u(16).and(255)
-      rc = w.shr.u(24).and(255)
+      op = w & 255
+      ra = (w >>> 8) & 255
+      rb = (w >>> 16) & 255
+      rc = (w >>> 24) & 255
 
       match op {
         // 0x00 NOP
@@ -1930,7 +1930,7 @@ impl {
 
         // 0x01 LOAD_CONST ABx
         1 => {
-          bx = w.shr.u(16).and(65535)
+          bx = (w >>> 16) & 65535
           regsHi[base + ra] = mod.constHi[bx]
           regsLo[base + ra] = mod.constLo[bx]
         }
@@ -1943,7 +1943,7 @@ impl {
 
         // 0x03 LOAD_SMI AsBx
         3 => {
-          u16 = w.shr.u(16).and(65535)
+          u16 = (w >>> 16) & 65535
           regsHi[base + ra] = val.HI_SMI
           regsLo[base + ra] = u16 >= 32768 ? (u16 - 65536 + val.U32_MOD) : u16
         }
@@ -1956,7 +1956,7 @@ impl {
 
         // 0x05 GET_UPVAL ABx
         5 => {
-          bx = w.shr.u(16).and(65535)
+          bx = (w >>> 16) & 65535
           clos = frClos[fp]
           uid = a.closUpvalIds[a.closUpvalOff[clos] + bx]
           if a.upvalIsOpen[uid] == 1 {
@@ -1971,7 +1971,7 @@ impl {
 
         // 0x06 SET_UPVAL ABx
         6 => {
-          bx = w.shr.u(16).and(65535)
+          bx = (w >>> 16) & 65535
           clos = frClos[fp]
           uid = a.closUpvalIds[a.closUpvalOff[clos] + bx]
           if a.upvalIsOpen[uid] == 1 {
@@ -2010,7 +2010,7 @@ impl {
 
         // 0x08 GET_GLOBAL ABx
         8 => {
-          bx = w.shr.u(16).and(65535)
+          bx = (w >>> 16) & 65535
           gv = resolveGlobalVal(bx)
           if val.isUninit(gv.hi, gv.lo) {
             err = mkErrorObj(a, arena.ROM_STR_REF_ERROR, "Identifier is not defined")
@@ -2176,7 +2176,7 @@ impl {
           i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
           i2 = h2 == val.HI_SMI ? val.decodeSmiLo(l2) : val.toInt32(builtins.valToFloat(a, h2, l2))
           regsHi[base + ra] = val.HI_SMI
-          regsLo[base + ra] = val.encodeSmiLo(i1.and(i2))
+          regsLo[base + ra] = val.encodeSmiLo(i1 & i2)
         }
         17 => { // BOR
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
@@ -2184,7 +2184,7 @@ impl {
           i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
           i2 = h2 == val.HI_SMI ? val.decodeSmiLo(l2) : val.toInt32(builtins.valToFloat(a, h2, l2))
           regsHi[base + ra] = val.HI_SMI
-          regsLo[base + ra] = val.encodeSmiLo(i1.or(i2))
+          regsLo[base + ra] = val.encodeSmiLo(i1 | i2)
         }
         18 => { // BXOR
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
@@ -2192,30 +2192,30 @@ impl {
           i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
           i2 = h2 == val.HI_SMI ? val.decodeSmiLo(l2) : val.toInt32(builtins.valToFloat(a, h2, l2))
           regsHi[base + ra] = val.HI_SMI
-          regsLo[base + ra] = val.encodeSmiLo(i1.xor(i2))
+          regsLo[base + ra] = val.encodeSmiLo(i1 ^ i2)
         }
         19 => { // SHL
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
           h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
           i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
-          sh = (h2 == val.HI_SMI ? l2 : val.toUint32(builtins.valToFloat(a, h2, l2))).and(31)
+          sh = (h2 == val.HI_SMI ? l2 : val.toUint32(builtins.valToFloat(a, h2, l2))) & 31
           regsHi[base + ra] = val.HI_SMI
-          regsLo[base + ra] = val.encodeSmiLo(i1.shl(sh))
+          regsLo[base + ra] = val.encodeSmiLo(i1 << sh)
         }
         20 => { // SHR (arithmetic)
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
           h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
           i1 = h1 == val.HI_SMI ? val.decodeSmiLo(l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
-          sh = (h2 == val.HI_SMI ? l2 : val.toUint32(builtins.valToFloat(a, h2, l2))).and(31)
+          sh = (h2 == val.HI_SMI ? l2 : val.toUint32(builtins.valToFloat(a, h2, l2))) & 31
           regsHi[base + ra] = val.HI_SMI
-          regsLo[base + ra] = val.encodeSmiLo(i1.shr(sh))
+          regsLo[base + ra] = val.encodeSmiLo(i1 >> sh)
         }
         21 => { // USHR (logical unsigned)
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
           h2 = regsHi[base + rc]; l2 = regsLo[base + rc]
           u1 = h1 == val.HI_SMI ? l1 : val.toUint32(builtins.valToFloat(a, h1, l1))
-          sh = (h2 == val.HI_SMI ? l2 : val.toUint32(builtins.valToFloat(a, h2, l2))).and(31)
-          res = u1.shr.u(sh)
+          sh = (h2 == val.HI_SMI ? l2 : val.toUint32(builtins.valToFloat(a, h2, l2))) & 31
+          res = u1 >>> sh
           if res <= 2147483647 {
             regsHi[base + ra] = val.HI_SMI; regsLo[base + ra] = res
           } else {
@@ -2358,7 +2358,7 @@ impl {
 
         // 0x1E JMP AsBx (backward branch debits loop fuel!)
         30 => {
-          u16 = w.shr.u(16).and(65535)
+          u16 = (w >>> 16) & 65535
           sbx = u16 >= 32768 ? (u16 - 65536) : u16
           if sbx < 0 { fuel -= 1 }
           frPc[fp] = frPc[fp] + sbx
@@ -2369,7 +2369,7 @@ impl {
           th = regsHi[base + ra]; tl = regsLo[base + ra]
           truthy = th == val.HI_PRIM ? (tl == val.PRIM_TRUE) : (th == val.HI_SMI ? (tl != 0) : builtins.valToBool(a, th, tl))
           if !truthy {
-            u16 = w.shr.u(16).and(65535)
+            u16 = (w >>> 16) & 65535
             sbx = u16 >= 32768 ? (u16 - 65536) : u16
             if sbx < 0 { fuel -= 1 }
             frPc[fp] = frPc[fp] + sbx
@@ -2381,7 +2381,7 @@ impl {
           th = regsHi[base + ra]; tl = regsLo[base + ra]
           truthy = th == val.HI_PRIM ? (tl == val.PRIM_TRUE) : (th == val.HI_SMI ? (tl != 0) : builtins.valToBool(a, th, tl))
           if truthy {
-            u16 = w.shr.u(16).and(65535)
+            u16 = (w >>> 16) & 65535
             sbx = u16 >= 32768 ? (u16 - 65536) : u16
             if sbx < 0 { fuel -= 1 }
             frPc[fp] = frPc[fp] + sbx
@@ -2391,7 +2391,7 @@ impl {
         // 0x21 JMP_IF_NULLISH AsBx
         33 => {
           if val.isNullish(regsHi[base + ra], regsLo[base + ra]) {
-            u16 = w.shr.u(16).and(65535)
+            u16 = (w >>> 16) & 65535
             sbx = u16 >= 32768 ? (u16 - 65536) : u16
             if sbx < 0 { fuel -= 1 }
             frPc[fp] = frPc[fp] + sbx
@@ -2401,7 +2401,7 @@ impl {
         // 0x22 NEW_OBJECT ABx
         34 => {
           fuel -= 1
-          bx = w.shr.u(16).and(65535)
+          bx = (w >>> 16) & 65535
           oh = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), bx)
           if oh == arena.NULL_HANDLE {
             // Trigger GC and retry once
@@ -2442,7 +2442,7 @@ impl {
         // 0x24 NEW_CLOSURE ABx
         36 => {
           fuel -= 2
-          targetFn = w.shr.u(16).and(65535)
+          targetFn = (w >>> 16) & 65535
           uvCnt = mod.fnUpvalCount[targetFn]
           uvOff = mod.fnUpvalOff[targetFn]
           ch = a.allocClosure(targetFn, uvCnt)
@@ -3387,7 +3387,7 @@ impl {
 
         // 0x34 NEW_CLASS / helper sub-operations ABx
         52 => {
-          bx = w.shr.u(16).and(65535)
+          bx = (w >>> 16) & 65535
           if execNewClassHelper(a, bx, base, ra, frClos[fp], regsHi, regsLo, closProtoObj, closSuperCtor, closPropsObj) {
             err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Assignment to constant variable.")
             throwHi = err.hi; throwLo = err.lo; throwing = true
@@ -3528,7 +3528,7 @@ impl {
         63 => {
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
           i1 = h1 == val.HI_SMI ? (l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
-          res = i1.shr(rc)
+          res = i1 >> rc
           regsHi[base + ra] = val.HI_SMI
           regsLo[base + ra] = res < 0 ? (res + val.U32_MOD) : res
         }
@@ -3538,7 +3538,7 @@ impl {
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
           k8 = rc >= 128 ? (rc - 256) : rc
           i1 = h1 == val.HI_SMI ? (l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
-          res = k8 == 0 ? i1 : i1.or(k8)
+          res = k8 == 0 ? i1 : i1 | k8
           regsHi[base + ra] = val.HI_SMI
           regsLo[base + ra] = res < 0 ? (res + val.U32_MOD) : res
         }
@@ -3548,7 +3548,7 @@ impl {
           h1 = regsHi[base + rb]; l1 = regsLo[base + rb]
           i1 = h1 == val.HI_SMI ? (l1 >= val.ROM_BIT ? (l1 - val.U32_MOD) : l1) : val.toInt32(builtins.valToFloat(a, h1, l1))
           regsHi[base + ra] = val.HI_SMI
-          regsLo[base + ra] = i1.and(rc)
+          regsLo[base + ra] = i1 & rc
         }
 
         // 0x42 OP_LE_SMI_JMP_FALSE ABC: if !(R[a] <= signed8(b)) pc += c
