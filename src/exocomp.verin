@@ -59,7 +59,7 @@ pure fn checkGuest(src: str): str {
     ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
     return builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol)
   }
-  vr = bytecode.verify(mod, 50)
+  vr = bytecode.verify(mod, 64)
   if !vr.ok {
     return builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0)
   }
@@ -94,7 +94,7 @@ pure fn inspectGuest(src: str): str {
     ek = mod.errKind == parser.ERR_FORBIDDEN ? "ForbiddenConstruct" : "SyntaxError"
     return builtins.mkRejectedJson(ek, mod.errMsg, mod.errLine, mod.errCol)
   }
-  vr = bytecode.verify(mod, 50)
+  vr = bytecode.verify(mod, 64)
   if !vr.ok {
     return builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0)
   }

@@ -67,6 +67,8 @@ impl {
   const CB_PROXY_SET_RET_BOOL: int = 16
   const CB_PROMISE_REACT: int = 17
   const CB_PROMISE_CTOR: int = 18
+  const CB_GEN_ITER_NEXT: int = 19
+  const CB_GEN_TO_ARRAY: int = 20
 
   fn mkErrorObj(var a: arena.Arena, errNameRomIdx: int, msg: str): val.JSVal {
     proto = val.mkRomHandle(arena.ROM_OBJ_ERROR_PROTO)
@@ -326,6 +328,11 @@ impl {
       44 => val.mkNativeFn(builtins.NF_TA_FLOAT32_CTOR) // GLOB_FLOAT32_ARRAY
       45 => val.mkNativeFn(builtins.NF_ENCODE_URI_COMP) // GLOB_ENCODE_URI_COMP
       46 => val.mkNativeFn(builtins.NF_DECODE_URI_COMP) // GLOB_DECODE_URI_COMP
+      47 => val.mkNativeFn(builtins.NF_ATOB)            // GLOB_ATOB
+      48 => val.mkNativeFn(builtins.NF_BTOA)            // GLOB_BTOA
+      49 => val.mkNativeFn(builtins.NF_STRUCTURED_CLONE)// GLOB_STRUCTURED_CLONE
+      50 => val.mkNativeFn(builtins.NF_HEADERS_CTOR)    // GLOB_HEADERS
+      51 => val.mkNativeFn(builtins.NF_REQUIRE)         // GLOB_REQUIRE
       _ => val.mkUninit()                             // GLOB_UNDECLARED
     }
   }
@@ -437,8 +444,19 @@ impl {
         resV = val.mkObj(a.allocObj(protoH, shape.SHAPE_ROOT))
       }
       26 => { // assign
-        if argc >= 1 && regsHi[argStart] == val.HI_OBJ {
+        if argc >= 1 && (regsHi[argStart] == val.HI_OBJ || regsHi[argStart] == val.HI_ARR) {
+          isArrDst = regsHi[argStart] == val.HI_ARR
           dstO = regsLo[argStart]
+          if isArrDst {
+            apEnc = dstO < a.arrPropsObj.len ? a.arrPropsObj[dstO] : 0
+            if apEnc == 0 {
+              apObj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+              a.arrPropsObj[dstO] = apObj + 1
+              dstO = apObj
+            } else {
+              dstO = apEnc - 1
+            }
+          }
           for si in 1..argc {
             if regsHi[argStart + si] == val.HI_OBJ && !val.isRomHandle(regsLo[argStart + si]) && regsLo[argStart + si] < builtins.NS_BASE {
               srcO = regsLo[argStart + si]
@@ -454,7 +472,7 @@ impl {
               }
             }
           }
-          resV = val.mkObj(dstO)
+          resV = isArrDst ? val.mkArr(regsLo[argStart]) : val.mkObj(dstO)
         }
       }
       27 => { // Object.is
@@ -768,6 +786,13 @@ impl {
         romNm = arena.ROM_STR_ERROR + (nfId - 90)
         msg = argc >= 1 && !val.isUndefined(regsHi[argStart], regsLo[argStart]) ? builtins.valToStr(a, regsHi[argStart], regsLo[argStart]) : ""
         resV = mkErrorObj(a, romNm, msg)
+        if argc >= 2 && regsHi[argStart + 1] == val.HI_OBJ && !val.isRomHandle(regsLo[argStart + 1]) && regsLo[argStart + 1] < builtins.NS_BASE {
+          cKh = a.internStr("cause")
+          if a.hasOwnProp(regsLo[argStart + 1], cKh) {
+            cv = a.getObjPropByKey(regsLo[argStart + 1], cKh)
+            a.setObjProp(resV.lo, cKh, cv.hi, cv.lo)
+          }
+        }
       }
       _ => {}
     }
@@ -1176,6 +1201,23 @@ impl {
       vmSt[0] = fp; vmSt[1] = frBase[fp] + mod.fnNumRegs[frFn[fp]]
       return
     }
+    if cbKind == CB_GEN_ITER_NEXT {
+      valDst = frRetReg[fp]
+      doneDst = frCbRes[fp]
+      fp -= 1
+      regsHi[valDst] = val.HI_PRIM; regsLo[valDst] = val.PRIM_UNDEFINED
+      regsHi[doneDst] = val.HI_PRIM; regsLo[doneDst] = val.PRIM_TRUE
+      vmSt[0] = fp; vmSt[1] = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+      return
+    }
+    if cbKind == CB_GEN_TO_ARRAY {
+      cbDest = frRetReg[fp]
+      resArr = frCbRes[fp]
+      fp -= 1
+      regsHi[cbDest] = val.HI_ARR; regsLo[cbDest] = resArr
+      vmSt[0] = fp; vmSt[1] = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+      return
+    }
     if cbKind == CB_SORT_CMP {
       arrH = frCbArr[fp]; si = frCbIdx[fp]; sj = frSortJ[fp]; arrLen = frCbLen[fp]
       off = a.arrOff[arrH]
@@ -1322,7 +1364,7 @@ impl {
       return -1
     }
 
-    if nfId == builtins.NF_GEN_NEXT || nfId == builtins.NF_GEN_RETURN {
+    if nfId == builtins.NF_GEN_NEXT || nfId == builtins.NF_GEN_RETURN || nfId == builtins.NF_GEN_TO_ARRAY {
       if thisHi != val.HI_GEN || thisLo >= a.frameCount {
         err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Generator method called on non-Generator")
         vmSt[2] = err.hi; vmSt[3] = err.lo; vmSt[4] = 1
@@ -1331,9 +1373,42 @@ impl {
       gId = thisLo
       argH = argc >= 1 ? regsHi[argStart] : val.HI_PRIM
       argL = argc >= 1 ? regsLo[argStart] : val.PRIM_UNDEFINED
+      if a.frameTakeLeft[gId] == 0 { a.frameDone[gId] = 1 }
+      if nfId == builtins.NF_GEN_TO_ARRAY {
+        outA = a.allocArr(8)
+        if a.frameDone[gId] == 1 {
+          regsHi[retReg] = val.HI_ARR; regsLo[retReg] = outA
+          return -1
+        }
+        gFn = a.frameFnId[gId]; gClos = a.frameClosId[gId]; needR = a.frameRegCount[gId]; cBase = sp
+        if cBase + needR >= REG_STACK_CAP {
+          err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+          vmSt[2] = err.hi; vmSt[3] = err.lo; vmSt[4] = 1
+          return -1
+        }
+        loadRegsFromFrame(a, gId, regsHi, regsLo, cBase)
+        if a.framePc[gId] > 0 {
+          regsHi[cBase + a.frameDstReg[gId]] = val.HI_PRIM
+          regsLo[cBase + a.frameDstReg[gId]] = val.PRIM_UNDEFINED
+        }
+        fp += 1
+        frCbKind[fp] = CB_GEN_TO_ARRAY; frRetReg[fp] = retReg; frCbRes[fp] = outA
+        frBase[fp] = cBase; frIsCtor[fp] = 0; frPromId[fp] = -1; frGenId[fp] = -1
+        fp += 1
+        frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase
+        frPc[fp] = a.framePc[gId]; frRetReg[fp] = retReg; frIsCtor[fp] = 0
+        frCbKind[fp] = CB_NONE; frPromId[fp] = -1; frGenId[fp] = gId
+        vmSt[0] = fp; vmSt[1] = cBase + needR
+        return -1
+      }
       if nfId == builtins.NF_GEN_RETURN || a.frameDone[gId] == 1 {
         a.frameDone[gId] = 1
         resObj = mkIterResult(a, nfId == builtins.NF_GEN_RETURN ? argH : val.HI_PRIM, nfId == builtins.NF_GEN_RETURN ? argL : val.PRIM_UNDEFINED, true)
+        if mod.fnIsAsync[a.frameFnId[gId]] == 1 {
+          pid = a.allocPromise()
+          a.settlePromise(pid, arena.PROM_FULFILLED, resObj.hi, resObj.lo)
+          resObj = val.mkTagged(val.HI_PROMISE, pid)
+        }
         regsHi[retReg] = resObj.hi; regsLo[retReg] = resObj.lo
         return -1
       }
@@ -1353,6 +1428,54 @@ impl {
       frPc[fp] = a.framePc[gId]; frRetReg[fp] = retReg; frIsCtor[fp] = 0
       frCbKind[fp] = CB_NONE; frPromId[fp] = -1; frGenId[fp] = gId
       vmSt[0] = fp; vmSt[1] = cBase + needR
+      return -1
+    }
+
+    if nfId == builtins.NF_ARR_FROM && argc >= 2 && regsHi[argStart + 1] == val.HI_CLOSURE {
+      a0H = regsHi[argStart]; a0L = regsLo[argStart]
+      srcArrH = arena.NULL_HANDLE
+      if a0H == val.HI_ARR {
+        srcArrH = a0L
+      } else if a0H == val.HI_OBJ {
+        lKh = a.internStr("length")
+        lv = a.getObjPropByKey(a0L, lKh)
+        ln = int(builtins.valToFloat(a, lv.hi, lv.lo))
+        if ln < 0 { ln = 0 }
+        srcArrH = a.allocArr(ln)
+        if srcArrH == arena.NULL_HANDLE { return -1 }
+        if !val.isRomHandle(a0L) && a0L < builtins.NS_BASE && a.shapes.getPropCount(a.objShape[a0L]) == 1 && a.hasOwnProp(a0L, lKh) {
+          for i in 0..ln { a.arrPush(srcArrH, val.HI_PRIM, val.PRIM_UNDEFINED) }
+        } else {
+          for i in 0..ln {
+            ikh = a.internStr(builtins.formatNum(i + 0.0))
+            el = a.getObjPropByKey(a0L, ikh)
+            a.arrPush(srcArrH, el.hi, el.lo)
+          }
+        }
+      } else {
+        srcArrH = stdlib_dispatch.iterableToArray(a, a0H, a0L)
+      }
+      arrLen = a.arrLength(srcArrH)
+      if arrLen == 0 {
+        regsHi[retReg] = val.HI_ARR; regsLo[retReg] = a.allocArr(0)
+        return -1
+      }
+      resArr = a.allocArr(arrLen)
+      cbFnLo = regsLo[argStart + 1]
+      if fp + 2 >= MAX_CALL_DEPTH || sp + mod.fnNumRegs[a.closFnId[cbFnLo]] >= REG_STACK_CAP {
+        err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+        vmSt[2] = err.hi; vmSt[3] = err.lo; vmSt[4] = 1
+        return -1
+      }
+      fp += 1
+      frCbKind[fp] = CB_MAP; frCbArr[fp] = srcArrH; frCbIdx[fp] = 0; frCbLen[fp] = arrLen
+      frCbFnHi[fp] = regsHi[argStart + 1]; frCbFnLo[fp] = cbFnLo; frCbRes[fp] = resArr
+      frCbAccHi[fp] = val.HI_PRIM; frCbAccLo[fp] = val.PRIM_UNDEFINED; frRetReg[fp] = retReg; frBase[fp] = sp; frIsCtor[fp] = 0
+      el0 = a.getArrElem(srcArrH, 0)
+      idxV = val.mkSmi(0)
+      fp += 1
+      vmSt[0] = fp
+      vmSt[1] = pushTrapFrame(mod, a, cbFnLo, val.HI_PRIM, val.PRIM_UNDEFINED, el0.hi, el0.lo, idxV.hi, idxV.lo, val.HI_ARR, srcArrH, 0, 0, 3, retReg, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
       return -1
     }
 
@@ -1679,7 +1802,7 @@ impl {
     }
 
     // 2. MANDATORY pre-execution static Bytecode Verifier (SPEC Section 4.3)
-    vr = bytecode.verify(mod, 50)
+    vr = bytecode.verify(mod, 64)
     if !vr.ok {
       outVal[0] = STATUS_REJECTED
       return builtins.mkRejectedJson("VerifyError", vr.message, vr.pc, 0)
@@ -1785,6 +1908,7 @@ impl {
     // Iterator table (for..of / for..in) stored in fixed slabs with explicit scalar count
     iterArr = u32[256]
     iterPos = u32[256]
+    iterIsGen = u8[256]
     iterCount = 0
 
     // Initialize top-level script or session call frame (entryFnId)
@@ -2697,8 +2821,14 @@ impl {
               nv = val.mkSmi(a.arrLength(ol))
               regsHi[base + ra] = nv.hi; regsLo[base + ra] = nv.lo
             } else {
-              mv = builtins.lookupArrMethod(a, kh)
-              regsHi[base + ra] = mv.hi; regsLo[base + ra] = mv.lo
+              apEnc = ol < a.arrPropsObj.len ? a.arrPropsObj[ol] : 0
+              if apEnc != 0 && a.hasOwnProp(apEnc - 1, kh) {
+                pv = a.getObjPropByKey(apEnc - 1, kh)
+                regsHi[base + ra] = pv.hi; regsLo[base + ra] = pv.lo
+              } else {
+                mv = builtins.lookupArrMethod(a, kh)
+                regsHi[base + ra] = mv.hi; regsLo[base + ra] = mv.lo
+              }
             }
           } else if oh == val.HI_STR {
             if val.isRomHandle(kh) && val.handleIndex(kh) == arena.ROM_STR_LENGTH {
@@ -2810,6 +2940,21 @@ impl {
               sp = pushTrapFrame(mod, a, a.accSetLo[ai], oh, ol, vh, vl, 0, 0, 0, 0, 0, 0, 1, base + ra, sp, fp, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind)
             } else {
               a.setObjProp(cpObj, kh, vh, vl)
+            }
+          } else if oh == val.HI_ARR {
+            if val.isRomHandle(kh) && val.handleIndex(kh) == arena.ROM_STR_LENGTH {
+              newLen = int(builtins.valToFloat(a, vh, vl))
+              if newLen >= 0 && newLen < a.arrLen[ol] { a.arrLen[ol] = newLen }
+            } else {
+              apEnc = ol < a.arrPropsObj.len ? a.arrPropsObj[ol] : 0
+              apObj = arena.NULL_HANDLE
+              if apEnc == 0 {
+                apObj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+                a.arrPropsObj[ol] = apObj + 1
+              } else {
+                apObj = apEnc - 1
+              }
+              a.setObjProp(apObj, kh, vh, vl)
             }
           } else if oh != val.HI_OBJ && oh != val.HI_ERROR {
             err = mkErrorObj(a, arena.ROM_STR_TYPE_ERROR, "Cannot set property on non-object")
@@ -3313,7 +3458,7 @@ impl {
             // Native built-in function dispatch (SPEC Section 7)
             // Fast check for trampoline/Promise/Generator/HOF/Proxy/Reflect natives -> outlined helper!
             nfId = fnLo
-            if (nfId >= builtins.NF_ARR_MAP && nfId <= builtins.NF_ARR_EVERY) || nfId == builtins.NF_ARR_FIND_INDEX || nfId == builtins.NF_ARR_FLAT_MAP || nfId == builtins.NF_ARR_SORT || nfId == builtins.NF_MAP_FOR_EACH || nfId == builtins.NF_SET_FOR_EACH || nfId == builtins.NF_PROMISE_CTOR || nfId == builtins.NF_GEN_NEXT || nfId == builtins.NF_GEN_RETURN || nfId == builtins.NF_PROXY_CTOR || nfId == builtins.NF_REFLECT_GET || nfId == builtins.NF_REFLECT_SET || nfId == builtins.NF_REFLECT_HAS || nfId == builtins.NF_REFLECT_DELETE || nfId == builtins.NF_REFLECT_OWN_KEYS || nfId == builtins.NF_OBJ_KEYS {
+            if (nfId >= builtins.NF_ARR_MAP && nfId <= builtins.NF_ARR_EVERY) || nfId == builtins.NF_ARR_FROM || nfId == builtins.NF_ARR_FIND_INDEX || nfId == builtins.NF_ARR_FLAT_MAP || nfId == builtins.NF_ARR_SORT || nfId == builtins.NF_MAP_FOR_EACH || nfId == builtins.NF_SET_FOR_EACH || nfId == builtins.NF_PROMISE_CTOR || nfId == builtins.NF_GEN_NEXT || nfId == builtins.NF_GEN_RETURN || nfId == builtins.NF_GEN_TO_ARRAY || nfId == builtins.NF_PROXY_CTOR || nfId == builtins.NF_REFLECT_GET || nfId == builtins.NF_REFLECT_SET || nfId == builtins.NF_REFLECT_HAS || nfId == builtins.NF_REFLECT_DELETE || nfId == builtins.NF_REFLECT_OWN_KEYS || nfId == builtins.NF_OBJ_KEYS {
               vmSt[0] = fp; vmSt[1] = sp; vmSt[4] = 0
               nfId = execNativeTrampoline(mod, a, nfId, thisHi, thisLo, argStart, argc, base + ra, vmSt, regsHi, regsLo, frFn, frClos, frBase, frPc, frRetReg, frIsCtor, frCbKind, frCbArr, frCbIdx, frCbLen, frCbFnHi, frCbFnLo, frCbRes, frCbAccHi, frCbAccLo, frSortJ, frPromId, frGenId)
               fp = vmSt[0]; sp = vmSt[1]
@@ -3383,6 +3528,11 @@ impl {
               frGenId[fp] = -1
               a.frameDone[gId] = 1
               resObj = mkIterResult(a, retHi, retLo, true)
+              if mod.fnIsAsync[fid] == 1 {
+                pid = a.allocPromise()
+                a.settlePromise(pid, arena.PROM_FULFILLED, resObj.hi, resObj.lo)
+                resObj = val.mkTagged(val.HI_PROMISE, pid)
+              }
               retHi = resObj.hi; retLo = resObj.lo
             }
           }
@@ -3467,28 +3617,76 @@ impl {
         49 => {
           gId = frGenId[fp]
           yHi = regsHi[base + ra]; yLo = regsLo[base + ra]
+          if gId >= 0 && a.frameDropLeft[gId] > 0 {
+            a.frameDropLeft[gId] = a.frameDropLeft[gId] - 1
+            regsHi[base + rb] = val.HI_PRIM; regsLo[base + rb] = val.PRIM_UNDEFINED
+            continue
+          }
+          if gId >= 0 && a.frameTakeLeft[gId] > 0 {
+            a.frameTakeLeft[gId] = a.frameTakeLeft[gId] - 1
+          }
+          if gId >= 0 && fp > 0 && frCbKind[fp - 1] == CB_GEN_TO_ARRAY {
+            resArr = frCbRes[fp - 1]
+            a.arrPush(resArr, yHi, yLo)
+            if a.frameTakeLeft[gId] == 0 {
+              a.frameDone[gId] = 1
+              frGenId[fp] = -1
+              cbDest = frRetReg[fp - 1]
+              fp -= 2
+              cachedFp = -1
+              regsHi[cbDest] = val.HI_ARR; regsLo[cbDest] = resArr
+              sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+            } else {
+              regsHi[base + rb] = val.HI_PRIM; regsLo[base + rb] = val.PRIM_UNDEFINED
+            }
+            continue
+          }
           if gId >= 0 {
             saveRegsToFrame(a, gId, regsHi, regsLo, base, mod.fnNumRegs[fid])
             a.framePc[gId] = frPc[fp]
             a.frameDstReg[gId] = rb
             frGenId[fp] = -1
           }
-          resObj = mkIterResult(a, yHi, yLo, false)
           destReg = frRetReg[fp]
           fp -= 1
           cachedFp = -1
-          regsHi[destReg] = resObj.hi; regsLo[destReg] = resObj.lo
-          sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+          if frCbKind[fp] == CB_GEN_ITER_NEXT {
+            valDst = frRetReg[fp]
+            doneDst = frCbRes[fp]
+            fp -= 1
+            regsHi[valDst] = yHi; regsLo[valDst] = yLo
+            regsHi[doneDst] = val.HI_PRIM; regsLo[doneDst] = val.PRIM_FALSE
+            sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+          } else {
+            resObj = mkIterResult(a, yHi, yLo, false)
+            if mod.fnIsAsync[fid] == 1 {
+              pid = a.allocPromise()
+              a.settlePromise(pid, arena.PROM_FULFILLED, resObj.hi, resObj.lo)
+              resObj = val.mkTagged(val.HI_PROMISE, pid)
+            }
+            regsHi[destReg] = resObj.hi; regsLo[destReg] = resObj.lo
+            sp = frBase[fp] + mod.fnNumRegs[frFn[fp]]
+          }
         }
 
         // 0x32 ITER_INIT ABC (rc==0: for..of, rc==1: for..in)
         50 => {
-          items = execIterInit(a, regsHi[base + rb], regsLo[base + rb], rc)
           itId = iterCount
-          if iterCount < 256 {
-            iterArr[itId] = items
-            iterPos[itId] = 0
-            iterCount += 1
+          if rc == 0 && regsHi[base + rb] == val.HI_GEN {
+            if iterCount < 256 {
+              iterArr[itId] = regsLo[base + rb]
+              iterPos[itId] = 0
+              iterIsGen[itId] = 1
+              iterCount += 1
+            }
+          } else {
+            items = execIterInit(a, regsHi[base + rb], regsLo[base + rb], rc)
+            if iterCount < 256 {
+              iterArr[itId] = items
+              iterPos[itId] = 0
+              iterIsGen[itId] = 0
+              iterCount += 1
+            }
           }
           regsHi[base + ra] = val.HI_SMI
           regsLo[base + ra] = itId
@@ -3497,16 +3695,46 @@ impl {
         // 0x33 ITER_NEXT ABC (R[a] = val, R[b] = iterId, R[c] = done bool)
         51 => {
           itId = regsLo[base + rb]
-          arrH = iterArr[itId]
-          pos = iterPos[itId]
-          if pos >= a.arrLength(arrH) {
-            regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
-            regsHi[base + rc] = val.HI_PRIM; regsLo[base + rc] = val.PRIM_TRUE
+          if iterIsGen[itId] == 1 {
+            gId = iterArr[itId]
+            if gId < a.frameCount && a.frameTakeLeft[gId] == 0 { a.frameDone[gId] = 1 }
+            if gId >= a.frameCount || a.frameDone[gId] == 1 {
+              regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+              regsHi[base + rc] = val.HI_PRIM; regsLo[base + rc] = val.PRIM_TRUE
+            } else {
+              gFn = a.frameFnId[gId]; gClos = a.frameClosId[gId]; needR = a.frameRegCount[gId]; cBase = sp
+              if fp + 2 >= MAX_CALL_DEPTH || cBase + needR >= REG_STACK_CAP {
+                err = mkErrorObj(a, arena.ROM_STR_RANGE_ERROR, "Maximum call stack size exceeded")
+                throwHi = err.hi; throwLo = err.lo; throwing = true
+              } else {
+                loadRegsFromFrame(a, gId, regsHi, regsLo, cBase)
+                if a.framePc[gId] > 0 {
+                  regsHi[cBase + a.frameDstReg[gId]] = val.HI_PRIM
+                  regsLo[cBase + a.frameDstReg[gId]] = val.PRIM_UNDEFINED
+                }
+                fp += 1
+                frCbKind[fp] = CB_GEN_ITER_NEXT; frRetReg[fp] = base + ra; frCbRes[fp] = base + rc
+                frBase[fp] = cBase; frIsCtor[fp] = 0; frPromId[fp] = -1; frGenId[fp] = -1
+                fp += 1
+                frFn[fp] = gFn; frClos[fp] = gClos; frBase[fp] = cBase
+                frPc[fp] = a.framePc[gId]; frRetReg[fp] = base + ra; frIsCtor[fp] = 0
+                frCbKind[fp] = CB_NONE; frPromId[fp] = -1; frGenId[fp] = gId
+                sp = cBase + needR
+                cachedFp = -1
+              }
+            }
           } else {
-            el = a.getArrElem(arrH, pos)
-            iterPos[itId] = pos + 1
-            regsHi[base + ra] = el.hi; regsLo[base + ra] = el.lo
-            regsHi[base + rc] = val.HI_PRIM; regsLo[base + rc] = val.PRIM_FALSE
+            arrH = iterArr[itId]
+            pos = iterPos[itId]
+            if pos >= a.arrLength(arrH) {
+              regsHi[base + ra] = val.HI_PRIM; regsLo[base + ra] = val.PRIM_UNDEFINED
+              regsHi[base + rc] = val.HI_PRIM; regsLo[base + rc] = val.PRIM_TRUE
+            } else {
+              el = a.getArrElem(arrH, pos)
+              iterPos[itId] = pos + 1
+              regsHi[base + ra] = el.hi; regsLo[base + ra] = el.lo
+              regsHi[base + rc] = val.HI_PRIM; regsLo[base + rc] = val.PRIM_FALSE
+            }
           }
         }
 

@@ -270,6 +270,29 @@ interface {
   const NF_PROMISE_DO_RESOLVE: int = 284
   const NF_PROMISE_DO_REJECT: int = 285
 
+  // Phase 4 Web / ES2025 Pure-Data Helpers (atob, btoa, structuredClone, Uint8Array base64/hex, Headers)
+  const NF_ATOB: int = 290
+  const NF_BTOA: int = 291
+  const NF_STRUCTURED_CLONE: int = 292
+  const NF_U8_TO_B64: int = 293
+  const NF_U8_TO_HEX: int = 294
+  const NF_U8_FROM_B64: int = 295
+  const NF_U8_FROM_HEX: int = 296
+  const NF_HEADERS_CTOR: int = 297
+  const NF_HEADERS_GET: int = 298
+  const NF_HEADERS_SET: int = 299
+  const NF_HEADERS_HAS: int = 300
+  const NF_HEADERS_DELETE: int = 301
+  const NF_HEADERS_APPEND: int = 302
+  const NF_HEADERS_KEYS: int = 303
+  const NF_HEADERS_VALUES: int = 304
+  const NF_HEADERS_ENTRIES: int = 305
+  const NF_STR_RAW: int = 306
+  const NF_GEN_TO_ARRAY: int = 307
+  const NF_GEN_TAKE: int = 308
+  const NF_GEN_DROP: int = 309
+  const NF_REQUIRE: int = 310
+
   // Synthetic global namespace object handles (stored with tag HI_OBJ and special handle range 0x7fffff00+)
   const NS_BASE: int = 2147483392 // 0x7fffff00
   const NS_MATH: int = 2147483392
@@ -990,6 +1013,7 @@ impl {
     }
     if nsHandle == NS_STRING {
       if k == "fromCharCode" { return val.mkNativeFn(NF_STR_FROM_CHAR_CODE) }
+      if k == "raw" { return val.mkNativeFn(NF_STR_RAW) }
       return val.mkUndefined()
     }
     if nsHandle == NS_CONSOLE {

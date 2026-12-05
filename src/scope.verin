@@ -70,6 +70,11 @@ interface {
   const GLOB_FLOAT32_ARRAY: int = 44
   const GLOB_ENCODE_URI_COMP: int = 45
   const GLOB_DECODE_URI_COMP: int = 46
+  const GLOB_ATOB: int = 47
+  const GLOB_BTOA: int = 48
+  const GLOB_STRUCTURED_CLONE: int = 49
+  const GLOB_HEADERS: int = 50
+  const GLOB_REQUIRE: int = 51
 
   /// Static scope and upvalue resolution tables for an AstPool.
   struct ScopeInfo {
@@ -228,6 +233,11 @@ impl {
     if ast.nameIs(nameId, "Float32Array") { return GLOB_FLOAT32_ARRAY }
     if ast.nameIs(nameId, "encodeURIComponent") { return GLOB_ENCODE_URI_COMP }
     if ast.nameIs(nameId, "decodeURIComponent") { return GLOB_DECODE_URI_COMP }
+    if ast.nameIs(nameId, "atob") { return GLOB_ATOB }
+    if ast.nameIs(nameId, "btoa") { return GLOB_BTOA }
+    if ast.nameIs(nameId, "structuredClone") { return GLOB_STRUCTURED_CLONE }
+    if ast.nameIs(nameId, "Headers") { return GLOB_HEADERS }
+    if ast.nameIs(nameId, "require") { return GLOB_REQUIRE }
     return GLOB_UNDECLARED
   }
 

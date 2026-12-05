@@ -414,6 +414,10 @@ impl {
       if k == "every" { return val.mkNativeFn(builtins.NF_ARR_EVERY) }
       if k == "indexOf" { return val.mkNativeFn(builtins.NF_ARR_INDEX_OF) }
       if k == "includes" { return val.mkNativeFn(builtins.NF_ARR_INCLUDES) }
+      if vk == typed_array.KIND_UINT8 {
+        if k == "toBase64" { return val.mkNativeFn(builtins.NF_U8_TO_B64) }
+        if k == "toHex" { return val.mkNativeFn(builtins.NF_U8_TO_HEX) }
+      }
       return val.mkUndefined()
     }
     if objHi == val.HI_TEXT_ENC {
@@ -489,6 +493,9 @@ impl {
     if objHi == val.HI_GEN {
       if k == "next" { return val.mkNativeFn(builtins.NF_GEN_NEXT) }
       if k == "return" { return val.mkNativeFn(builtins.NF_GEN_RETURN) }
+      if k == "toArray" { return val.mkNativeFn(builtins.NF_GEN_TO_ARRAY) }
+      if k == "take" { return val.mkNativeFn(builtins.NF_GEN_TAKE) }
+      if k == "drop" { return val.mkNativeFn(builtins.NF_GEN_DROP) }
       return val.mkUndefined()
     }
     if val.isNum(objHi) {
@@ -497,6 +504,10 @@ impl {
       return val.mkUndefined()
     }
     if val.isFn(objHi) {
+      if objHi == val.HI_NATIVE && objLo == builtins.NF_TA_UINT8_CTOR {
+        if k == "fromBase64" { return val.mkNativeFn(builtins.NF_U8_FROM_B64) }
+        if k == "fromHex" { return val.mkNativeFn(builtins.NF_U8_FROM_HEX) }
+      }
       if k == "call" { return val.mkNativeFn(builtins.NF_FN_CALL) }
       if k == "apply" { return val.mkNativeFn(builtins.NF_FN_APPLY) }
       if k == "bind" { return val.mkNativeFn(builtins.NF_FN_BIND) }
@@ -795,10 +806,17 @@ impl {
         ln = int(builtins.valToFloat(a, lv.hi, lv.lo))
         if ln < 0 { ln = 0 }
         out = a.allocArr(ln)
-        for i in 0..ln {
-          ikh = a.internStr(builtins.formatNum(i + 0.0))
-          el = a.getObjPropByKey(a0L, ikh)
-          a.arrPush(out, el.hi, el.lo)
+        if out == arena.NULL_HANDLE { return errRes(ERR_RANGE, "Out of memory", 1) }
+        if !val.isRomHandle(a0L) && a0L < builtins.NS_BASE && a.shapes.getPropCount(a.objShape[a0L]) == 1 && a.hasOwnProp(a0L, lKh) {
+          for i in 0..ln {
+            a.arrPush(out, val.HI_PRIM, val.PRIM_UNDEFINED)
+          }
+        } else {
+          for i in 0..ln {
+            ikh = a.internStr(builtins.formatNum(i + 0.0))
+            el = a.getObjPropByKey(a0L, ikh)
+            a.arrPush(out, el.hi, el.lo)
+          }
         }
         return okRes(val.mkArr(out), ln + 1)
       }
@@ -1789,6 +1807,499 @@ impl {
       return okRes(val.mkUndefined(), 1)
     }
 
+    // -------------------------------------------------------------------------
+    // Phase 4 Web / ES2025 Pure-Data Helpers (atob, btoa, Uint8Array base64/hex, structuredClone, Headers)
+    // -------------------------------------------------------------------------
+    if nfId == builtins.NF_BTOA {
+      s = nArgs >= 1 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
+      sb = bytes(s)
+      enc = encodeBase64Bytes(sb, 0, sb.len)
+      return okRes(val.mkStr(a.internStr(enc)), sb.len + 1)
+    }
+    if nfId == builtins.NF_ATOB {
+      s = nArgs >= 1 ? builtins.valToStr(a, argHi[argOff], argLo[argOff]) : "undefined"
+      dec = u8[](cap: s.len)
+      if !decodeBase64Str(s, dec) {
+        return errRes(ERR_TYPE, "InvalidCharacterError: The string to be decoded is not correctly encoded.", 1)
+      }
+      ob = str.builder(cap: dec.len)
+      for i in 0..dec.len { ob.push.byte(dec[i]) }
+      return okRes(val.mkStr(a.internStr(ob.str())), s.len + 1)
+    }
+    if nfId == builtins.NF_U8_TO_B64 {
+      if thisHi != val.HI_VIEW || a.bufs.viewKind[thisLo] != typed_array.KIND_UINT8 {
+        return errRes(ERR_TYPE, "Uint8Array.prototype.toBase64 called on non-Uint8Array", 1)
+      }
+      bId = a.bufs.viewBufId[thisLo]
+      bOff = a.bufs.bufOff[bId] + a.bufs.viewByteOff[thisLo]
+      bLen = a.bufs.viewByteLen[thisLo]
+      enc = encodeBase64Bytes(a.bufs.rawBytes, bOff, bLen)
+      return okRes(val.mkStr(a.internStr(enc)), bLen + 1)
+    }
+    if nfId == builtins.NF_U8_TO_HEX {
+      if thisHi != val.HI_VIEW || a.bufs.viewKind[thisLo] != typed_array.KIND_UINT8 {
+        return errRes(ERR_TYPE, "Uint8Array.prototype.toHex called on non-Uint8Array", 1)
+      }
+      bId = a.bufs.viewBufId[thisLo]
+      bOff = a.bufs.bufOff[bId] + a.bufs.viewByteOff[thisLo]
+      bLen = a.bufs.viewByteLen[thisLo]
+      hex = "0123456789abcdef"
+      sb = str.builder(cap: bLen * 2)
+      for i in 0..bLen {
+        bv = a.bufs.rawBytes[bOff + i]
+        sb.push.byte(hex.byte((bv >>> 4) & 15))
+        sb.push.byte(hex.byte(bv & 15))
+      }
+      return okRes(val.mkStr(a.internStr(sb.str())), bLen + 1)
+    }
+    if nfId == builtins.NF_U8_FROM_B64 {
+      if nArgs == 0 || argHi[argOff] != val.HI_STR {
+        return errRes(ERR_TYPE, "Uint8Array.fromBase64 requires a string", 1)
+      }
+      s = a.strToVerin(argLo[argOff])
+      dec = u8[](cap: s.len)
+      if !decodeBase64Str(s, dec) {
+        return errRes(ERR_SYNTAX, "Invalid base64 string", 1)
+      }
+      bs = a.bufs
+      vid = bs.allocTyped(typed_array.KIND_UINT8, dec.len)
+      bId = bs.viewBufId[vid]
+      bOff = bs.bufOff[bId]
+      for i in 0..dec.len { bs.rawBytes[bOff + i] = dec[i] }
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_VIEW, vid), dec.len + 1)
+    }
+    if nfId == builtins.NF_U8_FROM_HEX {
+      if nArgs == 0 || argHi[argOff] != val.HI_STR {
+        return errRes(ERR_TYPE, "Uint8Array.fromHex requires a string", 1)
+      }
+      s = a.strToVerin(argLo[argOff])
+      n = s.len
+      if (n & 1) != 0 { return errRes(ERR_SYNTAX, "Hex string must have even length", 1) }
+      cnt = n >>> 1
+      bs = a.bufs
+      vid = bs.allocTyped(typed_array.KIND_UINT8, cnt)
+      bId = bs.viewBufId[vid]
+      bOff = bs.bufOff[bId]
+      for i in 0..cnt {
+        h1 = hexValChar(s.byte(i * 2))
+        h2 = hexValChar(s.byte(i * 2 + 1))
+        if h1 < 0 || h2 < 0 { a.bufs = bs; return errRes(ERR_SYNTAX, "Invalid hex character", 1) }
+        bs.rawBytes[bOff + i] = (h1 << 4) | h2
+      }
+      a.bufs = bs
+      return okRes(val.mkTagged(val.HI_VIEW, vid), cnt + 1)
+    }
+    if nfId == builtins.NF_STRUCTURED_CLONE {
+      if nArgs == 0 { return okRes(val.mkUndefined(), 1) }
+      seenSrcHi = u32[](cap: 16)
+      seenSrcLo = u32[](cap: 16)
+      seenDstHi = u32[](cap: 16)
+      seenDstLo = u32[](cap: 16)
+      errFlag = i32[1]
+      cv = deepCloneVal(a, argHi[argOff], argLo[argOff], seenSrcHi, seenSrcLo, seenDstHi, seenDstLo, errFlag, 0)
+      if errFlag[0] != 0 {
+        return errRes(ERR_TYPE, "DataCloneError: Value could not be cloned.", 1)
+      }
+      return okRes(cv, seenSrcHi.len + 1)
+    }
+    if nfId == builtins.NF_HEADERS_CTOR {
+      obj = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+      cs = a.cols
+      mid = cs.allocMap()
+      a.cols = cs
+      kH = a.internStr("_h"); a.setObjProp(obj, kH, val.HI_MAP, mid)
+      kGet = a.internStr("get"); a.setObjProp(obj, kGet, val.HI_NATIVE, builtins.NF_HEADERS_GET)
+      kSet = a.internStr("set"); a.setObjProp(obj, kSet, val.HI_NATIVE, builtins.NF_HEADERS_SET)
+      kHas = a.internStr("has"); a.setObjProp(obj, kHas, val.HI_NATIVE, builtins.NF_HEADERS_HAS)
+      kDel = a.internStr("delete"); a.setObjProp(obj, kDel, val.HI_NATIVE, builtins.NF_HEADERS_DELETE)
+      kApp = a.internStr("append"); a.setObjProp(obj, kApp, val.HI_NATIVE, builtins.NF_HEADERS_APPEND)
+      kKeys = a.internStr("keys"); a.setObjProp(obj, kKeys, val.HI_NATIVE, builtins.NF_HEADERS_KEYS)
+      kVals = a.internStr("values"); a.setObjProp(obj, kVals, val.HI_NATIVE, builtins.NF_HEADERS_VALUES)
+      kEnts = a.internStr("entries"); a.setObjProp(obj, kEnts, val.HI_NATIVE, builtins.NF_HEADERS_ENTRIES)
+      if nArgs >= 1 {
+        ih = argHi[argOff]; il = argLo[argOff]
+        if ih == val.HI_ARR {
+          an = a.arrLength(il)
+          for i in 0..an {
+            pair = a.getArrElem(il, i)
+            if pair.hi == val.HI_ARR && a.arrLength(pair.lo) >= 2 {
+              k0 = a.getArrElem(pair.lo, 0)
+              v0 = a.getArrElem(pair.lo, 1)
+              hdrAppend(a, mid, asciiLowerStr(builtins.valToStr(a, k0.hi, k0.lo)), builtins.valToStr(a, v0.hi, v0.lo))
+            }
+          }
+        } else if ih == val.HI_OBJ && !val.isRomHandle(il) && il < builtins.NS_BASE {
+          srcMapV = a.getObjPropByKey(il, kH)
+          if srcMapV.hi == val.HI_MAP {
+            cs2 = a.cols
+            e = cs2.mapHead[srcMapV.lo]
+            while e != collections.NO_ENTRY {
+              if cs2.entState[e] == collections.ENTRY_LIVE {
+                cs2.mapSet(mid, cs2.entKeyHi[e], cs2.entKeyLo[e], cs2.entValHi[e], cs2.entValLo[e])
+              }
+              e = cs2.entNext[e]
+            }
+            a.cols = cs2
+          } else {
+            sh = a.objShape[il]
+            cnt = a.shapes.getPropCount(sh)
+            if cnt > 0 {
+              ks = u32[cnt]
+              a.shapes.collectKeys(sh, ks)
+              sOff = a.objSlotsOff[il]
+              for i in 0..cnt {
+                hdrAppend(a, mid, asciiLowerStr(a.strToVerin(ks[i])), builtins.valToStr(a, a.slotHi[sOff + i], a.slotLo[sOff + i]))
+              }
+            }
+          }
+        }
+      }
+      return okRes(val.mkObj(obj), 4)
+    }
+    if nfId >= builtins.NF_HEADERS_GET && nfId <= builtins.NF_HEADERS_ENTRIES {
+      if thisHi != val.HI_OBJ || val.isRomHandle(thisLo) {
+        return errRes(ERR_TYPE, "Headers method called on invalid receiver", 1)
+      }
+      kH2 = a.internStr("_h")
+      mv = a.getObjPropByKey(thisLo, kH2)
+      if mv.hi != val.HI_MAP {
+        return errRes(ERR_TYPE, "Headers method called on non-Headers object", 1)
+      }
+      mid = mv.lo
+      if nfId == builtins.NF_HEADERS_GET {
+        if nArgs == 0 { return okRes(val.mkNull(), 1) }
+        kh = a.internStr(asciiLowerStr(builtins.valToStr(a, argHi[argOff], argLo[argOff])))
+        if !a.cols.mapHas(mid, val.HI_STR, kh) { return okRes(val.mkNull(), 1) }
+        return okRes(a.cols.mapGet(mid, val.HI_STR, kh), 1)
+      }
+      if nfId == builtins.NF_HEADERS_HAS {
+        if nArgs == 0 { return okRes(val.mkBool(false), 1) }
+        kh = a.internStr(asciiLowerStr(builtins.valToStr(a, argHi[argOff], argLo[argOff])))
+        return okRes(val.mkBool(a.cols.mapHas(mid, val.HI_STR, kh)), 1)
+      }
+      if nfId == builtins.NF_HEADERS_SET {
+        if nArgs >= 2 {
+          kh = a.internStr(asciiLowerStr(builtins.valToStr(a, argHi[argOff], argLo[argOff])))
+          vh = a.internStr(builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1]))
+          cs3 = a.cols
+          cs3.mapSet(mid, val.HI_STR, kh, val.HI_STR, vh)
+          a.cols = cs3
+        }
+        return okRes(val.mkUndefined(), 1)
+      }
+      if nfId == builtins.NF_HEADERS_APPEND {
+        if nArgs >= 2 {
+          hdrAppend(a, mid, asciiLowerStr(builtins.valToStr(a, argHi[argOff], argLo[argOff])), builtins.valToStr(a, argHi[argOff + 1], argLo[argOff + 1]))
+        }
+        return okRes(val.mkUndefined(), 1)
+      }
+      if nfId == builtins.NF_HEADERS_DELETE {
+        if nArgs >= 1 {
+          kh = a.internStr(asciiLowerStr(builtins.valToStr(a, argHi[argOff], argLo[argOff])))
+          cs4 = a.cols
+          cs4.mapDelete(mid, val.HI_STR, kh)
+          a.cols = cs4
+        }
+        return okRes(val.mkUndefined(), 1)
+      }
+      // keys / values / entries
+      out = a.allocArr(a.cols.mapSize[mid])
+      e = a.cols.mapHead[mid]
+      while e != collections.NO_ENTRY {
+        if a.cols.entState[e] == collections.ENTRY_LIVE {
+          if nfId == builtins.NF_HEADERS_KEYS {
+            a.arrPush(out, a.cols.entKeyHi[e], a.cols.entKeyLo[e])
+          } else if nfId == builtins.NF_HEADERS_VALUES {
+            a.arrPush(out, a.cols.entValHi[e], a.cols.entValLo[e])
+          } else {
+            pair = a.allocArr(2)
+            a.arrPush(pair, a.cols.entKeyHi[e], a.cols.entKeyLo[e])
+            a.arrPush(pair, a.cols.entValHi[e], a.cols.entValLo[e])
+            a.arrPush(out, val.HI_ARR, pair)
+          }
+        }
+        e = a.cols.entNext[e]
+      }
+      return okRes(val.mkArr(out), a.cols.mapSize[mid] + 1)
+    }
+    if nfId == builtins.NF_STR_RAW {
+      if nArgs == 0 { return errRes(ERR_TYPE, "Cannot convert undefined or null to object", 1) }
+      tH = argHi[argOff]; tL = argLo[argOff]
+      rawV = val.mkUndefined()
+      kRaw = a.internStr("raw")
+      if tH == val.HI_ARR {
+        apEnc = tL < a.arrPropsObj.len ? a.arrPropsObj[tL] : 0
+        if apEnc != 0 { rawV = a.getObjPropByKey(apEnc - 1, kRaw) }
+      } else if tH == val.HI_OBJ && !val.isRomHandle(tL) && tL < builtins.NS_BASE {
+        rawV = a.getObjPropByKey(tL, kRaw)
+      }
+      if rawV.hi != val.HI_ARR {
+        return errRes(ERR_TYPE, "String.raw requires a template object with raw array", 1)
+      }
+      litN = a.arrLength(rawV.lo)
+      if litN == 0 { return okRes(val.mkStr(val.mkRomHandle(arena.ROM_STR_EMPTY)), 1) }
+      sb = str.builder(cap: 64)
+      for i in 0..litN {
+        seg = a.getArrElem(rawV.lo, i)
+        sb.push(builtins.valToStr(a, seg.hi, seg.lo))
+        if i + 1 < litN && (i + 1) < nArgs {
+          sb.push(builtins.valToStr(a, argHi[argOff + i + 1], argLo[argOff + i + 1]))
+        }
+      }
+      return okRes(val.mkStr(a.internStr(sb.str())), litN + 1)
+    }
+    if nfId == builtins.NF_GEN_TAKE {
+      if thisHi != val.HI_GEN || thisLo >= a.frameCount {
+        return errRes(ERR_TYPE, "Iterator.prototype.take called on non-iterator", 1)
+      }
+      nTake = nArgs >= 1 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      if nTake < 0 { return errRes(ERR_RANGE, "Iterator.prototype.take limit must be non-negative", 1) }
+      curT = a.frameTakeLeft[thisLo]
+      if curT < 0 || nTake < curT { a.frameTakeLeft[thisLo] = nTake }
+      return okRes(val.mkTagged(val.HI_GEN, thisLo), 1)
+    }
+    if nfId == builtins.NF_GEN_DROP {
+      if thisHi != val.HI_GEN || thisLo >= a.frameCount {
+        return errRes(ERR_TYPE, "Iterator.prototype.drop called on non-iterator", 1)
+      }
+      nDrop = nArgs >= 1 ? int(builtins.valToFloat(a, argHi[argOff], argLo[argOff])) : 0
+      if nDrop < 0 { return errRes(ERR_RANGE, "Iterator.prototype.drop limit must be non-negative", 1) }
+      a.frameDropLeft[thisLo] = a.frameDropLeft[thisLo] + nDrop
+      return okRes(val.mkTagged(val.HI_GEN, thisLo), 1)
+    }
+    if nfId == builtins.NF_REQUIRE {
+      if nArgs == 0 { return errRes(ERR_TYPE, "require() expects a module specifier string", 1) }
+      spec = builtins.valToStr(a, argHi[argOff], argLo[argOff])
+      if spec == "tools" {
+        return okRes(val.mkTagged(val.HI_TOOL_NS, val.mkRomHandle(arena.ROM_STR_EMPTY)), 1)
+      }
+      gObj = a.ensureGlobalObj()
+      kh = a.internStr(spec)
+      if a.hasOwnProp(gObj, kh) {
+        return okRes(a.getObjPropByKey(gObj, kh), 1)
+      }
+      return okRes(val.mkTagged(val.HI_TOOL_NS, kh), 1)
+    }
+
     return okRes(val.mkUndefined(), 1)
+  }
+
+  pure fn hexValChar(c: int): int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+  }
+
+  pure fn asciiLowerStr(s: str): str {
+    n = s.len
+    sb = str.builder(cap: n)
+    for i in 0..n {
+      c = s.byte(i)
+      sb.push.byte((c >= 65 && c <= 90) ? (c + 32) : c)
+    }
+    return sb.str()
+  }
+
+  fn hdrAppend(var a: arena.Arena, mid: int, kLow: str, vStr: str) {
+    kh = a.internStr(kLow)
+    if a.cols.mapHas(mid, val.HI_STR, kh) {
+      prev = a.cols.mapGet(mid, val.HI_STR, kh)
+      joined = a.strToVerin(prev.lo) + ", " + vStr
+      vh = a.internStr(joined)
+      cs = a.cols
+      cs.mapSet(mid, val.HI_STR, kh, val.HI_STR, vh)
+      a.cols = cs
+    } else {
+      vh = a.internStr(vStr)
+      cs = a.cols
+      cs.mapSet(mid, val.HI_STR, kh, val.HI_STR, vh)
+      a.cols = cs
+    }
+  }
+
+  pure fn encodeBase64Bytes(buf: u8[], off: int, length: int): str {
+    alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    sb = str.builder(cap: int((length + 2) / 3) * 4)
+    i = 0
+    while i < length {
+      b0 = buf[off + i]
+      has1 = i + 1 < length
+      has2 = i + 2 < length
+      b1 = has1 ? buf[off + i + 1] : 0
+      b2 = has2 ? buf[off + i + 2] : 0
+      sb.push.byte(alpha.byte((b0 >>> 2) & 63))
+      sb.push.byte(alpha.byte(((b0 & 3) << 4) | ((b1 >>> 4) & 15)))
+      sb.push.byte(has1 ? alpha.byte(((b1 & 15) << 2) | ((b2 >>> 6) & 3)) : 61)
+      sb.push.byte(has2 ? alpha.byte(b2 & 63) : 61)
+      i += 3
+    }
+    return sb.str()
+  }
+
+  pure fn b64Val(c: int): int {
+    if c >= 65 && c <= 90 { return c - 65 }
+    if c >= 97 && c <= 122 { return c - 71 }
+    if c >= 48 && c <= 57 { return c + 4 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    return -1
+  }
+
+  pure fn decodeBase64Str(s: str, out: u8[]): bool {
+    clean = u8[](cap: s.len)
+    for i in 0..s.len {
+      c = s.byte(i)
+      if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { continue }
+      clean.push(c)
+    }
+    n = clean.len
+    if n == 0 { return true }
+    if (n & 3) == 1 { return false }
+    while (clean.len & 3) != 0 { clean.push(61) }
+    n = clean.len
+    i = 0
+    while i < n {
+      c0 = clean[i]; c1 = clean[i + 1]; c2 = clean[i + 2]; c3 = clean[i + 3]
+      v0 = b64Val(c0); v1 = b64Val(c1)
+      if v0 < 0 || v1 < 0 { return false }
+      out.push(((v0 << 2) | (v1 >>> 4)) & 255)
+      if c2 != 61 {
+        v2 = b64Val(c2)
+        if v2 < 0 { return false }
+        out.push((((v1 & 15) << 4) | (v2 >>> 2)) & 255)
+        if c3 != 61 {
+          v3 = b64Val(c3)
+          if v3 < 0 { return false }
+          out.push((((v2 & 3) << 6) | v3) & 255)
+        }
+      } else if c3 != 61 {
+        return false
+      }
+      i += 4
+    }
+    return true
+  }
+
+  fn deepCloneVal(
+    var a: arena.Arena,
+    vHi: int,
+    vLo: int,
+    seenSrcHi: u32[],
+    seenSrcLo: u32[],
+    seenDstHi: u32[],
+    seenDstLo: u32[],
+    errFlag: i32[],
+    depth: int
+  ): val.JSVal {
+    if depth > 64 || errFlag[0] != 0 { errFlag[0] = 1; return val.mkUndefined() }
+    if !val.isHeapRef(vHi) || vHi == val.HI_STR {
+      return val.JSVal { hi: vHi, lo: vLo }
+    }
+    if val.isFn(vHi) || vHi == val.HI_PROXY || vHi == val.HI_PROMISE || vHi == val.HI_GEN || vHi == val.HI_SYM {
+      errFlag[0] = 1
+      return val.mkUndefined()
+    }
+    for i in 0..seenSrcHi.len {
+      if seenSrcHi[i] == vHi && seenSrcLo[i] == vLo {
+        return val.JSVal { hi: seenDstHi[i], lo: seenDstLo[i] }
+      }
+    }
+    if vHi == val.HI_ARR {
+      n = a.arrLength(vLo)
+      dst = a.allocArr(n)
+      seenSrcHi.push(vHi); seenSrcLo.push(vLo); seenDstHi.push(val.HI_ARR); seenDstLo.push(dst)
+      for i in 0..n {
+        el = a.getArrElem(vLo, i)
+        cl = deepCloneVal(a, el.hi, el.lo, seenSrcHi, seenSrcLo, seenDstHi, seenDstLo, errFlag, depth + 1)
+        a.arrPush(dst, cl.hi, cl.lo)
+      }
+      return val.mkArr(dst)
+    }
+    if vHi == val.HI_OBJ {
+      if val.isRomHandle(vLo) || vLo >= builtins.NS_BASE { errFlag[0] = 1; return val.mkUndefined() }
+      dst = a.allocObj(val.mkRomHandle(arena.ROM_OBJ_OBJECT_PROTO), shape.SHAPE_ROOT)
+      seenSrcHi.push(vHi); seenSrcLo.push(vLo); seenDstHi.push(val.HI_OBJ); seenDstLo.push(dst)
+      sh = a.objShape[vLo]
+      cnt = a.shapes.getPropCount(sh)
+      if cnt > 0 {
+        ks = u32[cnt]
+        a.shapes.collectKeys(sh, ks)
+        sOff = a.objSlotsOff[vLo]
+        for i in 0..cnt {
+          cl = deepCloneVal(a, a.slotHi[sOff + i], a.slotLo[sOff + i], seenSrcHi, seenSrcLo, seenDstHi, seenDstLo, errFlag, depth + 1)
+          a.setObjProp(dst, ks[i], cl.hi, cl.lo)
+        }
+      }
+      return val.mkObj(dst)
+    }
+    if vHi == val.HI_DATE {
+      did = a.allocDate(a.dateMsHi[vLo], a.dateMsLo[vLo])
+      return val.mkTagged(val.HI_DATE, did)
+    }
+    if vHi == val.HI_REGEX {
+      rid = a.allocRegex(a.rePatHandle[vLo], a.reFlagsHandle[vLo], a.reFlagsBits[vLo])
+      return val.mkTagged(val.HI_REGEX, rid)
+    }
+    if vHi == val.HI_MAP {
+      csM = a.cols
+      mid = csM.allocMap()
+      a.cols = csM
+      seenSrcHi.push(vHi); seenSrcLo.push(vLo); seenDstHi.push(val.HI_MAP); seenDstLo.push(mid)
+      e = a.cols.mapHead[vLo]
+      while e != collections.NO_ENTRY {
+        if a.cols.entState[e] == collections.ENTRY_LIVE {
+          ck = deepCloneVal(a, a.cols.entKeyHi[e], a.cols.entKeyLo[e], seenSrcHi, seenSrcLo, seenDstHi, seenDstLo, errFlag, depth + 1)
+          cv = deepCloneVal(a, a.cols.entValHi[e], a.cols.entValLo[e], seenSrcHi, seenSrcLo, seenDstHi, seenDstLo, errFlag, depth + 1)
+          csM2 = a.cols
+          csM2.mapSet(mid, ck.hi, ck.lo, cv.hi, cv.lo)
+          a.cols = csM2
+        }
+        e = a.cols.entNext[e]
+      }
+      return val.mkTagged(val.HI_MAP, mid)
+    }
+    if vHi == val.HI_SET {
+      csS = a.cols
+      sid = csS.allocSet()
+      a.cols = csS
+      seenSrcHi.push(vHi); seenSrcLo.push(vLo); seenDstHi.push(val.HI_SET); seenDstLo.push(sid)
+      e = a.cols.setHead[vLo]
+      while e != collections.NO_ENTRY {
+        if a.cols.entState[e] == collections.ENTRY_LIVE {
+          ck = deepCloneVal(a, a.cols.entKeyHi[e], a.cols.entKeyLo[e], seenSrcHi, seenSrcLo, seenDstHi, seenDstLo, errFlag, depth + 1)
+          csS2 = a.cols
+          csS2.setAdd(sid, ck.hi, ck.lo)
+          a.cols = csS2
+        }
+        e = a.cols.entNext[e]
+      }
+      return val.mkTagged(val.HI_SET, sid)
+    }
+    if vHi == val.HI_BUF {
+      bl = a.bufs.bufLen[vLo]
+      bo = a.bufs.bufOff[vLo]
+      bsB = a.bufs
+      nb = bsB.allocBuf(bl)
+      no = bsB.bufOff[nb]
+      for i in 0..bl { bsB.rawBytes[no + i] = bsB.rawBytes[bo + i] }
+      a.bufs = bsB
+      return val.mkTagged(val.HI_BUF, nb)
+    }
+    if vHi == val.HI_VIEW {
+      vk = a.bufs.viewKind[vLo]
+      bl = a.bufs.viewByteLen[vLo]
+      sbId = a.bufs.viewBufId[vLo]
+      so = a.bufs.bufOff[sbId] + a.bufs.viewByteOff[vLo]
+      bsV = a.bufs
+      nb = bsV.allocBuf(bl)
+      no = bsV.bufOff[nb]
+      for i in 0..bl { bsV.rawBytes[no + i] = bsV.rawBytes[so + i] }
+      nv = bsV.allocView(vk, nb, 0, bl)
+      a.bufs = bsV
+      return val.mkTagged(val.HI_VIEW, nv)
+    }
+    return val.JSVal { hi: vHi, lo: vLo }
   }
 }

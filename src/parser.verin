@@ -328,6 +328,28 @@ impl {
     return id
   }
 
+  fn addRawTmplStr(ctx: ParseCtx, tokIdx: int, trimRight: int): int {
+    st = ctx.ts.start[tokIdx] + 1
+    endPos = ctx.ts.start[tokIdx] + ctx.ts.length[tokIdx] - trimRight
+    id = ctx.st[ST_NAMES]
+    off = ctx.nameBytes.len
+    i = st
+    while i < endPos {
+      b = ctx.ts.srcBytes[i]
+      if b == 13 {
+        ctx.nameBytes.push(10)
+        if i + 1 < endPos && ctx.ts.srcBytes[i + 1] == 10 { i += 2 } else { i += 1 }
+      } else {
+        ctx.nameBytes.push(b)
+        i += 1
+      }
+    }
+    ctx.nameOff.push(off)
+    ctx.nameLen.push(ctx.nameBytes.len - off)
+    ctx.st[ST_NAMES] = id + 1
+    return id
+  }
+
   fn addNumHalves(ctx: ParseCtx, hi: int, lo: int): int {
     id = ctx.numHi.len
     ctx.numHi.push(hi)
@@ -970,6 +992,64 @@ impl {
           ctx.st[ST_ERR_KIND] = ERR_NONE
           break
         }
+      } else if allowCalls && (k == lexer.TK_TMPL_NO_SUB || k == lexer.TK_TMPL_HEAD) {
+        // Tagged template literal: `tag\`a\nb${x}c\`` -> `tag(Object.assign(["a\nb", "c"], { raw: ["a\\nb", "c"] }), x)`
+        cooked = u32[](cap: 4)
+        raws = u32[](cap: 4)
+        subExprs = u32[](cap: 4)
+        if k == lexer.TK_TMPL_NO_SUB {
+          cid = addDecodedStr(ctx, ctx.st[ST_POS])
+          rid = addRawTmplStr(ctx, ctx.st[ST_POS], 1)
+          cooked.push(addNode(ctx, NK_STR_LIT, cid, 0, 0, 0, ln, cl))
+          raws.push(addNode(ctx, NK_STR_LIT, rid, 0, 0, 0, ln, cl))
+          adv(ctx, 1)
+        } else {
+          cid = addDecodedStr(ctx, ctx.st[ST_POS])
+          rid = addRawTmplStr(ctx, ctx.st[ST_POS], 2)
+          cooked.push(addNode(ctx, NK_STR_LIT, cid, 0, 0, 0, ln, cl))
+          raws.push(addNode(ctx, NK_STR_LIT, rid, 0, 0, 0, ln, cl))
+          adv(ctx, 1)
+          while true {
+            subExprs.push(parseExpr(ctx))
+            tk = curKind(ctx)
+            if tk == lexer.TK_TMPL_MID {
+              cid = addDecodedStr(ctx, ctx.st[ST_POS])
+              rid = addRawTmplStr(ctx, ctx.st[ST_POS], 2)
+              cooked.push(addNode(ctx, NK_STR_LIT, cid, 0, 0, 0, ln, cl))
+              raws.push(addNode(ctx, NK_STR_LIT, rid, 0, 0, 0, ln, cl))
+              adv(ctx, 1)
+            } else if tk == lexer.TK_TMPL_TAIL {
+              cid = addDecodedStr(ctx, ctx.st[ST_POS])
+              rid = addRawTmplStr(ctx, ctx.st[ST_POS], 1)
+              cooked.push(addNode(ctx, NK_STR_LIT, cid, 0, 0, 0, ln, cl))
+              raws.push(addNode(ctx, NK_STR_LIT, rid, 0, 0, 0, ln, cl))
+              adv(ctx, 1)
+              break
+            } else {
+              failSyntax(ctx, "Expected template literal continuation")
+              break
+            }
+          }
+        }
+        cOff = appendChildren(ctx, cooked)
+        cookedArr = addNode(ctx, NK_ARRAY_LIT, cOff, cooked.len, 0, 0, ln, cl)
+        rOff = appendChildren(ctx, raws)
+        rawArr = addNode(ctx, NK_ARRAY_LIT, rOff, raws.len, 0, 0, ln, cl)
+        rawKey = addNameStr(ctx, "raw")
+        rawProp = addNode(ctx, NK_PROP_INIT, rawKey, NO_NODE, rawArr, 0, ln, cl)
+        rawProps = u32[](cap: 1); rawProps.push(rawProp)
+        rpOff = appendChildren(ctx, rawProps)
+        rawObj = addNode(ctx, NK_OBJECT_LIT, rpOff, 1, 0, 0, ln, cl)
+        objIdent = addNode(ctx, NK_IDENT, addNameStr(ctx, "Object"), 0, 0, 0, ln, cl)
+        assignMem = addNode(ctx, NK_MEMBER, objIdent, addNameStr(ctx, "assign"), 0, 0, ln, cl)
+        asArgs = u32[](cap: 2); asArgs.push(cookedArr); asArgs.push(rawObj)
+        asOff = appendChildren(ctx, asArgs)
+        tmplArg = addNode(ctx, NK_CALL, assignMem, asOff, 2, 0, ln, cl)
+        callArgs = u32[](cap: subExprs.len + 1)
+        callArgs.push(tmplArg)
+        for si in 0..subExprs.len { callArgs.push(subExprs[si]) }
+        caOff = appendChildren(ctx, callArgs)
+        expr = addNode(ctx, NK_CALL, expr, caOff, callArgs.len, 0, ln, cl)
       } else if k == lexer.TK_BANG && ctx.ts.hadNewline[ctx.st[ST_POS]] == 0 {
         // TypeScript chained non-null assertion: `a!.b`, `arr[i]!.push(x)`, `m.get(k)!.format()`
         adv(ctx, 1)
@@ -1818,6 +1898,90 @@ impl {
       return res
     }
 
+    if k == lexer.TK_IMPORT {
+      if peekKind(ctx, 1) == lexer.TK_LPAREN {
+        failForbidden(ctx, "Dynamic import() is forbidden in Exocomp")
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        return NO_NODE
+      }
+      adv(ctx, 1)
+      if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "type") && peekKind(ctx, 1) != lexer.TK_IDENT {
+        // `import type { ... } from "..."` -> erase type-only import
+        while curKind(ctx) != lexer.TK_SEMI && curKind(ctx) != lexer.TK_EOF {
+          if curKind(ctx) == lexer.TK_STR { adv(ctx, 1); break }
+          adv(ctx, 1)
+        }
+        consumeSemi(ctx)
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        return addNode(ctx, NK_EMPTY, 0, 0, 0, 0, ln, cl)
+      }
+      if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "type") && peekKind(ctx, 1) == lexer.TK_IDENT && !ctx.ts.textIs(ctx.st[ST_POS] + 1, "from") {
+        while curKind(ctx) != lexer.TK_SEMI && curKind(ctx) != lexer.TK_EOF {
+          if curKind(ctx) == lexer.TK_STR { adv(ctx, 1); break }
+          adv(ctx, 1)
+        }
+        consumeSemi(ctx)
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        return addNode(ctx, NK_EMPTY, 0, 0, 0, 0, ln, cl)
+      }
+      impName = NO_NODE
+      impPat = NO_NODE
+      if curKind(ctx) == lexer.TK_STAR {
+        adv(ctx, 1)
+        if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "as") { adv(ctx, 1) }
+        if curKind(ctx) == lexer.TK_IDENT { impName = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1) }
+      } else if curKind(ctx) == lexer.TK_LBRACE {
+        adv(ctx, 1)
+        patProps = u32[](cap: 4)
+        while curKind(ctx) != lexer.TK_RBRACE && curKind(ctx) != lexer.TK_EOF {
+          if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "type") && isPropNameTok(peekKind(ctx, 1)) {
+            adv(ctx, 2)
+            if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "as") { adv(ctx, 2) }
+            if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) }
+            continue
+          }
+          if !isPropNameTok(curKind(ctx)) { break }
+          keyId = addTokenName(ctx, ctx.st[ST_POS])
+          localId = keyId
+          adv(ctx, 1)
+          if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "as") {
+            adv(ctx, 1)
+            if curKind(ctx) == lexer.TK_IDENT { localId = addTokenName(ctx, ctx.st[ST_POS]); adv(ctx, 1) }
+          }
+          patProps.push(addNode(ctx, NK_PROP_INIT, keyId, localId, NO_NODE, 0, ln, cl))
+          if curKind(ctx) == lexer.TK_COMMA { adv(ctx, 1) } else { break }
+        }
+        expect(ctx, lexer.TK_RBRACE, "Expected '}' in import")
+        pOff = appendChildren(ctx, patProps)
+        impPat = addNode(ctx, NK_OBJECT_PAT, pOff, patProps.len, 0, 0, ln, cl)
+      } else if curKind(ctx) == lexer.TK_IDENT {
+        impName = addTokenName(ctx, ctx.st[ST_POS])
+        adv(ctx, 1)
+      }
+      if curKind(ctx) == lexer.TK_IDENT && curTextIs(ctx, "from") { adv(ctx, 1) }
+      if curKind(ctx) != lexer.TK_STR {
+        failSyntax(ctx, "Expected module specifier string in import")
+        ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+        return NO_NODE
+      }
+      specId = addDecodedStr(ctx, ctx.st[ST_POS])
+      adv(ctx, 1)
+      consumeSemi(ctx)
+      specLit = addNode(ctx, NK_STR_LIT, specId, 0, 0, 0, ln, cl)
+      reqId = addNode(ctx, NK_IDENT, addNameStr(ctx, "require"), 0, 0, 0, ln, cl)
+      reqArgs = u32[](cap: 1); reqArgs.push(specLit)
+      raOff = appendChildren(ctx, reqArgs)
+      reqCall = addNode(ctx, NK_CALL, reqId, raOff, 1, 0, ln, cl)
+      ctx.st[ST_DEPTH] = ctx.st[ST_DEPTH] - 1
+      if impPat != NO_NODE {
+        return addNode(ctx, NK_VAR_DECL, VAR_CONST, NO_NODE, reqCall, impPat, ln, cl)
+      }
+      if impName != NO_NODE {
+        return addNode(ctx, NK_VAR_DECL, VAR_CONST, impName, reqCall, NO_NODE, ln, cl)
+      }
+      return addNode(ctx, NK_EXPR_STMT, reqCall, 0, 0, 0, ln, cl)
+    }
+
     if k == lexer.TK_EXPORT {
       adv(ctx, 1)
       if curKind(ctx) == lexer.TK_DEFAULT { adv(ctx, 1) }
@@ -1949,6 +2113,11 @@ impl {
     ln = ctx.ts.line[ctx.st[ST_POS]]
     cl = ctx.ts.col[ctx.st[ST_POS]]
     expect(ctx, lexer.TK_FOR, "Expected 'for'")
+    isAwait = false
+    if curKind(ctx) == lexer.TK_AWAIT {
+      isAwait = true
+      adv(ctx, 1)
+    }
     expect(ctx, lexer.TK_LPAREN, "Expected '(' after 'for'")
 
     k = curKind(ctx)
@@ -2006,7 +2175,8 @@ impl {
         body = parseStmt(ctx)
         tmpName = addNameStr(ctx, "__forOfItem")
         tmpRef = addNode(ctx, NK_IDENT, tmpName, 0, 0, 0, ln, cl)
-        destrDecl = addNode(ctx, NK_VAR_DECL, vk, NO_NODE, tmpRef, patNode, ln, cl)
+        initVal = isAwait ? addNode(ctx, NK_AWAIT, tmpRef, 0, 0, 0, ln, cl) : tmpRef
+        destrDecl = addNode(ctx, NK_VAR_DECL, vk, NO_NODE, initVal, patNode, ln, cl)
         wrapped = u32[](cap: 2)
         wrapped.push(destrDecl)
         wrapped.push(body)
@@ -2029,6 +2199,18 @@ impl {
         iterE = parseExpr(ctx)
         expect(ctx, lexer.TK_RPAREN, "Expected ')'")
         body = parseStmt(ctx)
+        if isOf && isAwait {
+          tmpName = addNameStr(ctx, "__forAwaitItem")
+          tmpRef = addNode(ctx, NK_IDENT, tmpName, 0, 0, 0, ln, cl)
+          awExpr = addNode(ctx, NK_AWAIT, tmpRef, 0, 0, 0, ln, cl)
+          itemDecl = addNode(ctx, NK_VAR_DECL, vk, nm, awExpr, NO_NODE, ln, cl)
+          wrapped = u32[](cap: 2)
+          wrapped.push(itemDecl)
+          wrapped.push(body)
+          wOff = appendChildren(ctx, wrapped)
+          wrapBlock = addNode(ctx, NK_BLOCK, wOff, 2, 0, 0, ln, cl)
+          return addNode(ctx, NK_FOR_OF, VAR_LET, tmpName, iterE, wrapBlock, ln, cl)
+        }
         return addNode(ctx, isOf ? NK_FOR_OF : NK_FOR_IN, vk, nm, iterE, body, ln, cl)
       }
     }

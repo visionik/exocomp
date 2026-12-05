@@ -674,6 +674,7 @@ impl {
         a.arrLen = rU32Arr(buf, cur)
         a.arrCap = rU32Arr(buf, cur)
         a.arrFlags = rU8Arr(buf, cur)
+        a.arrPropsObj = u32[a.arrCount]
         a.arrNextFree = rU32Arr(buf, cur)
         a.arrElemHi = rU32Arr(buf, cur)
         a.arrElemLo = rU32Arr(buf, cur)
@@ -787,6 +788,9 @@ impl {
         a.frameFnId = rU32Arr(buf, cur); a.frameClosId = rU32Arr(buf, cur); a.framePc = rU32Arr(buf, cur)
         a.frameRegOff = rU32Arr(buf, cur); a.frameRegCount = rU32Arr(buf, cur); a.frameDstReg = rU32Arr(buf, cur)
         a.framePromId = rI32Arr(buf, cur); a.frameDone = rU8Arr(buf, cur); a.frameIsGen = rU8Arr(buf, cur)
+        a.frameDropLeft = i32[a.frameCount]
+        a.frameTakeLeft = i32[a.frameCount]
+        for fi in 0..a.frameCount { a.frameTakeLeft[fi] = -1 }
         a.frameThisHi = rU32Arr(buf, cur); a.frameThisLo = rU32Arr(buf, cur)
         a.frameRegsHi = rU32Arr(buf, cur); a.frameRegsLo = rU32Arr(buf, cur)
         a.toolCount = rU32(buf, cur)
@@ -847,7 +851,7 @@ impl {
       }
     }
     if mod.fnCount > 0 {
-      vr = bytecode.verify(mod, 50)
+      vr = bytecode.verify(mod, 64)
       if !vr.ok {
         return failRestore("Restored bytecode failed verifier: " + vr.message)
       }

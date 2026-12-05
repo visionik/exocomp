@@ -131,6 +131,7 @@ interface {
     arrLen: u32[]
     arrCap: u32[]
     arrFlags: u8[]
+    arrPropsObj: u32[]
     arrNextFree: u32[]
     arrFreeHead: int
     arrCount: int
@@ -251,6 +252,8 @@ interface {
     framePromId: i32[]
     frameDone: u8[]
     frameIsGen: u8[]
+    frameDropLeft: i32[]
+    frameTakeLeft: i32[]
     frameThisHi: u32[]
     frameThisLo: u32[]
     frameCount: int
@@ -528,6 +531,7 @@ impl {
       arrLen: u32[](cap: 32),
       arrCap: u32[](cap: 32),
       arrFlags: u8[](cap: 32),
+      arrPropsObj: u32[](cap: 32),
       arrNextFree: u32[](cap: 32),
       arrFreeHead: NULL_HANDLE,
       arrCount: 0,
@@ -628,6 +632,8 @@ impl {
       framePromId: i32[](cap: 0),
       frameDone: u8[](cap: 0),
       frameIsGen: u8[](cap: 0),
+      frameDropLeft: i32[](cap: 0),
+      frameTakeLeft: i32[](cap: 0),
       frameThisHi: u32[](cap: 0),
       frameThisLo: u32[](cap: 0),
       frameCount: 0,
@@ -1185,6 +1191,7 @@ impl {
       self.arrLen[id] = 0
       self.arrCap[id] = cap
       self.arrFlags[id] = FLAG_EXTENSIBLE
+      self.arrPropsObj[id] = 0
       self.arrNextFree[id] = NULL_HANDLE
       return id
     }
@@ -1193,6 +1200,7 @@ impl {
     self.arrLen.push(0)
     self.arrCap.push(cap)
     self.arrFlags.push(FLAG_EXTENSIBLE)
+    self.arrPropsObj.push(0)
     self.arrNextFree.push(NULL_HANDLE)
     self.arrCount += 1
     return id
@@ -1657,6 +1665,8 @@ impl {
     self.framePromId.push(promId)
     self.frameDone.push(0)
     self.frameIsGen.push(isGen)
+    self.frameDropLeft.push(0)
+    self.frameTakeLeft.push(-1)
     self.frameThisHi.push(thisHi)
     self.frameThisLo.push(thisLo)
     self.frameCount += 1
@@ -1768,6 +1778,11 @@ impl {
       } else if vHi == val.HI_ARR {
         if vLo < self.arrCount && self.arrFlags[vLo] & FLAG_GC_MARK == 0 && self.arrFlags[vLo] & FLAG_FREE == 0 {
           self.arrFlags[vLo] = self.arrFlags[vLo] | FLAG_GC_MARK
+          apEnc = vLo < self.arrPropsObj.len ? self.arrPropsObj[vLo] : 0
+          if apEnc != 0 && !val.isRomHandle(apEnc - 1) {
+            self.gcWorkHi.push(val.HI_OBJ)
+            self.gcWorkLo.push(apEnc - 1)
+          }
           off = self.arrOff[vLo]
           n = self.arrLen[vLo]
           for i in 0..n {
